@@ -202,7 +202,7 @@ impl App {
     /// 保持非桌面插件图层（如桌面宠物）位于顶栏/Dock 之上
     pub fn raise_top_layers(&self) {
         for l in &self.layers {
-            if !l.deep && l.surf.shown.get() { l.surf.raise(); }
+            if !l.deep { l.surf.raise_unless_transient(); }
         }
     }
     /// 图层正在用的图片

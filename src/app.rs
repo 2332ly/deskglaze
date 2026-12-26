@@ -508,6 +508,10 @@ fn save_retry(tries: &mut u8) -> Option<u32> {
     Some(ms)
 }
 
+fn can_raise_panel(kind: &Kind, view_full: bool) -> bool {
+    !view_full && !matches!(kind, Kind::Settings)
+}
+
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         let mut cfg = Config::load();
@@ -755,7 +759,7 @@ impl App {
                     q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
                     let fx = |v: f32| v - v.floor();
                     q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol));
-                    if !was { q.raise(); }
+                    if !was { q.raise_unless_transient(); }
                 }
                 // 小图层已经画好，岛上那份擦掉
                 if !was { self.island_draw(); }
@@ -1793,7 +1797,16 @@ impl App {
             self.dock.sensor = d.sensor;
         }
     }
-    pub fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
+    /// at_view 换入副屏时主位保存在 rest[at]，横幅、岛和插件图层不随视图交换。
+    fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
+
+    pub fn isle_top(&self) {
+        if self.home_full() { return; }
+        let Some(i) = &self.island else { return };
+        if i.surf.raise_unless_transient() {
+            if let Some(q) = &self.eq2 { q.raise(); }
+        }
+    }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
     // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
@@ -1812,27 +1825,39 @@ impl App {
     /// 最后统一恢复各屏弹层，父菜单先于子菜单。设置本身是普通窗口，不能抢前台。
     pub fn raise_overlays(&self) {
         self.isle_top();
-        for root in self.fades() {
-            for p in std::iter::successors(Some(root), |p| p.child.as_deref()) {
-                if p.surf.shown.get() && !matches!(p.kind, Kind::Settings) { p.surf.raise(); }
-            }
+        let home_full = self.home_full();
+        let roots = std::iter::once((self.full, [&self.pop, &self.sub]))
+            .chain(self.rest.iter().map(|v| (v.full, [&v.pop, &v.sub])))
+            .chain(std::iter::once((home_full, [&self.toast, &self.prefs])))
+            .flat_map(|(full, ps)| ps.into_iter().flatten().map(move |p| (full, p)));
+        for (view_full, root) in roots {
+            let chain = || std::iter::successors(Some(root), |p| p.child.as_deref())
+                .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, view_full));
+            let mut any = false;
+            if chain().any(|p| { any = true; p.surf.blocked_by_transient() }) || !any { continue; }
+            for p in chain() { p.surf.raise(); }
         }
     }
 
     pub fn raise_sensors(&self) {
-        for s in self.sensors() { s.raise(); }
+        self.repair_sensors();
         self.raise_overlays();
     }
 
     /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
     pub fn raise_view_chrome(&self) {
-        self.raise_top_layers();
+        if !self.home_full() { self.raise_top_layers(); }
         self.raise_sensors();
     }
 
     /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
     fn heal_z_order(&self) {
-        if !crate::dock::live_cursor() { return; }
+        if self.repair_sensors() { self.raise_overlays(); }
+    }
+
+    /// 新图层出现时也只恢复确实受遮挡的感应条，未相交的屏无需调整层级。
+    fn repair_sensors(&self) -> bool {
+        if !crate::dock::live_cursor() { return false; }
         let mut raised = false;
         for s in self.sensors() {
             if s.covered_by(s.bounds(), |p| self.is_own_overlay(p) || self.sensors().any(|q| q.hwnd == p)) {
@@ -1840,7 +1865,7 @@ impl App {
                 raised = true;
             }
         }
-        if raised { self.raise_overlays(); }
+        raised
     }
 
     /// 移动、触屏按下和轮询共用同一个入口。mouse 在首帧前就置位，迟到的消息不能重复提顶。
@@ -2133,13 +2158,24 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::transient;
+    use super::{can_raise_panel, transient, Kind};
+
+    #[test]
+    fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
+        let toast = Kind::Toast(crate::notify::Note { id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
+        assert!(!can_raise_panel(&toast, true));
+        assert!(can_raise_panel(&toast, false));
+        assert!(can_raise_panel(&Kind::Menu(vec![]), false));
+        assert!(!can_raise_panel(&Kind::Menu(vec![]), true));
+        assert!(!can_raise_panel(&Kind::Settings, false));
+    }
 
     #[test]
     fn menus_and_ime_are_exempt_from_edge_repair() {
-        for class in ["#32768", "tooltips_class32", "MSCTFIME UI", "IME", "Xaml_WindowedPopupClass", "Windows.UI.Core.CoreWindow"] {
+        for class in ["#32768", "MSCTFIME UI", "IME", "Xaml_WindowedPopupClass", "Windows.UI.Core.CoreWindow"] {
             assert!(transient(class));
         }
+        assert!(!transient("tooltips_class32"));
         assert!(!transient("RemoteToolbar"));
     }
 
