@@ -330,6 +330,7 @@ pub struct App {
     pub dock: Dock,
     pub pop: Option<Popup>,
     pub toast: Option<Popup>,
+    pending_overlays: RefCell<PendingOverlays>,
     pub audio: Option<sys::Audio>,
     pub top: AppBar,
     pub bot: AppBar,
@@ -512,6 +513,70 @@ fn can_raise_panel(kind: &Kind, view_full: bool) -> bool {
     !view_full && !matches!(kind, Kind::Settings)
 }
 
+/// 新提顶的窗口，或定时检查时确实遮住感应条的窗口（后者只影响该屏）。
+pub(crate) struct Obstruction {
+    hwnd: HWND,
+    bounds: RECT,
+    monitor: Option<isize>,
+}
+
+impl Obstruction {
+    pub(crate) fn new(s: &Surface) -> Self {
+        Self { hwnd: s.hwnd, bounds: s.bounds(), monitor: None }
+    }
+
+    fn affects(&self, mon: isize, area: RECT) -> bool {
+        self.monitor.is_none_or(|m| m == mon) && overlaps(self.bounds, area)
+    }
+}
+
+/// (显示器，根窗口) -> 本次需要避开的遮挡窗口。每轮只留下仍显示、非全屏的根。
+type PendingOverlays = HashMap<(isize, isize), Vec<HWND>>;
+
+struct OverlayPass {
+    previous: PendingOverlays,
+    pending: PendingOverlays,
+    retry: bool,
+}
+
+impl OverlayPass {
+    fn should_raise(&mut self, key: (isize, isize), sources: impl Iterator<Item = HWND>,
+        check: impl FnOnce(&[HWND]) -> Coverage) -> bool {
+        let mut waiting = self.previous.remove(&key).unwrap_or_default();
+        // 插件等首次显示只处理自己的遮挡。旧请求留给下一次定时检查。
+        let mut targets = if self.retry { std::mem::take(&mut waiting) } else { Vec::new() };
+        for h in sources {
+            if !targets.contains(&h) { targets.push(h); }
+        }
+        if !targets.is_empty() {
+            match check(&targets) {
+                Coverage::Covered => return true,
+                Coverage::Clear => {}
+                Coverage::SkipRaise => {
+                    for h in targets {
+                        if waiting.len() == 48 { break; }
+                        if !waiting.contains(&h) { waiting.push(h); }
+                    }
+                }
+            }
+        }
+        if !waiting.is_empty() { self.pending.insert(key, waiting); }
+        false
+    }
+}
+
+fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
+    let mut result = Coverage::Clear;
+    for node in nodes {
+        match node {
+            Coverage::SkipRaise => return Coverage::SkipRaise,
+            Coverage::Covered => result = Coverage::Covered,
+            Coverage::Clear => {}
+        }
+    }
+    result
+}
+
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         let mut cfg = Config::load();
@@ -531,6 +596,7 @@ impl App {
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
+            pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
@@ -1814,58 +1880,91 @@ impl App {
         self.is_isle(h.0 as isize) || self.fades().any(|p| p.has_hwnd(h.0 as isize))
     }
 
-    fn sensors(&self) -> impl Iterator<Item = &Surface> {
-        std::iter::once((self.full, &self.dock, &self.bar))
-            .chain(self.rest.iter().map(|v| (v.full, &v.dock, &v.bar)))
-            .filter(|(full, _, _)| !full)
-            .flat_map(|(_, d, b)| [&d.sensor, &b.sensor])
-            .filter(|s| s.shown.get())
+    fn sensors(&self) -> impl Iterator<Item = (isize, &Surface)> {
+        std::iter::once((self.mon, self.full, &self.dock, &self.bar))
+            .chain(self.rest.iter().map(|v| (v.mon, v.full, &v.dock, &v.bar)))
+            .filter(|(_, full, _, _)| !full)
+            .flat_map(|(mon, _, d, b)| [(mon, &d.sensor), (mon, &b.sensor)])
+            .filter(|(_, s)| s.shown.get())
     }
 
-    /// 最后统一恢复各屏弹层，父菜单先于子菜单。设置本身是普通窗口，不能抢前台。
-    pub fn raise_overlays(&self) {
-        self.isle_top();
+    /// 相交只用于筛选。必须在目标上方重新找到原遮挡，整条菜单都安全才从父到子提顶。
+    fn raise_overlays(&self, affected: &[Obstruction], retry: bool) {
+        if affected.is_empty() && (!retry || self.pending_overlays.borrow().is_empty()) { return; }
+        let mut pass = OverlayPass { previous: self.pending_overlays.take(), pending: HashMap::new(), retry };
+        let mut recover = |mon, chain: &[&Surface]| {
+            let key = (mon, chain[0].hwnd.0 as isize);
+            let sources = affected.iter().filter(|w| chain.iter().any(|s| w.affects(mon, s.bounds()))).map(|w| w.hwnd);
+            let raise = pass.should_raise(key, sources, |targets| {
+                chain_coverage(chain.iter().map(|s| s.coverage(s.bounds(), |h, _| targets.contains(&h))))
+            });
+            if raise { for s in chain { s.raise(); } }
+            raise
+        };
         let home_full = self.home_full();
-        let roots = std::iter::once((self.full, [&self.pop, &self.sub]))
-            .chain(self.rest.iter().map(|v| (v.full, [&v.pop, &v.sub])))
-            .chain(std::iter::once((home_full, [&self.toast, &self.prefs])))
-            .flat_map(|(full, ps)| ps.into_iter().flatten().map(move |p| (full, p)));
-        for (view_full, root) in roots {
-            let chain = || std::iter::successors(Some(root), |p| p.child.as_deref())
-                .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, view_full));
-            let mut any = false;
-            if chain().any(|p| { any = true; p.surf.blocked_by_transient() }) || !any { continue; }
-            for p in chain() { p.surf.raise(); }
+        let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
+        if let Some(i) = self.island.as_ref().filter(|i| !home_full && i.surf.shown.get()) {
+            if recover(home, &[&i.surf]) {
+                if let Some(q) = &self.eq2 { q.raise(); }
+            }
         }
+        let roots = std::iter::once((self.mon, self.full, [&self.pop, &self.sub]))
+            .chain(self.rest.iter().map(|v| (v.mon, v.full, [&v.pop, &v.sub])))
+            .chain(std::iter::once((home, home_full, [&self.toast, &self.prefs])))
+            .flat_map(|(mon, full, ps)| ps.into_iter().flatten().map(move |p| (mon, full, p)));
+        for (mon, full, root) in roots {
+            if !root.surf.shown.get() || !can_raise_panel(&root.kind, full) { continue; }
+            let chain: Vec<_> = std::iter::successors(Some(root), |p| p.child.as_deref())
+                .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, full)).map(|p| &p.surf).collect();
+            recover(mon, &chain);
+        }
+        self.pending_overlays.replace(pass.pending);
     }
 
-    pub fn raise_sensors(&self) {
-        self.repair_sensors();
-        self.raise_overlays();
+    pub(crate) fn sensor_shown(&self, sensor: &Surface) {
+        self.raise_overlays(&[Obstruction::new(sensor)], false);
+    }
+
+    pub(crate) fn raise_sensors(&self, mut raised: Vec<Obstruction>) {
+        if raised.is_empty() { return; }
+        self.repair_sensors(&mut raised);
+        self.raise_overlays(&raised, false);
     }
 
     /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
-    pub fn raise_view_chrome(&self) {
-        if !self.home_full() { self.raise_top_layers(); }
-        self.raise_sensors();
+    pub(crate) fn raise_view_chrome(&self, chrome: &Surface) {
+        let mut raised = vec![Obstruction::new(chrome)];
+        if !self.home_full() { self.raise_top_layers(chrome, &mut raised); }
+        self.raise_sensors(raised);
     }
 
     /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
     fn heal_z_order(&self) {
-        if self.repair_sensors() { self.raise_overlays(); }
+        let mut affected = Vec::new();
+        self.repair_sensors(&mut affected);
+        self.raise_overlays(&affected, true);
     }
 
-    /// 新图层出现时也只恢复确实受遮挡的感应条，未相交的屏无需调整层级。
-    fn repair_sensors(&self) -> bool {
-        if !crate::dock::live_cursor() { return false; }
-        let mut raised = false;
-        for s in self.sensors() {
-            if s.covered_by(s.bounds(), |p| self.is_own_overlay(p) || self.sensors().any(|q| q.hwnd == p)) {
-                s.raise();
-                raised = true;
-            }
+    /// 首次显示只修复被新窗口盖住的感应条。定时检查还记录同屏可能同时遮住弹层的工具条。
+    fn repair_sensors(&self, affected: &mut Vec<Obstruction>) {
+        if !crate::dock::live_cursor() { return; }
+        let sources = affected.len();
+        for (mon, s) in self.sensors() {
+            let area = s.bounds();
+            if sources != 0 && !affected[..sources].iter().any(|w| w.affects(mon, area)) { continue; }
+            let before = affected.len();
+            let coverage = s.coverage(area, |h, bounds| {
+                if sources != 0 { return affected[..sources].iter().any(|w| w.hwnd == h); }
+                if self.is_own_overlay(h) || self.sensors().any(|(_, q)| q.hwnd == h) { return false; }
+                if !affected.iter().any(|w| w.hwnd == h && w.monitor == Some(mon)) {
+                    affected.push(Obstruction { hwnd: h, bounds, monitor: Some(mon) });
+                }
+                true
+            });
+            if coverage != Coverage::Covered { affected.truncate(before); continue; }
+            s.raise();
+            affected.push(Obstruction::new(s));
         }
-        raised
     }
 
     /// 移动、触屏按下和轮询共用同一个入口。mouse 在首帧前就置位，迟到的消息不能重复提顶。
@@ -1879,7 +1978,7 @@ impl App {
             fx::warm();
             if self.dock.surf.covered_by(self.dock_area(), |p| taskbar::pid_of(p) == std::process::id()) {
                 self.dock.surf.raise();
-                self.raise_view_chrome();
+                self.raise_view_chrome(&self.dock.surf);
             }
         }
         self.timer(T_LEAVE, 450);
@@ -1897,7 +1996,7 @@ impl App {
         if ago > 600 || !crate::dock::live_cursor() || self.sensors().next().is_none() { return; }
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() { return; }
-        let Some(id) = self.sensors().find(|s| in_rect(pt, s.bounds())).map(|s| s.hwnd.0 as isize) else { return };
+        let Some(id) = self.sensors().find(|(_, s)| in_rect(pt, s.bounds())).map(|(_, s)| s.hwnd.0 as isize) else { return };
         if crate::dock::button_down() { return; }
         let h = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
         let own_non_overlay = taskbar::pid_of(h) == std::process::id() && !self.is_own_overlay(h);
@@ -2158,7 +2257,51 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_raise_panel, transient, Kind};
+    use super::{can_raise_panel, chain_coverage, transient, Kind, Obstruction, OverlayPass};
+    use crate::gfx::Coverage;
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn obstruction_scope_respects_monitor_and_overlap() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let scoped = Obstruction { hwnd: HWND(1 as _), bounds: r(0, 0, 200, 200), monitor: Some(1) };
+        let global = Obstruction { hwnd: HWND(2 as _), bounds: r(0, 0, 200, 200), monitor: None };
+        assert!(scoped.affects(1, r(100, 100, 300, 300)));
+        assert!(!scoped.affects(2, r(100, 100, 300, 300)));
+        assert!(!scoped.affects(1, r(200, 0, 400, 200)));
+        assert!(global.affects(2, r(100, 100, 300, 300)));
+        assert!(!global.affects(2, r(200, 0, 400, 200)));
+    }
+
+    #[test]
+    fn deferred_overlay_retries_until_transient_clears_or_target_vanishes() {
+        let (toolbar, sensor) = (HWND(10 as _), HWND(20 as _));
+        let key = (1, 100);
+        // 1. 定时恢复命中工具条，但级联子菜单上方有输入法，跳过并记住工具条。
+        let mut p1 = OverlayPass { previous: HashMap::new(), pending: HashMap::new(), retry: true };
+        assert!(!p1.should_raise(key, [toolbar].into_iter(), |_| chain_coverage([Coverage::Covered, Coverage::SkipRaise].into_iter())));
+        assert_eq!(p1.pending.get(&key), Some(&vec![toolbar]));
+        // 2. 另一屏新显示感应条（retry=false，且无交集源）：不提前检查也不丢弃待重试记录。
+        let mut p2 = OverlayPass { previous: p1.pending, pending: HashMap::new(), retry: false };
+        assert!(!p2.should_raise(key, std::iter::empty(), |_| unreachable!()));
+        assert_eq!(p2.pending.get(&key), Some(&vec![toolbar]));
+        // 3. 输入法关闭后定时重试：工具条仍在上方且全链安全，提顶并清除记录。
+        let mut p3 = OverlayPass { previous: p2.pending.clone(), pending: HashMap::new(), retry: true };
+        assert!(p3.should_raise(key, std::iter::empty(), |targets| {
+            assert_eq!(targets, &[toolbar]);
+            chain_coverage([Coverage::Covered, Coverage::Clear].into_iter())
+        }));
+        assert!(!p3.pending.contains_key(&key));
+        // 4. 若原遮挡已消失（Clear），定时重试不提顶并清除记录。
+        let mut p4 = OverlayPass { previous: p2.pending, pending: HashMap::new(), retry: true };
+        assert!(!p4.should_raise(key, std::iter::empty(), |_| Coverage::Clear));
+        assert!(p4.pending.is_empty());
+        // 5. 同屏新源与旧待重试均被瞬态拦截时去重保留。
+        let mut p5 = OverlayPass { previous: HashMap::from([(key, vec![toolbar])]), pending: HashMap::new(), retry: true };
+        assert!(!p5.should_raise(key, [toolbar, sensor].into_iter(), |_| Coverage::SkipRaise));
+        assert_eq!(p5.pending.get(&key), Some(&vec![toolbar, sensor]));
+    }
 
     #[test]
     fn fullscreen_view_blocks_its_overlays_but_not_other_views() {

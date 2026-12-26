@@ -672,7 +672,7 @@ impl App {
             return;
         }
         let q = sensor_at(self.dock_area(), c.dock_pos, sensor_thick(self.scale));
-        if self.dock.sensor.show_sensor(&self.g, q) { self.raise_overlays(); }
+        if self.dock.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.dock.sensor); }
     }
     /// Dock 所在边的可用范围：(起点, 长度)
     fn dock_span(&self) -> (f32, f32) {

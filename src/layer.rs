@@ -174,7 +174,7 @@ impl App {
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
         let (s, q, tall) = (self.scale, self.screen, self.slot_tall());
         let mut v = std::mem::take(&mut self.layers);
-        let mut newly_shown_top = false;
+        let mut newly_shown_top = Vec::new();
         for l in v.iter_mut().filter(|l| l.dirty) {
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
@@ -193,16 +193,24 @@ impl App {
                 l.surf.glass((look.0 < crate::config::CLEAR).then_some(full), r, self.cfg.blur);
             }
             l.surf.draw(&self.g, |g| { if let Some(r) = glass { g.plate(full, r, look); } canvas::draw(g, full, 1.0, s, &l.draw, pic); });
-            newly_shown_top |= !was_shown && l.surf.shown.get() && !l.deep;
+            if !was_shown && l.surf.shown.get() && !l.deep {
+                newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
+            }
             l.dirty = wait.get();
         }
         self.layers = v;
-        if newly_shown_top { self.raise_sensors(); }
+        if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
     }
-    /// 保持非桌面插件图层（如桌面宠物）位于顶栏/Dock 之上
-    pub fn raise_top_layers(&self) {
+    /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
+    pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
+        let cb = chrome.bounds();
         for l in &self.layers {
-            if !l.deep { l.surf.raise_unless_transient(); }
+            if !l.deep && l.surf.shown.get() && crate::gfx::overlaps(cb, l.surf.bounds())
+                && l.surf.coverage(l.surf.bounds(), |h, _| h == chrome.hwnd) == crate::gfx::Coverage::Covered
+            {
+                l.surf.raise();
+                raised.push(crate::app::Obstruction::new(&l.surf));
+            }
         }
     }
     /// 图层正在用的图片

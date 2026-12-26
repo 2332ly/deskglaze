@@ -378,7 +378,7 @@ impl App {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
             let q = bar_sensor_at(a, self.screen, self.cfg.low(), self.scale);
-            if self.bar.sensor.show_sensor(&self.g, q) { self.raise_overlays(); }
+            if self.bar.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.bar.sensor); }
         } else if self.bar.sensor.shown.get() {
             self.bar.sensor.show(false);
         }
@@ -691,7 +691,7 @@ impl App {
             if host.visible { tray::raise_bar(self.bar.surf.hwnd); }
         }
         // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
-        if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(); }
+        if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
