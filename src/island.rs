@@ -750,7 +750,7 @@ impl App {
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("{}{f}", crate::app::SHELF), f, 0, 64)).collect() } else { vec![] };
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
-        let (notch, blend, hid) = (self.notch(), self.isle_opt("blend"), self.bar.hidden());
+        let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
         let Some(i) = &mut self.island else { return };
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             if i.surf.shown.get() { i.surf.show(false); }
@@ -764,7 +764,7 @@ impl App {
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
             let (zw, zh) = (cw * 2.0, if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 });
             let (pw, ph) = ((zw * s).round() as i32, (zh * s).round() as i32);
-            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph);
+            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph.max(tall));
             g.ink.set(self.bar.ink);
             let ink = g.fg();
             g.ink.set(0);
@@ -773,7 +773,7 @@ impl App {
             let mut c = POINT::default();
             unsafe { let _ = GetCursorPos(&mut c); }
             let q = &i.surf;
-            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + q.h) { i.mouse = None; }
+            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + ph) { i.mouse = None; }
             let hot = i.mouse.is_some();
             i.surf.draw(g, |g| {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
@@ -794,7 +794,7 @@ impl App {
         let lead = off.max(0) as f32 / s;
         let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0 + lead);
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
-        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph);
+        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph.max(tall));
         let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 + lead }, i.cur.0, i.cur.1);
         // 展开了多少：0 收起，1 完全展开
         let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };

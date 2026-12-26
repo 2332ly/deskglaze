@@ -47,15 +47,25 @@ impl Layer {
         if deep { s.sink(); }
         Some(s)
     }
+    /// 窗口的高度；贴着桌面的不会盖在顶栏上
+    fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
     fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32) -> Option<Layer> {
         Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, moved: Instant::now() })
     }
 }
 
+/// 有的任务栏小工具（X-Battery）会避开盖在任务栏上的小窗，把它托管进顶栏时，灵动岛和图层一挡，它就挪开，
+/// 我们再把它拉回原位，就会来回跳。它只认比任务栏高不出 16 像素的窗口，所以这时把我们的小窗都加高到超过这个数；
+/// 多出来的部分全透明，看不见，鼠标也会穿过去
+const TALLER: i32 = 24;
+fn tall(slots: bool, bar: f32, scale: f32) -> i32 { if slots { (bar * scale).ceil() as i32 + TALLER } else { 0 } }
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> String { format!("\"x\":{x:.0},\"y\":{y:.0},\"w\":{w:.0},\"h\":{h:.0}") }
 
 impl App {
+    /// 顶栏上的小窗至少要多高（物理像素），0 是不限
+    pub fn slot_tall(&self) -> i32 { tall(self.cfg.tray_host && self.cfg.bar_on() && self.plugins.has_slots(), self.cfg.bar_h, self.scale) }
     /// 有插件要用图层时才定时看布局；都关了就收掉
     pub fn layer_sync(&mut self) {
         if self.plugins.layered() { self.timer(T_LAYER, LOOK); self.layer_tick(); } else { self.untimer(T_LAYER); self.layers.clear(); }
@@ -63,11 +73,13 @@ impl App {
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
         self.layer_clean();
-        let (full, scale) = (self.full, self.scale);
+        let (full, scale, tall) = (self.full, self.scale, self.slot_tall());
         // 换了缩放：窗口按新的比例重建
         for l in &mut self.layers {
             if l.surf.scale != scale { l.renew(&self.g, scale); }
             l.surf.follow();
+            // 开关了插槽插件，或者顶栏换了高度
+            if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() { l.surf.show(false); l.dirty = true; }
         }
         let (now, wins) = (self.space(), if self.plugins.wants_layout() { self.space_wins() } else { String::new() });
@@ -160,7 +172,7 @@ impl App {
     pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }
     pub fn layer_draw(&mut self) {
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
-        let (s, q) = (self.scale, self.screen);
+        let (s, q, tall) = (self.scale, self.screen, self.slot_tall());
         let mut v = std::mem::take(&mut self.layers);
         for l in v.iter_mut().filter(|l| l.dirty) {
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
@@ -171,7 +183,7 @@ impl App {
             for (f, n) in canvas::pics(&l.draw, 1.0, s) { if pic(f, n).is_none() { wait.set(true); } }
             if wait.get() && l.surf.shown.get() { continue; }
             let (x, y) = pos(q, s, l.at);
-            l.surf.place(x, y, (l.size.0 * s).ceil() as i32, (l.size.1 * s).ceil() as i32);
+            l.surf.place(x, y, (l.size.0 * s).ceil() as i32, l.high(s, tall));
             let (full, look) = (R::new(0.0, 0.0, l.size.0, l.size.1), (self.cfg.style, self.cfg.alpha));
             let glass = l.glass.map(|r| r.min(full.w.min(full.h) / 2.0));
             if let Some(r) = glass {
@@ -264,6 +276,12 @@ mod tests {
         assert!(inside(-1920, -80) && inside(-1, 999));
         assert!(!inside(-1921, 0) && !inside(0, 0));
         assert!(!inside(-1, -81) && !inside(-1, 1000));
+    }
+    #[test]
+    fn taller_than_bar() {
+        // 任务栏小工具按「高出任务栏 16 像素以上」来忽略窗口，各种缩放下都要超过
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] { for bar in [24.0f32, 30.0, 33.0, 48.0] { assert!(tall(true, bar, s) > (bar * s).round() as i32 + 17); } }
+        assert_eq!(tall(false, 30.0, 1.5), 0);
     }
     #[test]
     fn gaps() {
