@@ -1502,13 +1502,8 @@ impl App {
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { crate::fx::warm(); return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
-        if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
-        if h == self.bar.sensor.hwnd.0 as isize {
-            self.bar.mouse = true;
-            self.bar.dirty = true;
-            self.timer(T_LEAVE, 400);
-            return;
-        }
+        if h == self.dock.sensor.hwnd.0 as isize { self.wake_dock_from_sensor(x, y); return; }
+        if h == self.bar.sensor.hwnd.0 as isize { self.wake_bar_from_sensor(); return; }
         if h == self.bar.surf.hwnd.0 as isize {
             if !self.bar.mouse {
                 self.bar.mouse = true;
@@ -1621,17 +1616,15 @@ impl App {
         if self.layer_mouse(h, "leave", 0) { return; }
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
-            if self.dock.drag.is_none() { self.dock_left(); }
-            if !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
+            // 撤掉承接条、提顶或跨窗口切换也会产生离开消息。贴边时由 T_LEAVE 继续跟踪。
+            let over = self.dock.cursor_over();
+            if self.dock.drag.is_none() && !(self.cfg.autohide && over) { self.dock_left(); }
+            if !over { self.dock.hover_mute = None; }
             self.dock.dirty = true;
             self.dock.armed = false;
             // 离开的消息可能晚到，别把另一块屏刚开始的计时取消了
             if !self.rest.iter().any(|v| v.dock.armed) { self.untimer(T_HOVER); }
             self.timer(T_LEAVE, 220);
-        } else if h == self.dock.sensor.hwnd.0 as isize {
-            self.timer(T_LEAVE, 300);
-        } else if h == self.bar.sensor.hwnd.0 as isize {
-            self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
             // 拖着的时候鼠标在外面也算
             if self.bar.hold.as_ref().is_some_and(|d| d.on) { return; }
@@ -1640,7 +1633,7 @@ impl App {
                 self.bar.dirty = true;
             }
             self.bar.hover = None;
-            if !self.bar.cursor_over() && !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
+            if !self.bar.cursor_over() && !self.dock.cursor_over() { self.dock.hover_mute = None; }
             self.tray_hover(None);
             if !self.dock.armed && !self.rest.iter().any(|v| v.dock.armed) { self.untimer(T_HOVER); }
             self.timer(T_LEAVE, 220);
@@ -1663,7 +1656,9 @@ impl App {
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
         if self.layer_mouse(h, "down", b) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
+        if h == self.dock.sensor.hwnd.0 as isize { self.wake_dock_from_sensor(x, y); return; }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
+        if h == self.bar.sensor.hwnd.0 as isize { self.wake_bar_from_sensor(); return; }
         if self.is_isle(h) { return self.island_down(b, x, y); }
         let mut tray_start = None;
         let mut item_drag = None;

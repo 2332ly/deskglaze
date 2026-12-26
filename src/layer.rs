@@ -174,6 +174,7 @@ impl App {
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
         let (s, q, tall) = (self.scale, self.screen, self.slot_tall());
         let mut v = std::mem::take(&mut self.layers);
+        let mut newly_shown_top = false;
         for l in v.iter_mut().filter(|l| l.dirty) {
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
@@ -182,6 +183,7 @@ impl App {
             let wait = Cell::new(false);
             for (f, n) in canvas::pics(&l.draw, 1.0, s) { if pic(f, n).is_none() { wait.set(true); } }
             if wait.get() && l.surf.shown.get() { continue; }
+            let was_shown = l.surf.shown.get();
             let (x, y) = pos(q, s, l.at);
             l.surf.place(x, y, (l.size.0 * s).ceil() as i32, l.high(s, tall));
             let (full, look) = (R::new(0.0, 0.0, l.size.0, l.size.1), (self.cfg.style, self.cfg.alpha));
@@ -191,9 +193,17 @@ impl App {
                 l.surf.glass((look.0 < crate::config::CLEAR).then_some(full), r, self.cfg.blur);
             }
             l.surf.draw(&self.g, |g| { if let Some(r) = glass { g.plate(full, r, look); } canvas::draw(g, full, 1.0, s, &l.draw, pic); });
+            newly_shown_top |= !was_shown && l.surf.shown.get() && !l.deep;
             l.dirty = wait.get();
         }
         self.layers = v;
+        if newly_shown_top { self.raise_sensors(); }
+    }
+    /// 保持非桌面插件图层（如桌面宠物）位于顶栏/Dock 之上
+    pub fn raise_top_layers(&self) {
+        for l in &self.layers {
+            if !l.deep && l.surf.shown.get() { l.surf.raise(); }
+        }
     }
     /// 图层正在用的图片
     pub fn layer_pics(&self) -> Vec<String> {
@@ -255,7 +265,6 @@ impl App {
         true
     }
 }
-fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 /// 点到矩形的距离，在里面是 0
 fn gap(m: (f32, f32), at: (f32, f32), size: (f32, f32)) -> f32 { (at.0 - m.0).max(m.0 - at.0 - size.0).max(0.0).hypot((at.1 - m.1).max(m.1 - at.1 - size.1).max(0.0)) }
 /// 挨得很近的几段并成一段

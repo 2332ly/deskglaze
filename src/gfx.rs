@@ -795,6 +795,17 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
+
+pub fn transient(class: &str) -> bool {
+    crate::view::is_shell(class) || matches!(class, "#32768" | "tooltips_class32" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+}
+
+fn intercepts(area: RECT, r: RECT, ex: u32) -> bool {
+    ex & WS_EX_TRANSPARENT.0 == 0 && r.left < r.right && r.top < r.bottom
+        && r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top
+}
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -829,11 +840,50 @@ impl Surface {
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
             if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
+    }
+    pub fn bounds(&self) -> RECT { RECT { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h } }
+    /// 几何不变时不重画。只有首次显示才会改变 Z 序，调用方据此恢复弹层。
+    pub fn show_sensor(&mut self, g: &Gfx, q: (i32, i32, i32, i32)) -> bool {
+        let shown = self.shown.get();
+        if q.2 <= 0 || q.3 <= 0 {
+            if shown { self.show(false); }
+            return false;
+        }
+        if shown && (self.x, self.y, self.w, self.h) == q { return false; }
+        self.place(q.0, q.1, q.2, q.3);
+        let r = R::new(0.0, 0.0, q.2 as f32 / self.scale, q.3 as f32 / self.scale);
+        self.draw(g, |g| g.fill(r, 0.0, rgba(0, 0.02)));
+        !shown && self.shown.get()
+    }
+    /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
+    pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
+        if !self.shown.get() || area.left >= area.right || area.top >= area.bottom { return false; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        let mut covered = false;
+        unsafe {
+            let mut cur = self.hwnd;
+            for _ in 0..48 {
+                let Ok(p) = GetWindow(cur, GW_HWNDPREV) else { break };
+                if p.0.is_null() { break; }
+                cur = p;
+                if !IsWindowVisible(p).as_bool() { continue; }
+                let mut r = RECT::default();
+                if GetWindowRect(p, &mut r).is_err() || !intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
+                    || ignore(p) || crate::tasks::cloaked(p) != 0 { continue; }
+                // 工具条上面可能还有菜单。不能一找到遮挡就越过菜单抢点击。
+                if transient(&crate::tasks::class_of(p)) { return false; }
+                covered = true;
+            }
+        }
+        covered
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
@@ -1357,6 +1407,17 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_overlay_and_adjacent_windows_do_not_block_sensor() {
+        let screen = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let edge = RECT { left: -1200, top: 992, right: -720, bottom: 1000 };
+        assert!(!intercepts(edge, screen, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0));
+        assert!(intercepts(edge, screen, WS_EX_TOPMOST.0));
+        assert!(!intercepts(edge, RECT { bottom: 992, ..screen }, 0));
+        assert!(!intercepts(edge, RECT { left: -720, ..screen }, 0));
+        assert!(intercepts(edge, RECT { bottom: 993, ..screen }, 0));
+    }
 
     #[test]
     fn laying() {

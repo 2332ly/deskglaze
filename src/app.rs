@@ -954,11 +954,13 @@ impl App {
     fn refresh(&mut self) {
         self.pending = false;
         let w = self.scan();
+        let mut fg_changed = false;
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
             let id = f.0 as isize;
             if self.fg != id {
                 self.fg = id;
+                fg_changed = true;
                 // 换了应用（Alt+Tab、弹出了新窗口）：不抢焦点的面板不会自己知道，这里替它收起
                 if !crate::quiet::fresh() { self.quiet_close(); }
                 if self.plugins.wants_window() { self.plugins.window(&tasks::title_of(f), &tasks::exe_of(taskbar::pid_of(f)).unwrap_or_default()); }
@@ -969,6 +971,7 @@ impl App {
             self.flash.remove(&id);
         }
         self.check_full();
+        if fg_changed { self.heal_z_order(); }
         let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon, w.away)).collect::<Vec<_>>();
         let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
         let changed = ids(&w) != ids(&self.wins);
@@ -1302,7 +1305,11 @@ impl App {
     }
 
     /// 开着的各个面板
-    fn fades(&self) -> impl Iterator<Item = &Popup> { [&self.pop, &self.sub, &self.prefs, &self.toast].into_iter().chain(self.rest.iter().flat_map(|v| [&v.pop, &v.sub])).flatten() }
+    fn fades(&self) -> impl Iterator<Item = &Popup> {
+        [&self.pop, &self.sub, &self.prefs].into_iter()
+            .chain(self.rest.iter().flat_map(|v| [&v.pop, &v.sub]))
+            .chain([&self.toast]).flatten()
+    }
     /// 面板的打开、关闭动画按现在的设置来；打开或关闭面板之前调用
     pub fn pop_fx(&self) {
         let mut on = windows::core::BOOL(1);
@@ -1342,7 +1349,7 @@ impl App {
                     a.draw_bar();
                     if was != a.bar.hidden() {
                         // 岛融在顶栏里时，顶栏收起后要换回自己的底色
-                        if !a.away() { a.eq = None; a.isle_top(); a.island_draw(); }
+                        if !a.away() { a.eq = None; a.island_draw(); }
                         a.plug_tick();
                     }
                 });
@@ -1463,11 +1470,19 @@ impl App {
             Ev::FullScreen => self.dirty(),
             Ev::TaskbarState => self.timer(T_RESERVE, 500),
             Ev::Timer(T_BUSY) => self.busy_draw(),
-            // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问
-            Ev::Timer(T_TIPS) => if self.shows("ime") && !self.all_full() && self.fg != 0 {
-                let (at, ago) = sys::last_input();
-                if self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000)) { self.ime_poll(true); }
-            },
+            // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问；
+            // 顺带复用该 250ms 节拍在有近期输入时补检边缘感应条（覆盖拖拽松手与远程绝对定位跳变）
+            Ev::Timer(T_TIPS) => {
+                if !self.all_full() {
+                    let (at, ago) = sys::last_input();
+                    if self.shows("ime") && self.fg != 0
+                        && self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000))
+                    {
+                        self.ime_poll(true);
+                    }
+                    self.edge_poll(ago);
+                }
+            }
             Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
             Ev::Timer(T_CLOCK) => {
@@ -1487,6 +1502,7 @@ impl App {
             }
             Ev::Timer(T_IME) => {
                 self.check_full();
+                self.heal_z_order();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
                 fx::tend(&if on { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });
@@ -1673,7 +1689,8 @@ impl App {
 
     /// 鼠标离开一会儿了：收回 Dock 的放大、顶栏和窗口预览
     fn leave_check(&mut self) {
-        let over_dock = self.dock.cursor_over() || self.dock.cursor_at().is_some();
+        let dock_pt = self.dock.cursor_on_dock();
+        let over_dock = dock_pt.is_some();
         let over_bar = self.bar.cursor_over();
         if !over_dock && !over_bar {
             self.dock.hover_mute = None;
@@ -1684,12 +1701,21 @@ impl App {
         if self.bar.mouse && !over_bar {
             self.bar.mouse = false;
             self.bar.dirty = true;
-        } else if self.bar.mouse && over_bar && self.cfg.bar_autohide && self.bar.hover.is_none() {
+        } else if self.bar.mouse && over_bar && self.cfg.bar_autohide {
             self.timer(T_LEAVE, 220);
         }
         if self.dock.mouse.is_some() && self.dock.drag.is_none() {
             // 底板和屏幕边缘之间的空隙是透明的，鼠标从那里离开时没有消息，要自己接着看
-            if !over_dock { self.dock_left(); } else if self.cfg.autohide { self.timer(T_LEAVE, 220); }
+            if let Some(now) = dock_pt {
+                // 光标停在原处等待 Dock 滑上来时，同步一次真实坐标以校准放大中心和图标命中
+                if self.dock.mouse != Some(now) {
+                    self.dock.mouse = Some(now);
+                    self.dock.dirty = true;
+                }
+                if self.cfg.autohide { self.timer(T_LEAVE, 220); }
+            } else {
+                self.dock_left();
+            }
         }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
         let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
@@ -1768,6 +1794,98 @@ impl App {
         }
     }
     pub fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
+
+    // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
+    // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
+    fn is_own_overlay(&self, h: HWND) -> bool {
+        self.is_isle(h.0 as isize) || self.fades().any(|p| p.has_hwnd(h.0 as isize))
+    }
+
+    fn sensors(&self) -> impl Iterator<Item = &Surface> {
+        std::iter::once((self.full, &self.dock, &self.bar))
+            .chain(self.rest.iter().map(|v| (v.full, &v.dock, &v.bar)))
+            .filter(|(full, _, _)| !full)
+            .flat_map(|(_, d, b)| [&d.sensor, &b.sensor])
+            .filter(|s| s.shown.get())
+    }
+
+    /// 最后统一恢复各屏弹层，父菜单先于子菜单。设置本身是普通窗口，不能抢前台。
+    pub fn raise_overlays(&self) {
+        self.isle_top();
+        for root in self.fades() {
+            for p in std::iter::successors(Some(root), |p| p.child.as_deref()) {
+                if p.surf.shown.get() && !matches!(p.kind, Kind::Settings) { p.surf.raise(); }
+            }
+        }
+    }
+
+    pub fn raise_sensors(&self) {
+        for s in self.sensors() { s.raise(); }
+        self.raise_overlays();
+    }
+
+    /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
+    pub fn raise_view_chrome(&self) {
+        self.raise_top_layers();
+        self.raise_sensors();
+    }
+
+    /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
+    fn heal_z_order(&self) {
+        if !crate::dock::live_cursor() { return; }
+        let mut raised = false;
+        for s in self.sensors() {
+            if s.covered_by(s.bounds(), |p| self.is_own_overlay(p) || self.sensors().any(|q| q.hwnd == p)) {
+                s.raise();
+                raised = true;
+            }
+        }
+        if raised { self.raise_overlays(); }
+    }
+
+    /// 移动、触屏按下和轮询共用同一个入口。mouse 在首帧前就置位，迟到的消息不能重复提顶。
+    pub fn wake_dock_from_sensor(&mut self, x: i32, y: i32) {
+        if self.full || !self.cfg.dock_on() || !self.cfg.autohide || self.dock.duck
+            || !self.dock.sensor.shown.get() || self.dock.mouse.is_some() { return; }
+        let d = &mut self.dock;
+        d.mouse = Some(d.pt(d.sensor.x + x - d.surf.x, d.sensor.y + y - d.surf.y));
+        d.dirty = true;
+        if crate::dock::live_cursor() {
+            fx::warm();
+            if self.dock.surf.covered_by(self.dock_area(), |p| taskbar::pid_of(p) == std::process::id()) {
+                self.dock.surf.raise();
+                self.raise_view_chrome();
+            }
+        }
+        self.timer(T_LEAVE, 450);
+    }
+
+    pub fn wake_bar_from_sensor(&mut self) {
+        if self.full || !self.cfg.bar_on() || !self.cfg.bar_autohide || !self.bar.sensor.shown.get() || self.bar.mouse { return; }
+        self.bar.mouse = true;
+        self.bar.dirty = true;
+        self.timer(T_LEAVE, 450);
+    }
+
+    /// 拖拽松手或远程绝对定位后可能没有移动消息。先命中可见感应条，再检查实际接收输入的窗口。
+    fn edge_poll(&mut self, ago: u32) {
+        if ago > 600 || !crate::dock::live_cursor() || self.sensors().next().is_none() { return; }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() { return; }
+        let Some(id) = self.sensors().find(|s| in_rect(pt, s.bounds())).map(|s| s.hwnd.0 as isize) else { return };
+        if crate::dock::button_down() { return; }
+        let h = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+        let own_non_overlay = taskbar::pid_of(h) == std::process::id() && !self.is_own_overlay(h);
+        if h.0 as isize != id && !own_non_overlay { return; }
+        let to = self.view_of(id);
+        self.at_view(to, |a| {
+            if id == a.dock.sensor.hwnd.0 as isize {
+                a.wake_dock_from_sensor(pt.x - a.dock.sensor.x, pt.y - a.dock.sensor.y);
+            } else if id == a.bar.sensor.hwnd.0 as isize {
+                a.wake_bar_from_sensor();
+            }
+        });
+    }
 
     pub fn note(&mut self, n: usize) {
         match n {
@@ -2015,6 +2133,16 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::transient;
+
+    #[test]
+    fn menus_and_ime_are_exempt_from_edge_repair() {
+        for class in ["#32768", "tooltips_class32", "MSCTFIME UI", "IME", "Xaml_WindowedPopupClass", "Windows.UI.Core.CoreWindow"] {
+            assert!(transient(class));
+        }
+        assert!(!transient("RemoteToolbar"));
+    }
+
     #[test]
     fn save_retries_are_bounded() {
         let mut tries = 0;
