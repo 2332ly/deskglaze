@@ -1593,6 +1593,7 @@ impl App {
         g.text(t, b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
         r.hit(c, Act::PlugPage(crate::store::PAGE.into()));
         r.y += c.h + 12.0;
+        for (id, why) in &crate::store::SHOP.lock().unwrap().banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
         let kinds: Vec<String> = self.plugins.list.iter().map(|p| crate::store::kind(&p.tag)).collect();
         let kinds = crate::store::SHOP.lock().unwrap().kinds(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1882,8 +1883,11 @@ impl App {
             4 => t!("set.source.m2"),
             5 => t!("set.source.own"),
             2 => t!("set.source.cdn"),
+            _ if crate::dist::on(crate::dist::Role::Store) => t!("set.source.auto.cn"),
             _ => t!("set.source.auto"),
         });
+        for (id, why) in &s.banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
+        if s.look && !s.loading && s.err.is_empty() { r.note(t!("set.store.look")); }
         if !s.err.is_empty() { r.note(&s.err); }
         if s.late && !s.loading && s.err.is_empty() { r.note(t!("set.store.late")); }
         if s.list.is_empty() { r.note(if s.loading { t!("set.store.loading") } else if s.err.is_empty() { t!("set.store.empty") } else { "" }); }
@@ -1945,16 +1949,30 @@ impl App {
         // 作者和版本
         let by = |e: &store::Entry| { let n = if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }; if e.version.is_empty() { n.to_string() } else { format!("{n} · {}", e.version) } };
         // 没装过或要更新，但这个程序太旧
-        let stuck = |e: &store::Entry| e.too_new() && e.have != Have::Same;
+        let stuck = |e: &store::Entry| e.too_new() && !matches!(e.have, Have::Same | Have::Newer);
+        // 点过一次、等着确认的：把要紧的都写出来
+        let asked = |e: &store::Entry| !s.ask.is_empty() && s.ask == crate::catalog::key(e);
+        let quiz = |e: &store::Entry, q: R, rad: f32| {
+            g.fill(q, rad, rgba(0x14161F, 0.95));
+            let p = e.pick.as_ref();
+            let mut v = vec![(by(e), true), (p.map_or("", |p| p.repo()).to_string(), false)];
+            if crate::catalog::risky(e) { v.push((t!("set.store.ask.run").into(), true)); }
+            if let Some(p) = p.filter(|p| !p.more.is_empty()) { let t = plugin::perm_text(&plugin::perms(&p.more.join(","))); v.push((if t.is_empty() { t!("set.store.ask.more").into() } else { t!("set.store.ask.perm", t) }, true)); }
+            if e.have == Have::Edited { v.push((t!("set.store.ask.edited").into(), true)); }
+            let mut y = q.y + 7.0;
+            for (t, hot) in v { for l in crate::panel::wrap(g, &t, 11.0, q.w - 20.0, 2) { if y + 15.0 > q.y + q.h { return; } g.text(&l, R::new(q.x + 10.0, y, q.w - 14.0, 15.0), 11.0, false, Al::L, rgba(0xFFFFFF, if hot { 0.95 } else { 0.65 })); y += 15.0; } y += 2.0; }
+        };
         // 会运行脚本的什么都能做，不必再列权限
         let may = |e: &store::Entry| if e.run { t!("set.store.script").to_string() } else { plugin::perm_text(&e.perms) };
         // 按钮：(文字, 是否显眼, 动作)
         let deed = |e: &store::Entry| match e.have {
             _ if s.busy.as_deref() == Some(e.id.as_str()) => (t!("set.store.busy"), false, Act::None),
+            Have::No | Have::Differs | Have::Edited if s.look => (t!("set.store.get"), false, Act::None),
+            _ if asked(e) => (t!("set.store.ask.go"), true, Act::StoreGet(e.id.clone())),
             Have::No => (t!("set.store.get"), true, Act::StoreGet(e.id.clone())),
-            Have::Differs => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
-            Have::Same if self.plugins.list.iter().any(|x| x.id == e.id && x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
-            Have::Same => (t!("set.enable"), false, Act::Plug(e.id.clone())),
+            Have::Differs | Have::Edited => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
+            Have::Same | Have::Newer if self.plugins.list.iter().any(|x| x.id == e.id && x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
+            Have::Same | Have::Newer => (t!("set.enable"), false, Act::Plug(e.id.clone())),
         };
         if let Some(e) = top {
             // 左边预览图，右边名称、说明和按钮
@@ -1971,6 +1989,7 @@ impl App {
                 let shot = R::new(c.x, c.y, iw, c.h);
                 if shot_k < 1.0 { hold(shot, 14.0, m1); }
                 match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k), None if !m1 => cover(e, shot, 14.0), _ => {} }
+                if asked(e) { quiz(e, shot, 14.0); }
                 g.stroke(c.inset(0.75), 13.5, C { a: 0.55, ..g.accent }, 1.5);
                 let (x, w) = (shot.x + shot.w + 16.0, c.w - iw - 32.0);
                 let tag = t!("set.store.top");
@@ -2009,7 +2028,8 @@ impl App {
             let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
             if shot_k < 1.0 { hold(shot, 12.0, m1); }
             match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => cover(e, shot, 12.0), _ => {} }
-            let tag = may(e);
+            if asked(e) { quiz(e, shot, 12.0); }
+            let tag = if asked(e) { String::new() } else { may(e) };
             if !tag.is_empty() {
                 let w = (g.width(&tag, 10.5, false) + 16.0).min(c.w - 16.0);
                 let q = R::new(c.x + c.w - 8.0 - w, c.y + 8.0, w, 20.0);
@@ -2038,7 +2058,8 @@ impl App {
         r.note(t!("set.store.note1"));
         r.note(t!("set.store.note2"));
     }
-    fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force); }
+    fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
+    fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
     /// 插件文件有增减：重新扫描并刷新各处
     pub fn plug_reload(&mut self, force: bool) {
@@ -2382,6 +2403,8 @@ impl App {
                 self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
+                // 被撤销的可以停用，不能再启用
+                if !self.plugins.list.iter().any(|p| p.id == id && p.on) && crate::store::SHOP.lock().unwrap().banned.iter().any(|b| b.0 == id) { return self.draw_pop(); }
                 let mut all: Vec<String> = self.plugins.list.iter().map(|p| p.id.clone()).collect();
                 // 与列表里没记过的排法一致
                 all.sort();

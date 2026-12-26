@@ -10,9 +10,11 @@ mod autostart;
 mod bar;
 mod beat;
 mod canvas;
+mod catalog;
 mod center;
 mod config;
 mod desk;
+mod dist;
 mod dock;
 mod drop;
 mod fade;
@@ -363,6 +365,8 @@ fn main() {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
+        // 换回更新前的插件，见 docs/distribution.md
+        Some("--restore-plugin") => { lang::set(config::Config::pick_lang()); catalog::restore(args.get(1).map(String::as_str)); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--admin-update") => { admin::update(); return; }
         Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }

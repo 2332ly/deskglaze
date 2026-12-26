@@ -515,6 +515,7 @@ impl App {
             cfg.pins = import_pins();
             cfg.save();
         }
+        crate::catalog::recover(&crate::config::dir());
         // 先读插件：主题要在建窗口之前换好
         let mut plugins = crate::plugin::Host::default();
         if !cfg.plugins.is_empty() { plugins.load(&cfg, false); }
