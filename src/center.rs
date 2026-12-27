@@ -150,6 +150,7 @@ impl App {
                         match (self.icons.note(n.id), self.note_pic(n)) {
                             (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
                             (_, Some(b)) => g.image(&b, q, 1.0),
+                            _ if crate::update::own_note(n.id) => { g.fill(q, 9.0, g.accent); g.glyph(self.note_icon(n), q, 17.0, rgba(0xFFFFFF, 1.0)); }
                             _ => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }
                         }
                     }

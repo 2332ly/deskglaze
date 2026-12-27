@@ -42,6 +42,7 @@ mod migrate;
 mod monitor;
 mod ncm;
 mod panel;
+mod people;
 mod notify;
 mod osd;
 mod pinyin;

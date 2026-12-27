@@ -551,6 +551,18 @@ pub fn run() {
                 with(|a| { a.open_prefs(); say(format!("重新打开后在取: {}", store::SHOP.lock().unwrap().loading)); });
                 storewait(30);
             }
+            // 有更新时留在通知中心：假的主程序新版本，清掉后再来一次不应回来
+            "updhold" => {
+                let own = || notify::LIST.lock().unwrap().iter().filter(|n| update::own_note(n.id)).map(|n| format!("{}｜{}", n.title, n.body)).collect::<Vec<_>>();
+                let id = || notify::LIST.lock().unwrap().iter().find(|n| update::own_note(n.id)).map(|n| n.id);
+                with(|a| { a.cfg.update = true; a.update_state(Some(true)); a.update_note(); });
+                pump(1500);
+                say(format!("有新版本: {:?}", own()));
+                with(|a| { a.cfg.own_toasts = false; a.cfg.dnd = true; a.update_note(); });
+                pump(800);
+                say(format!("勿扰时再查一次: {:?}", own()));
+                if v == "clear" { if let Some(i) = id() { with(|a| a.run(popup::Act::NoteDel(i))); } pump(1200); say(format!("清掉后: {:?}", own())); with(|a| a.update_note()); pump(1200); say(format!("再查一次: {:?}", own())); }
+            }
             // 后台看一次插件目录：有更新时弹横幅，点了进商店
             "plugnote" => {
                 with(|a| { a.cfg.update = true; a.cfg.own_toasts = true; a.update_tick(); });
@@ -564,8 +576,10 @@ pub fn run() {
             "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
             "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
             "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }
+            // 目录里还没有精选和安装次数时，先放几个假的看样子
+            "storehot" => { for (i, e) in store::SHOP.lock().unwrap().list.iter_mut().enumerate() { e.installs = (i as u64 * 7919) % 23_000; e.best = ["island", "lyrics", "weather", "todo"].iter().position(|x| *x == e.id); } with(|a| a.draw_prefs()); pump(200); }
             // 模拟主人改过文件
-            "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(); pump(100); storewait(1); }
+            "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(0); pump(1500); storewait(1); }
             "storedrop" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugDrop(v.into())))); pump(300); storewait(1); say(format!("卸载 {v}: 还在={} 旧文件夹 {}", plugin::user_dir().join(v).exists(), std::fs::read_dir(config::dir().join("plugins-old")).map(|d| d.count()).unwrap_or(0))); }
             // 拖动进度条到 v%，松手前后各报告一次
             "idrag" => with(|a| {
@@ -1695,6 +1709,24 @@ pub fn run() {
             // 当前输入法和它的图标
             "ime" => with(|a| say(format!("输入法「{}」图标={} 名字={} {:?}", a.st.ime, a.st.ime_pic, a.st.ime_name, a.st.tip))),
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
+            // 切换左侧菜单，把过渡的每一帧存下来：tabfilm:从,到
+            "tabfilm" => {
+                let (from, to) = v.split_once(',').map(|(a, b)| (a.parse().unwrap_or(0usize), b.parse().unwrap_or(1usize))).unwrap_or((0, 1));
+                with(|a| { if a.prefs.is_none() { a.open_prefs(); } a.in_prefs(|a| a.setting(popup::Act::Tab(from))); });
+                pump(700);
+                let shot = |k: usize| with(|a| if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("tab{from}-{to}-{k:02}.bmp"))); });
+                shot(0);
+                let t = Instant::now();
+                with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(to))));
+                say(format!("切到第{to}页 {:.1} ms", t.elapsed().as_secs_f32() * 1000.0));
+                shot(1);
+                for k in 2..12 { std::thread::sleep(Duration::from_millis(12)); with(|a| if a.animating() { a.tick(); }); shot(k); }
+                pump(500);
+                shot(98);
+                // 整个重画一遍，应该和过渡停下来时一模一样
+                with(|a| a.draw_prefs());
+                shot(99);
+            }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
             // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟

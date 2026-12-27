@@ -171,6 +171,14 @@ fn last() -> u64 { recall("last").and_then(|v| v.parse().ok()).unwrap_or(0) }
 fn mark(tag: &str, t: &SYSTEMTIME) -> String { format!("{tag} {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) }
 fn today(tag: &str) -> String { mark(tag, &unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }) }
 
+/// 通知中心里这几条现在说的是哪个版本：(编号, 版本)。主人清掉时按它记
+static ABOUT: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+/// 记录用的名字；主程序的两种编号说的是同一件事
+fn hid(id: u32) -> &'static str { match id { NOTE_PLUGS => "hid_plugs", NOTE_HELP => "hid_helper", _ => "hid_app" } }
+/// 主人把它们从通知中心清掉了：同样的更新不再放回去
+pub fn dismissed(ids: &[u32]) { let v = ABOUT.lock().unwrap().clone(); for (id, what) in v.iter().filter(|a| ids.contains(&a.0)) { keep(hid(*id), what); } }
+fn plugs_title(v: &[(String, String)]) -> String { t!("update.plugs", v.len()) }
+fn plugs_body(v: &[(String, String)]) -> String { t!("update.plugs.go", v.iter().map(|n| n.1.as_str()).take(3).collect::<Vec<_>>().join(" · ")) }
 /// 有没有没提醒过的插件更新。old 是提醒过的，空格隔开；有新的才返回要记下的
 fn fresh<'a>(old: Option<&str>, now: impl Iterator<Item = &'a str>) -> Option<String> {
     let (old, now): (Vec<&str>, Vec<&str>) = (old.unwrap_or("").split(' ').collect(), now.collect());
@@ -676,6 +684,7 @@ impl App {
     /// 后台有了结果：重画设置页，需要时弹横幅。勿扰、全屏时先不弹，下个小时再看；设置页里始终能看到
     pub fn update_note(&mut self) {
         self.draw_prefs();
+        self.update_hold();
         let open = self.prefs.as_ref().is_some_and(|p| !p.min);
         let found = {
             let mut u = UP.lock().unwrap();
@@ -695,6 +704,32 @@ impl App {
         crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
         self.next_toast();
     }
+    /// 还没装的更新一直留在通知中心，装好了自动消失；横幅错过了也找得到
+    fn update_hold(&self) {
+        let mut v: Vec<(u32, String, String, String)> = vec![];
+        if let Some(r) = UP.lock().unwrap().rel.as_ref().filter(|_| self.cfg.update) {
+            let get = r.file.is_some();
+            v.push((if get { NOTE_GET } else { NOTE_SEE }, r.tag.clone(), t!("update.found", show(r.ver)), if get { t!("update.found.go") } else { t!("update.view") }.into()));
+        }
+        if self.cfg.admin && crate::admin::stale() { v.push((NOTE_HELP, crate::admin::ver(), t!("update.helper").into(), t!("update.helper.go").into())); }
+        v.retain(|n| recall(hid(n.0)).as_deref() != Some(n.1.as_str()));
+        let new = if self.cfg.update { self.plugs_new() } else { Some(vec![]) };
+        match new {
+            // 清掉以后又有别的插件更新了，才再放回来
+            Some(new) => if fresh(recall(hid(NOTE_PLUGS)).as_deref(), new.iter().map(|n| n.0.as_str())).is_some() { v.push((NOTE_PLUGS, new.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(" "), plugs_title(&new), plugs_body(&new))); },
+            // 清单正在取，先不动它
+            None => if let Some(n) = crate::notify::LIST.lock().unwrap().iter().find(|n| n.id == NOTE_PLUGS) { let what = ABOUT.lock().unwrap().iter().find(|a| a.0 == NOTE_PLUGS).map(|a| a.1.clone()).unwrap_or_default(); v.push((NOTE_PLUGS, what, n.title.clone(), n.body.clone())); },
+        }
+        *ABOUT.lock().unwrap() = v.iter().map(|n| (n.0, n.1.clone())).collect();
+        crate::notify::hold(v.into_iter().map(|(id, _, title, body)| crate::notify::Note { id, app: "DeskGlaze".into(), aumid: String::new(), title, body, time: 0 }).collect());
+    }
+    /// 启用着的插件里有更新的：(插件和版本, 名称)。清单正在取、过期了时说不准，返回 None
+    fn plugs_new(&self) -> Option<Vec<(String, String)>> {
+        let s = store::SHOP.lock().unwrap();
+        if s.loading || s.look { return None; }
+        Some(s.list.iter().filter(|e| self.plugins.list.iter().any(|p| p.on && p.id == e.id && e.newer(&p.version)))
+            .filter_map(|e| Some((format!("{}:{}", e.id, e.pick.as_ref()?.pack.sha.get(..12)?), e.name.clone()))).collect())
+    }
     /// 主程序更新后管理员助手还是旧的，替换它要过一次 UAC，不能悄悄做，只能提醒
     fn helper_note(&self) -> Option<(u32, String, String)> {
         if !self.cfg.admin || !crate::admin::stale() { return None; }
@@ -704,12 +739,9 @@ impl App {
     /// 启用着的插件有更新：同一个更新只提醒一次。主人改过的不算
     fn plugs_note(&self) -> Option<(u32, String, String)> {
         if !self.cfg.update { return None; }
-        let s = store::SHOP.lock().unwrap();
-        if s.loading || s.look { return None; }
-        let new: Vec<(String, &str)> = s.list.iter().filter(|e| e.have == store::Have::Differs && !e.too_new() && self.plugins.list.iter().any(|p| p.on && p.id == e.id))
-            .filter_map(|e| Some((format!("{}:{}", e.id, e.pick.as_ref()?.pack.sha.get(..12)?), e.name.as_str()))).collect();
+        let new = self.plugs_new()?;
         keep("plugs", &fresh(recall("plugs").as_deref(), new.iter().map(|n| n.0.as_str()))?);
-        Some((NOTE_PLUGS, t!("update.plugs", new.len()), t!("update.plugs.go", new.iter().map(|n| n.1).take(3).collect::<Vec<_>>().join(" · "))))
+        Some((NOTE_PLUGS, plugs_title(&new), plugs_body(&new)))
     }
     /// 点了自己的横幅：打开设置里的「更新」，需要时开始下载；助手的直接去更新
     pub fn update_open(&mut self, id: u32) {
@@ -719,7 +751,7 @@ impl App {
             return;
         }
         self.open_prefs();
-        if id == NOTE_PLUGS { return self.in_prefs(|a| a.setting(Act::PlugPage(store::PAGE.into()))); }
+        if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::Tab(crate::settings::PLUG)); a.setting(Act::PlugKind(store::UP.into())); }); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }

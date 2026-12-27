@@ -897,7 +897,7 @@ impl App {
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
     /// 没有应用图标时画的符号
-    pub fn note_icon(&self, n: &Note) -> u32 { n.plug().and_then(|id| self.plugins.list.iter().find(|p| p.id == id)).map(|p| p.say_icon).filter(|c| *c != 0).unwrap_or(0xEA8F) }
+    pub fn note_icon(&self, n: &Note) -> u32 { n.plug().and_then(|id| self.plugins.list.iter().find(|p| p.id == id)).map(|p| p.say_icon).filter(|c| *c != 0).unwrap_or(if crate::update::own_note(n.id) { 0xE896 } else { 0xEA8F }) }
     pub fn draw_toast(&mut self) {
         if self.away() { return self.home(|a| a.draw_toast()); }
         let Some(mut p) = self.toast.take() else { return };
@@ -2182,7 +2182,6 @@ impl App {
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里
             Act::NoteOpen(i, _) if crate::update::own_note(*i) => return self.update_open(*i),
-            Act::NoteDel(i) if crate::update::own_note(*i) => return,
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {
