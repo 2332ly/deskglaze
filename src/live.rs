@@ -24,7 +24,7 @@ pub(crate) const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 可选应用窗口受击互动/复原 */ WinHit(String, String, f32, f32), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -186,6 +186,23 @@ pub fn parse(s: &str) -> Option<Msg> {
         }
         "log" => What::Log(short("level", 8), short("text", 500)),
         "layer" => What::Layer(layer(&o)),
+        "shake" => {
+            let win = short("win", 24);
+            let dx = word(&o, "dx").parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(-18.0, 18.0);
+            let dy = word(&o, "dy").parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(-18.0, 18.0);
+            if win.is_empty() || !win.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            What::WinHit(win, "shake".into(), dx, dy)
+        }
+        "winhit" => {
+            let win = short("win", 24);
+            let mode = short("mode", 16);
+            if !matches!(mode.as_str(), "shake" | "shove" | "squeeze" | "pull" | "unmax" | "collapse" | "restore") { return None; }
+            let ok_win = if mode == "restore" { win == "*" || (!win.is_empty() && win.bytes().all(|b| b.is_ascii_hexdigit())) } else { !win.is_empty() && win.bytes().all(|b| b.is_ascii_hexdigit()) };
+            if !ok_win { return None; }
+            let dx = word(&o, "dx").parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-140.0, 140.0);
+            let dy = word(&o, "dy").parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-140.0, 140.0);
+            What::WinHit(win, mode, dx, dy)
+        }
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -223,6 +240,19 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Set(r, ok, ov) if x.0 == gen && x.1.id == id && *r == rev && *ok == k => Some(ov), _ => None });
             if let Some(ov) = old { *ov = val; return false; }
             What::Set(rev, k, val)
+        }
+        What::WinHit(win, mode, dx, dy) => {
+            if mode == "restore" {
+                v.retain(|x| !(x.0 == gen && x.1.id == id && matches!(x.1.what, What::WinHit(..))));
+                What::WinHit(win, mode, 0.0, 0.0)
+            } else {
+                let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what {
+                    What::WinHit(ow, om, odx, ody) if x.0 == gen && x.1.id == id && *ow == win && *om == mode => Some((odx, ody)),
+                    _ => None,
+                });
+                if let Some((odx, ody)) = old { (*odx, *ody) = (dx, dy); return false; }
+                What::WinHit(win, mode, dx, dy)
+            }
         }
         w => w,
     };
@@ -351,6 +381,21 @@ mod tests {
         for s in [r#"{"x":5}"#, r#"{"x":6,"y":7}"#, "null", r#"{"x":8}"#, r#"{"y":9}"#] { push(&mut v, 1, m(l(s))); }
         let got: Vec<_> = v.iter().map(|x| match &x.1.what { What::Layer(l) => (l.x, l.y, l.gone), _ => unreachable!() }).collect();
         assert_eq!(got, [(Some(6.0), Some(7.0), false), (None, None, true), (Some(8.0), Some(9.0), false)]);
+    }
+    #[test]
+    fn winhits() {
+        let w = |s: &str| parse(s).map(|m| m.what);
+        assert_eq!(w(r#"{"t":"winhit","id":"a","win":"1a2b","mode":"shove","dx":80,"dy":-20}"#), Some(What::WinHit("1a2b".into(), "shove".into(), 80.0, -20.0)));
+        assert_eq!(w(r#"{"t":"winhit","id":"a","win":"*","mode":"restore","dx":0,"dy":0}"#), Some(What::WinHit("*".into(), "restore".into(), 0.0, 0.0)));
+        assert!(w(r#"{"t":"winhit","id":"a","win":"*","mode":"shove","dx":10,"dy":0}"#).is_none());
+        assert!(w(r#"{"t":"winhit","id":"a","win":"1a2b","mode":"bogus","dx":10,"dy":0}"#).is_none());
+        let mut q = vec![];
+        push(&mut q, 1, parse(r#"{"t":"winhit","id":"a","win":"1a2b","mode":"shove","dx":30,"dy":0}"#).unwrap());
+        push(&mut q, 1, parse(r#"{"t":"winhit","id":"a","win":"1a2b","mode":"shove","dx":75,"dy":10}"#).unwrap());
+        assert_eq!(q.len(), 1);
+        push(&mut q, 1, parse(r#"{"t":"winhit","id":"a","win":"*","mode":"restore","dx":0,"dy":0}"#).unwrap());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].1.what, What::WinHit("*".into(), "restore".into(), 0.0, 0.0));
     }
     #[test]
     fn reading() {

@@ -1005,7 +1005,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 待触发的窗口受击/复原动作：(插件, 窗口, 模式, dx, dy) */ pub win_hits: Vec<(String, String, String, f32, f32)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1351,11 +1351,12 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..));
+            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::WinHit(..) | What::Set(..));
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
+                What::WinHit(w, mode, dx, dy) => if p.may("layer") && p.may("layout") && self.win_hits.len() < 8 { self.win_hits.push((p.id.clone(), w, mode, dx, dy)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),

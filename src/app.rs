@@ -72,6 +72,8 @@ pub const T_SAVE: usize = 42;
 pub const T_OSD: usize = 43;
 /// 插件自定义面板的实时输入防抖
 pub const T_PANEL_IN: usize = 44;
+/// 插件可选窗口受击微震/推挤步进，见 layer.rs
+pub const T_SHAKE: usize = 45;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -117,8 +119,8 @@ pub struct Icons {
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
-    /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
-    stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
+    stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
     apps_tile: std::cell::Cell<bool>,
 }
@@ -236,14 +238,16 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| s.1);
-        let t = known.unwrap_or_else(|| {
+        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
+        let (t, max_dim) = known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
+            let max_dim = png_max_dim(file);
             let mut s = self.stamp.borrow_mut();
             if s.len() > 256 { s.clear(); }
-            s.insert(file.into(), (Instant::now(), t));
-            t
+            s.insert(file.into(), (Instant::now(), t, max_dim));
+            (t, max_dim)
         });
+        let size = size.min(max_dim);
         self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
@@ -324,6 +328,9 @@ pub struct App {
     pub spring: Option<crate::drop::Spring>,
     /// 插件放在屏幕上的画布
     pub layers: Vec<crate::layer::Layer>,
+    pub shakes: Vec<crate::layer::WinAnim>,
+    pub win_snaps: HashMap<isize, crate::layer::WinSnap>,
+    pub last_collapse: Instant,
     /// 开始菜单最近一次出现
     start_at: Instant,
     pub st: Status,
@@ -459,9 +466,23 @@ fn pack() -> HashMap<String, String> {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.restore_hit_windows(None);
         self.top.release();
         self.bot.release();
     }
+}
+
+/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048 桶里重复解码一份一模一样的 4MB 位图
+fn png_max_dim(file: &str) -> i32 {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(file) else { return 2048 };
+    let mut b = [0u8; 24];
+    if f.read_exact(&mut b).is_ok() && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 2048); }
+    }
+    2048
 }
 
 /// 把用不着的内存还给系统。打开一次应用面板要解开两百来个图标，关掉后这些内存已经释放，
@@ -621,7 +642,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
-            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
+            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], shakes: vec![], win_snaps: HashMap::new(), last_collapse: Instant::now() - std::time::Duration::from_secs(10), start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         a.wall();
@@ -1695,6 +1716,7 @@ impl App {
             Ev::Timer(T_SPRING) => self.spring_go(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
+            Ev::Timer(T_SHAKE) => self.shake_tick(),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
@@ -2225,6 +2247,12 @@ impl App {
                     }
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
+                if !self.plugins.win_hits.is_empty() { self.layer_win_hit(); }
+                if dirty && !matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
+                    let live = self.live_pics();
+                    self.icons.drop_pics(self.prefs.is_some(), &live);
+                    self.timer(T_TRIM, 5000);
+                }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
