@@ -482,24 +482,6 @@ pub fn is_fg_for(h: isize) -> bool {
 }
 pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
 pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseStatus { DirectOk, HelperSent, Failed }
-
-/// 投递关闭请求并区分同步直接成功、交由管理员助手异步转发与投递失败
-pub fn try_close_req(h: isize, req_id: u16) -> CloseStatus {
-    if !is_window(h) { return CloseStatus::Failed; }
-    let r = unsafe { PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) };
-    if r.is_ok() { return CloseStatus::DirectOk; }
-    if r.is_err_and(|e| e.code() == E_ACCESSDENIED) {
-        let sent = if req_id != 0 {
-            admin::try_send_ver_req(Op::CloseAck, req_id, h)
-        } else {
-            admin::try_send(Op::Close, h)
-        };
-        if sent { return CloseStatus::HelperSent; }
-    }
-    CloseStatus::Failed
-}
 pub fn zoom(h: isize) {
     if unsafe { IsZoomed(hw(h)) }.as_bool() { command(h, SC_RESTORE, Op::Restore) } else { command(h, SC_MAXIMIZE, Op::Max) }
 }

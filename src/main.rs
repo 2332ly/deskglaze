@@ -58,6 +58,7 @@ mod taskbar;
 mod tile;
 mod store;
 mod switcher;
+mod wincard;
 mod update;
 mod user;
 mod uwp;
@@ -151,16 +152,9 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
-/// 关闭请求最终结果（wParam = req_id: u16, lParam = 1 成功 / 0 失败）
-pub const WM_CLOSE_DONE: u32 = WM_APP + 24;
-/// Alt+Tab 钩子专用消息（lParam 携带 GetTickCount64 时间戳）与提权助手反向校验消息
+/// Alt+Tab 钩子专用消息（lParam 携带 session_id）
 pub const WM_ALTTAB_UP: u32 = WM_APP + 20;
 pub const WM_ALTTAB_CANCEL: u32 = WM_APP + 21;
-/// 供管理员助手反向核实主程序当前是否真正启用并注册了 Alt+Tab 热键
-pub const WM_ALTTAB_QUERY: u32 = WM_APP + 22;
-pub const ALTTAB_QUERY_MAGIC: usize = 0x4447_4154;
-pub const ALTTAB_QUERY_ACK: isize = 0x4447_4F4B;
-pub const ALTTAB_QUERY_OFF: isize = 0x4447_4E4F;
 /// Alt+Tab 步进与新周期消息（wParam: bit0=shift, bit1=is_new; lParam: session_id）
 pub const WM_ALTTAB_STEP: u32 = WM_APP + 23;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
@@ -180,7 +174,6 @@ pub enum Ev {
     AltTabStep(isize, u64, bool),
     AltTabUp(u64),
     AltTabCancel(u64),
-    CloseDone(u16, bool),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -300,26 +293,20 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (hook, created) = MSGS.with(|m| *m.borrow());
     match m {
-        WM_TIMER => emit(Ev::Timer(wp.0)),
+        WM_TIMER => { emit(Ev::Timer(wp.0)); winkey::ui_heartbeat(); }
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
-        WM_CLOSE_DONE => emit(Ev::CloseDone(wp.0 as u16, lp.0 != 0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
         WM_ALTTAB_STEP => {
             let (delta, is_new) = winkey::unpack_step_wp(wp.0);
             emit(Ev::AltTabStep(delta, lp.0 as u64, is_new));
+            winkey::ui_ack_step();
         }
-        WM_ALTTAB_UP => emit(Ev::AltTabUp(lp.0 as u64)),
-        WM_ALTTAB_CANCEL => emit(Ev::AltTabCancel(lp.0 as u64)),
-        WM_ALTTAB_QUERY => {
-            if wp.0 != ALTTAB_QUERY_MAGIC { return LRESULT(0); }
-            let ok = lp.0 == winkey::SHARED_ABI as isize
-                && app::ALT_TAB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
-            return LRESULT(if ok { ALTTAB_QUERY_ACK } else { ALTTAB_QUERY_OFF });
-        }
+        WM_ALTTAB_UP => { emit(Ev::AltTabUp(lp.0 as u64)); winkey::ui_heartbeat(); }
+        WM_ALTTAB_CANCEL => { emit(Ev::AltTabCancel(lp.0 as u64)); winkey::ui_heartbeat(); }
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
@@ -403,7 +390,6 @@ pub fn watch_windows(genie: bool, wobble: bool) {
     if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-pub fn ctl_hwnd() -> isize { APP_CTL.get().copied().unwrap_or(0) }
 
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }

@@ -50,7 +50,7 @@ impl Spot {
 pub enum Cmd {
     /// 动画结束后窗口已最小化 / 关闭；由 Dock 或菜单发起
     Min(isize, Spot),
-    Close(isize, Spot, u16),
+    Close(isize, Spot),
     /// 在标题栏按钮上按下了鼠标：提前备好画面，看接下来是最小化还是关闭
     Press(isize, Spot),
     /// 点击托盘图标收起主窗口：等待窗口隐藏后播放收起动画（bool = 点击前该窗口是否为前台）
@@ -65,7 +65,7 @@ pub enum Cmd {
     Quit,
 }
 impl Cmd {
-    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Quit => 0 } }
+    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Quit => 0 } }
     /// 种类编号：最小化、关闭排在 PRESS 之前
     fn kind(&self) -> u8 { match self { Cmd::Min(..) => 0, Cmd::Close(..) => 1, Cmd::Press(..) => PRESS, Cmd::Restore(..) => 3, Cmd::Open(..) => 4, Cmd::Drag(..) => 5, Cmd::Quit => 6, Cmd::Shrink(..) => 7, Cmd::TrayHide(..) => TRAY_HIDE, Cmd::Warm(..) => 9 } }
 }
@@ -75,7 +75,13 @@ const TRAY_HIDE: u8 = 8;
 #[derive(Clone, Copy, PartialEq)]
 enum Hurry { No, /** 有命令在等，尽快交出线程 */ Soon, /** 等不起（按在标题栏按钮上、退出），立即交出 */ Now }
 
-static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+static TX: Mutex<Option<Sender<(Cmd, Instant)>>> = Mutex::new(None);
+/// 关闭命令在通道/队列里积压超过该时长则放弃执行，防止恢复后误关用户已重新使用的窗口
+const CLOSE_MAX_AGE: Duration = Duration::from_secs(3);
+
+fn stale_close(c: &Cmd, enqueued_at: Instant, now: Instant) -> bool {
+    matches!(c, Cmd::Close(..)) && now.saturating_duration_since(enqueued_at) >= CLOSE_MAX_AGE
+}
 /// 透明期间打在窗口上的标记
 const MARK: PCWSTR = w!("DeskGlaze.Fade");
 /// 仅由临时预备路径关闭系统过渡时打的标记，方便退出或看门狗兜底恢复
@@ -89,14 +95,14 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
         if std::thread::Builder::new().name("fx".into()).spawn(move || run(rx)).is_err() { return Err(c); }
         *t = Some(tx);
     }
-    let r = t.as_ref().unwrap().send(c).map_err(|e| e.0);
+    let r = t.as_ref().unwrap().send((c, Instant::now())).map_err(|e| e.0.0);
     if r.is_err() { *t = None; }
     r
 }
 pub fn stop() {
     arm(false);
     shield_down(0, false);
-    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); }
+    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send((Cmd::Quit, Instant::now())); }
     rescue();
 }
 /// 开始往图标里收了：收起着的 Dock 探出来接
@@ -2114,8 +2120,8 @@ struct Warm { h: HWND, cap: Cap, at: Instant }
 
 /// queue：还没轮到的命令；cur：正在做的那条的（窗口, 种类）
 struct Fx {
-    rx: Receiver<Cmd>,
-    queue: std::collections::VecDeque<Cmd>,
+    rx: Receiver<(Cmd, Instant)>,
+    queue: std::collections::VecDeque<(Cmd, Instant)>,
     cur: (isize, u8),
     /** 这条命令何时轮到 */ began: Instant,
     flights: Vec<Flight>,
@@ -2131,40 +2137,14 @@ struct Fx {
     gpu: Option<Gpu>,
 }
 
-fn notify_close_done(req_id: u16, ok: bool) {
-    if req_id == 0 { return; }
-    let ctl = crate::ctl_hwnd();
-    if ctl != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(ctl as _)), crate::WM_CLOSE_DONE, WPARAM(req_id as usize), LPARAM(isize::from(ok)));
-        }
-    }
-}
-
 fn plain(c: &Cmd) {
     // 自检时还原窗口不抢主人的焦点
     #[cfg(feature = "shot")]
     if let (Cmd::Restore(h, _), None) = (c, crate::shot::real()) { unsafe { let _ = ShowWindowAsync(hw(*h), SW_SHOWNOACTIVATE); } return; }
-    match c {
-        Cmd::Min(h, _) => tasks::minimize(*h),
-        Cmd::Close(h, _, req_id) => {
-            if *req_id != 0 {
-                match tasks::try_close_req(*h, *req_id) {
-                    tasks::CloseStatus::DirectOk => notify_close_done(*req_id, true),
-                    tasks::CloseStatus::HelperSent => {}
-                    tasks::CloseStatus::Failed => notify_close_done(*req_id, false),
-                }
-            } else {
-                tasks::close(*h);
-            }
-        }
-        Cmd::Restore(h, _) => tasks::activate(*h),
-        Cmd::Shrink(h, _) => leave(*h),
-        _ => {}
-    }
+    match c { Cmd::Min(h, _) => tasks::minimize(*h), Cmd::Close(h, _) => tasks::close(*h), Cmd::Restore(h, _) => tasks::activate(*h), Cmd::Shrink(h, _) => leave(*h), _ => {} }
 }
 
-fn run(rx: Receiver<Cmd>) {
+fn run(rx: Receiver<(Cmd, Instant)>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         // 打开程序时处理器往往正忙：高刷新率的屏幕一帧只有几毫秒，排不上队就掉帧。平时都在等刷新，不占处理器
@@ -2174,8 +2154,11 @@ fn run(rx: Receiver<Cmd>) {
     loop {
         f.cur = (0, 0);
         let c = match f.queue.pop_front() {
-            // 排队期间情况可能变了（同一个窗口的动画已经由别的命令播起来），再筛一遍
-            Some(c) => match f.sift(c) { Some(c) => c, None => continue },
+            // 排队期间情况可能变了（同一个窗口的动画已经由别的命令播起来），再筛一遍；积压过久的关闭请求直接跳过
+            Some((c, at)) => {
+                if stale_close(&c, at, Instant::now()) { continue; }
+                match f.sift(c) { Some(c) => c, None => continue }
+            }
             None => {
                 let got = if !f.flights.is_empty() {
                     // 没有命令要办：接着画还在飞的画面
@@ -2193,7 +2176,10 @@ fn run(rx: Receiver<Cmd>) {
                         }
                     } else { match f.rx.recv() { Ok(c) => Some(c), Err(_) => return } }
                 };
-                match got.and_then(|c| f.take_in(c)) { Some(c) => c, None => continue }
+                match got.and_then(|(c, at)| {
+                    if stale_close(&c, at, Instant::now()) { return None; }
+                    f.take_in(c)
+                }) { Some(c) => c, None => continue }
             }
         };
         if matches!(c, Cmd::Quit) { return; }
@@ -2215,23 +2201,8 @@ fn run(rx: Receiver<Cmd>) {
     }
 }
 
-impl Drop for Fx {
-    fn drop(&mut self) {
-        for c in self.queue.drain(..) {
-            if let Cmd::Close(_, _, req_id) = c {
-                notify_close_done(req_id, false);
-            }
-        }
-        while let Ok(c) = self.rx.try_recv() {
-            if let Cmd::Close(_, _, req_id) = c {
-                notify_close_done(req_id, false);
-            }
-        }
-    }
-}
-
 impl Fx {
-    fn new(rx: Receiver<Cmd>) -> Fx {
+    fn new(rx: Receiver<(Cmd, Instant)>) -> Fx {
         Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, shots: vec![], idle: Instant::now(), gpu: None }
     }
     /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口
@@ -2244,22 +2215,13 @@ impl Fx {
     }
     /// 新来的命令要不要。不要的：同一个窗口的重复操作
     /// （连点 Dock 时前台窗口还没更新，会再发一次最小化；最小化、关闭途中又按到它的标题栏）
-    fn sift_with(&self, c: Cmd, on_drop: impl FnOnce(u16)) -> Option<Cmd> {
+    fn sift(&self, c: Cmd) -> Option<Cmd> {
         let (h, k) = (c.win(), c.kind());
-        let dup_cur = h != 0 && h == self.cur.0 && (k == self.cur.1 || k == PRESS && (self.cur.1 < PRESS || self.cur.1 == TRAY_HIDE));
+        if h != 0 && h == self.cur.0 && (k == self.cur.1 || k == PRESS && (self.cur.1 < PRESS || self.cur.1 == TRAY_HIDE)) { return None; }
         // 它的画面正往图标里收、或正往外展开：同方向的重复操作不要
         let same = |f: &Flight| if f.back { f.tail.is_none() && matches!(k, 3 | 4 | PRESS) } else { matches!(k, 0 | PRESS | TRAY_HIDE) || k == 1 && !f.iconic };
-        let dup_flight = h != 0 && self.flights.iter().any(|f| !f.dead && f.h.0 as isize == h && same(f));
-        if dup_cur || dup_flight {
-            if let Cmd::Close(_, _, req_id) = c {
-                if req_id != 0 { on_drop(req_id); }
-            }
-            return None;
-        }
+        if h != 0 && self.flights.iter().any(|f| !f.dead && f.h.0 as isize == h && same(f)) { return None; }
         Some(c)
-    }
-    fn sift(&self, c: Cmd) -> Option<Cmd> {
-        self.sift_with(c, |req_id| notify_close_done(req_id, false))
     }
     /// 收下一条命令。预热不排队：记下来等手上没事时办，免得打断正在等窗口消失的动画
     fn take_in(&mut self, c: Cmd) -> Option<Cmd> {
@@ -2272,8 +2234,11 @@ impl Fx {
     /// 收下新来的命令排队，并告诉正在办的命令要不要交出线程。
     /// 在飞的画面不受影响：它们照自己的节奏播完，不加速也不跳到终点
     fn hurry(&mut self) -> Hurry {
-        while let Ok(c) = self.rx.try_recv() { if let Some(c) = self.take_in(c) { self.queue.push_back(c); } }
-        if self.queue.iter().any(|c| matches!(c, Cmd::Press(..) | Cmd::Quit)) { Hurry::Now } else if self.queue.is_empty() { Hurry::No } else { Hurry::Soon }
+        while let Ok((c, at)) = self.rx.try_recv() {
+            if stale_close(&c, at, Instant::now()) { continue; }
+            if let Some(c) = self.take_in(c) { self.queue.push_back((c, at)); }
+        }
+        if self.queue.iter().any(|(c, _)| matches!(c, Cmd::Press(..) | Cmd::Quit)) { Hurry::Now } else if self.queue.is_empty() { Hurry::No } else { Hurry::Soon }
     }
     /// 手上没有命令、也没有画面在飞时：办预热，照看预先取着的画面，留预览
     fn serve(&mut self) {
@@ -2457,7 +2422,7 @@ impl Fx {
 
     fn play(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
         match c {
-            Cmd::Min(h, s) | Cmd::Close(h, s, _) | Cmd::Press(h, s) | Cmd::TrayHide(h, s, _) => self.vanish(c, hw(*h), *s, done),
+            Cmd::Min(h, s) | Cmd::Close(h, s) | Cmd::Press(h, s) | Cmd::TrayHide(h, s, _) => self.vanish(c, hw(*h), *s, done),
             Cmd::Restore(h, s) | Cmd::Open(h, s) => self.appear(c, hw(*h), *s, done),
             Cmd::Drag(h) => self.drag(hw(*h)),
             Cmd::Shrink(..) => { *done = true; self.shrink(c) }
@@ -2473,9 +2438,9 @@ impl Fx {
         // 每个替身都会有一条命令跟着来，等齐了一起飞
         loop {
             self.hurry();
-            let (more, rest): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|c| matches!(c, Cmd::Shrink(..)));
+            let (more, rest): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|(c, _)| matches!(c, Cmd::Shrink(..)));
             self.queue = rest.into();
-            for c in more { if let Cmd::Shrink(h, s) = c { if !all.iter().any(|x| x.0 == h) { all.push((h, s)); } } }
+            for (c, _) in more { if let Cmd::Shrink(h, s) = c { if !all.iter().any(|x| x.0 == h) { all.push((h, s)); } } }
             let due = STAND.lock().unwrap().iter().filter(|s| !s.done && !all.iter().any(|x| x.0 == s.win)).count();
             if !crate::sys::win10() || due == 0 || !self.queue.is_empty() || t.elapsed() > Duration::from_millis(80) { break; }
             self.rest(3)?;
@@ -2737,7 +2702,7 @@ mod tests {
         f.cur = (7, Cmd::Min(7, S).kind());
         // 同一个窗口：重复的最小化、途中又按到标题栏，都不要；还原、关闭要
         assert!(f.sift(Cmd::Min(7, S)).is_none() && f.sift(Cmd::Press(7, S)).is_none());
-        assert!(f.sift(Cmd::Restore(7, S)).is_some() && f.sift(Cmd::Close(7, S, 0)).is_some());
+        assert!(f.sift(Cmd::Restore(7, S)).is_some() && f.sift(Cmd::Close(7, S)).is_some());
         // 别的窗口照收
         assert!(f.sift(Cmd::Min(8, S)).is_some() && f.sift(Cmd::Quit).is_some());
         // 晃动途中按标题栏按钮不算重复
@@ -2748,16 +2713,15 @@ mod tests {
         assert!(f.take_in(Cmd::Min(8, S)).is_some());
     }
     #[test]
-    fn sift_notifies_dropped_tracked_close() {
-        let mut f = Fx::new(channel().1);
-        f.cur = (7, Cmd::Close(7, S, 0).kind());
-        let mut dropped = Vec::new();
-        assert!(f.sift_with(Cmd::Close(7, S, 42), |id| dropped.push(id)).is_none());
-        assert_eq!(dropped, vec![42]);
-        assert!(f.sift_with(Cmd::Close(7, S, 0), |id| dropped.push(id)).is_none());
-        assert_eq!(dropped, vec![42]);
-        assert!(f.sift_with(Cmd::Close(8, S, 43), |id| dropped.push(id)).is_some());
-        assert_eq!(dropped, vec![42]);
+    fn stale_close_skips_expired_close_only() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(3);
+        let fresh = now - Duration::from_millis(2999);
+        assert!(stale_close(&Cmd::Close(7, S), old, now));
+        assert!(!stale_close(&Cmd::Close(7, S), fresh, now));
+        assert!(!stale_close(&Cmd::Min(7, S), old, now));
+        assert!(!stale_close(&Cmd::Restore(7, S), old, now));
+        assert!(!stale_close(&Cmd::Quit, old, now));
     }
     #[test]
     fn crops() {

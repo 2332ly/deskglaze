@@ -110,6 +110,15 @@ fn plate(g: &Gfx, r: R, rad: f32) {
     g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
     g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
 }
+/// 标题旁的小胶囊徽标（如「实验性」）
+fn badge(g: &Gfx, x: f32, cy: f32, text: &str) {
+    let bw = (g.width(text, 11.0, true) + 14.0).ceil();
+    let bh = 20.0;
+    let r = R::new(x, cy - bh / 2.0, bw, bh);
+    g.fill(r, bh / 2.0, rgba(0xFF9F0A, if g.dark { 0.18 } else { 0.14 }));
+    g.stroke(r.inset(0.4), bh / 2.0 - 0.4, rgba(0xFF9F0A, if g.dark { 0.36 } else { 0.32 }), 0.8);
+    g.text(text, r, 11.0, true, Al::C, if g.dark { rgba(0xFFB340, 1.0) } else { rgba(0xB25E00, 1.0) });
+}
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
 /// 模块位置那块板：区域名字的宽度、一个模块的高度、之间的空隙
@@ -260,6 +269,16 @@ impl Rows<'_> {
         self.hd = t.into();
         self.y += 6.0;
         self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
+        self.y += 26.0;
+    }
+    fn head_badge(&mut self, t: &str, tag: &str) {
+        self.end();
+        self.hd = t.into();
+        self.y += 6.0;
+        self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
+        if !self.g.dry.get() && !tag.is_empty() {
+            badge(self.g, self.cx + 26.0 + self.g.width(t, 13.0, true) + 8.0, self.y + 10.0, tag);
+        }
         self.y += 26.0;
     }
     fn note(&mut self, t: &str) {
@@ -706,7 +725,11 @@ impl App {
             hits.push((b, Act::PlugPage(String::new())));
             tx = cx + 58.0;
         }
-        g.text(if find { t!("set.find.title") } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) }, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        let title = if find { t!("set.find.title") } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) };
+        g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        if !g.dry.get() && p.tab == SWITCHER && !find && !store && page.is_none() {
+            badge(g, tx + g.width(title, 17.0, true) + 8.0, M + 26.0, t!("set.experimental"));
+        }
 
         // 插件页的几个动作放在标题右边，滚到哪都点得到；从右往左排
         if p.tab == PLUG && !find && !store && page.is_none() {
@@ -1485,16 +1508,7 @@ impl App {
     /// 接管 Alt+Tab 的快捷键选择：独立「窗口切换」页和快捷键页都有
     fn switcher_hotkey(&self, r: &mut Rows) {
         r.seg(t!("set.hotkey.switcher"), (r.l() - 32.0).max(r.x() + 110.0), &[t!("set.off"), "Alt+Tab"], Some(usize::from(self.cfg.alt_tab)), |i| Act::SwitcherKey(i == 1));
-        if !self.cfg.alt_tab { return; }
         r.note(t!("set.hotkey.alttab.note"));
-        if !crate::admin::useful() { return; }
-        if !self.cfg.admin {
-            r.note(t!("set.hotkey.alttab.admin"));
-        } else if crate::admin::stale() {
-            r.note(t!("set.hotkey.alttab.old"));
-            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
-            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
-        }
     }
 
     fn tab_switcher(&self, r: &mut Rows) {
@@ -1502,6 +1516,7 @@ impl App {
             r.head(t!("set.apps.open"));
             self.switcher_hotkey(r);
             if self.cfg.alt_tab {
+                r.switch(t!("set.switcher.here"), t!("set.switcher.here.sub"), self.cfg.switcher_here, Act::Toggle("switcher_here"));
                 r.switch(t!("set.switcher.delay"), t!("set.switcher.delay.sub"), self.cfg.switcher_delay_on, Act::Toggle("switcher_delay_on"));
                 if self.cfg.switcher_delay_on {
                     r.slide(t!("set.switcher.delay.ms"), "switcher_delay", |v| format!("{v:.0} ms"));
@@ -1637,7 +1652,7 @@ impl App {
         for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
         r.note(t!("set.hot.note"));
         if r.log.is_none() {
-            r.head(t!("tab.switcher"));
+            r.head_badge(t!("tab.switcher"), t!("set.experimental"));
             self.switcher_hotkey(r);
         }
     }
@@ -2316,7 +2331,9 @@ impl App {
             p.surf.raise();
             #[cfg(not(feature = "shot"))]
             unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
-            self.touch_mru(ph);
+            if tasks::is_fg_for(ph) {
+                self.touch_mru(ph);
+            }
         }
         self.sync_dock();
     }

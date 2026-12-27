@@ -1,24 +1,21 @@
 //! 自研 Alt+Tab 窗口切换器（含 DeskGlaze 设置窗口）。
 //! 视觉复用 Kind::Preview 的毛玻璃/液态玻璃预览卡片网格，排序基于真实 MRU + Z 序。
 use crate::app::*;
-use crate::dock::flat;
 use crate::gfx::*;
 use crate::popup::{Act, At, Kind, Popup, M};
 use crate::tasks;
+pub use crate::wincard::{Card as Item, Entry};
+use crate::wincard::{self, CardCache, CardVisual, HEAD, PAD};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GetWindow, IsIconic, PeekMessageW, GA_ROOT, GA_ROOTOWNER, GW_OWNER, MSG, PM_NOREMOVE, PM_REMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PeekMessageW, MSG, PM_NOREMOVE, PM_REMOVE};
 
 /// 当前开着的切换器窗口句柄，供 surf_proc 决定是否处理 WM_SYSKEYDOWN / WM_SYSKEYUP
 pub static HWND_NOW: AtomicIsize = AtomicIsize::new(0);
 
-const HEAD: f32 = 28.0;
-const PAD: f32 = 8.0;
 const OUT: f32 = 12.0;
 const FOOT: f32 = 28.0;
 const PENDING_POLL_MS: u32 = 25;
@@ -49,11 +46,6 @@ pub fn first_step_action(shot_mode: bool, delay_on: bool, alt_held: bool) -> Fir
     else if !alt_held { FirstStepAction::CommitNow }
     else if delay_on { FirstStepAction::Delay }
     else { FirstStepAction::ShowNow }
-}
-
-/// 切换器独立的窗口归属过滤（不依赖 Dock 是否在该屏启用或列出任务图标）
-pub fn switcher_lists_win(away: bool, win_mon: isize, view_mon: isize, wins_here: bool) -> bool {
-    !away && (!wins_here || win_mon == view_mon)
 }
 
 /// 判断收到的 Alt+Tab 步进事件是否属于新的物理 Alt 周期
@@ -94,40 +86,6 @@ pub fn confirm_mouse_release(press: Option<MousePress>, b: u8, hit: Option<&Act>
     Some((p.target, idx))
 }
 
-/// 沿前台窗口及其 owner 链查找第一个可切换候选窗口身份（设置窗口或候选列表项）
-pub fn resolve_fg_candidate(chain: &[isize], prefs_hwnd: Option<isize>, candidates: &[isize]) -> isize {
-    for &h in chain {
-        if h == 0 { continue; }
-        if prefs_hwnd == Some(h) || candidates.contains(&h) {
-            return h;
-        }
-    }
-    0
-}
-
-fn fg_owner_chain(live_raw: HWND) -> Vec<isize> {
-    let mut chain = Vec::with_capacity(6);
-    if live_raw.0.is_null() { return chain; }
-    let push = |v: &mut Vec<isize>, h: HWND| {
-        let id = h.0 as isize;
-        if id != 0 && !v.contains(&id) { v.push(id); }
-    };
-    push(&mut chain, live_raw);
-    let root = unsafe { GetAncestor(live_raw, GA_ROOT) };
-    push(&mut chain, root);
-    let mut cur = if !root.0.is_null() { root } else { live_raw };
-    for _ in 0..8 {
-        let owner = unsafe { GetWindow(cur, GW_OWNER) }.unwrap_or_default();
-        if owner.0.is_null() || owner == cur { break; }
-        push(&mut chain, owner);
-        let owner_root = unsafe { GetAncestor(owner, GA_ROOT) };
-        push(&mut chain, owner_root);
-        cur = if !owner_root.0.is_null() { owner_root } else { owner };
-    }
-    push(&mut chain, unsafe { GetAncestor(live_raw, GA_ROOTOWNER) });
-    chain
-}
-
 /// 滚轮整行对齐滚动，防止半行越界覆盖底部标题与命中区
 pub fn wheel_scroll_row(cur_scroll: f32, max_scroll: f32, row_step: f32, wheel_delta: i32) -> f32 {
     if max_scroll <= 0.0 || row_step <= 0.0 || wheel_delta == 0 {
@@ -137,54 +95,6 @@ pub fn wheel_scroll_row(cur_scroll: f32, max_scroll: f32, row_step: f32, wheel_d
     let max_row = (max_scroll / row_step).ceil().max(0.0);
     let next_row = (cur_row - wheel_delta.signum() as f32).clamp(0.0, max_row);
     (next_row * row_step).clamp(0.0, max_scroll)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClosingWin {
-    pub req_id: u16,
-    pub hwnd: isize,
-    pub at: std::time::Instant,
-}
-
-/// 分配一个非零且未在当前在途列表中占用的关闭请求令牌
-pub fn alloc_close_req_id(cur: &mut u16, active: &[ClosingWin]) -> u16 {
-    for _ in 0..u16::MAX {
-        *cur = cur.wrapping_add(1);
-        if *cur == 0 { *cur = 1; }
-        if !active.iter().any(|r| r.req_id == *cur) {
-            return *cur;
-        }
-    }
-    1
-}
-
-pub fn is_closing_hwnd(closing: &[ClosingWin], hwnd: isize) -> bool {
-    closing.iter().any(|r| r.hwnd == hwnd)
-}
-
-/// 按精确 req_id 结算关闭请求：成功时才删除正式 MRU，失败时保持正式 MRU 原序不变
-pub fn finish_close_req(closing: &mut Vec<ClosingWin>, mru: &mut Vec<isize>, req_id: u16, ok: bool) -> Option<ClosingWin> {
-    if req_id == 0 { return None; }
-    let pos = closing.iter().position(|r| r.req_id == req_id)?;
-    let rec = closing.remove(pos);
-    if ok {
-        mru.retain(|x| *x != rec.hwnd);
-    }
-    Some(rec)
-}
-
-/// 清理已超时的在途关闭记录并返回过期列表，由调用方触发受控刷新校正
-pub fn expire_closing_wins(closing: &mut Vec<ClosingWin>, max_age: std::time::Duration, now: std::time::Instant) -> Vec<ClosingWin> {
-    let mut expired = Vec::new();
-    let mut i = 0;
-    while i < closing.len() {
-        if now.saturating_duration_since(closing[i].at) >= max_age {
-            expired.push(closing.remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    expired
 }
 
 /// 同步刷新时在保留当前选中项的前提下剔除已消失条目
@@ -209,16 +119,30 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// 卡片宽度由配置决定，缩略图高度跟随屏幕宽高比（夹在 4:3..=16:9）自动计算，避免拉伸
+    /// 卡片宽度由配置决定，缩略图高度跟随屏幕宽高比（夹在 4:3..=16:9）自动计算，避免拉伸；
+    /// 小屏或高缩放逻辑视口放不下时等比缩小卡片，避免弹窗超出屏幕被裁切。
     pub fn from_opts(o: &crate::config::Opts, sw: f32, sh: f32) -> Self {
-        let card_w = o.switcher_w.clamp(140.0, 320.0);
         let aspect = if sw > 0.0 && sh > 0.0 {
             (sw / sh).clamp(4.0 / 3.0, 16.0 / 9.0)
         } else {
             16.0 / 10.0
         };
-        let thumb_w = (card_w - 2.0 * PAD).max(60.0);
-        let thumb_h = (thumb_w / aspect).round().max(60.0);
+        let (max_card_w, max_thumb_h) = if sw > 0.0 && sh > 0.0 {
+            let max_w = (sw - 2.0 * M - 2.0 * OUT - 12.0).max(96.0);
+            let max_h = (sh - 2.0 * M - 2.0 * OUT - FOOT - 12.0).max(80.0);
+            (max_w, (max_h - HEAD - PAD).max(36.0))
+        } else {
+            (320.0, f32::INFINITY)
+        };
+        let mut card_w = o.switcher_w.clamp(140.0, 320.0).min(max_card_w);
+        let raw_thumb_h = ((card_w - 2.0 * PAD).max(48.0) / aspect).round().max(36.0);
+        let thumb_h = if raw_thumb_h > max_thumb_h {
+            let th = max_thumb_h;
+            card_w = (th * aspect + 2.0 * PAD).round().clamp(96.0, max_card_w);
+            th
+        } else {
+            raw_thumb_h
+        };
         let card_h = HEAD + thumb_h + PAD;
         Self {
             card_w,
@@ -228,24 +152,6 @@ impl Layout {
             max_rows: (o.switcher_rows.round() as usize).clamp(1, 6),
         }
     }
-    pub fn thumb_h(&self) -> f32 {
-        (self.card_h - HEAD - PAD).max(60.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entry { Win(isize), Prefs }
-
-#[derive(Clone, Debug)]
-pub struct Item {
-    pub entry: Entry,
-    pub hwnd: isize,
-    pub title: String,
-    pub app: String,
-    pub key: String,
-    pub exe: String,
-    pub aumid: String,
-    pub iconic: bool,
 }
 
 #[derive(Debug, Default)]
@@ -263,8 +169,8 @@ pub struct State {
     pub session_id: u64,
     pub cancelled_sessions: RefCell<VecDeque<u64>>,
     pub completed_sessions: RefCell<VecDeque<u64>>,
-    pub next_close_req: u16,
-    pub closing_wins: Vec<ClosingWin>,
+    /// 当前切换会话内用户点了关闭、但尚未退出（如正在弹保存框）的窗口，关闭切换器时清空
+    pub dismissed: Vec<isize>,
     pub mouse_press: Option<MousePress>,
     pub draw_failed: Cell<bool>,
     pub prev_fg: isize,
@@ -272,14 +178,12 @@ pub struct State {
     pub dirty_rects: RefCell<Option<Vec<R>>>,
     pub paint_clip: Cell<Option<R>>,
     pub want_hits: Cell<bool>,
-    pub shot_bmps: RefCell<HashMap<isize, Option<ID2D1Bitmap>>>,
-    pub icon_bmps: RefCell<HashMap<isize, ID2D1Bitmap>>,
+    pub cache: CardCache,
 }
 
 impl State {
     pub fn clear_bitmaps(&self) {
-        self.shot_bmps.borrow_mut().clear();
-        self.icon_bmps.borrow_mut().clear();
+        self.cache.clear();
     }
 }
 
@@ -297,28 +201,16 @@ pub struct Grid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavDir { Left, Right, Up, Down, Home, End }
 
-/// 排序切换器条目：非最小化在前，最小化在后；组内按 (mru_rank, z_rank) 排；实际前台强置第 0 项。
-pub fn order_entries(items: &mut Vec<(Entry, isize, bool)>, fg_id: Option<isize>, mru: &[isize], z_order: &[isize]) {
-    let rank = |list: &[isize], h: isize| list.iter().position(|x| *x == h).unwrap_or(usize::MAX);
-    items.sort_by_key(|x| (x.2, rank(mru, x.1), rank(z_order, x.1)));
-    if let Some(fid) = fg_id {
-        if let Some(pos) = items.iter().position(|x| x.1 == fid) {
-            let it = items.remove(pos);
-            items.insert(0, it);
-        }
-    }
-}
-
 /// 计算网格尺寸与滚动范围（按配置上限并受屏幕尺寸钳制）
 pub fn grid_metrics(count: usize, sw: f32, sh: f32, lay: &Layout) -> Grid {
     if count == 0 {
         return Grid { cols: 1, rows: 0, vis_rows: 0, w: 320.0, h: 96.0, view_h: 44.0, max_scroll: 0.0 };
     }
-    let avail_w = (sw - 48.0 - 2.0 * OUT).max(lay.card_w);
+    let avail_w = (sw - 2.0 * M - 2.0 * OUT - 12.0).max(lay.card_w);
     let fit_cols = (((avail_w + lay.gap) / (lay.card_w + lay.gap)).floor() as usize).clamp(1, lay.max_cols);
     let cols = count.min(fit_cols).max(1);
     let rows = count.div_ceil(cols);
-    let avail_h = (sh - 48.0 - 2.0 * OUT - FOOT).max(lay.card_h);
+    let avail_h = (sh - 2.0 * M - 2.0 * OUT - FOOT - 12.0).max(lay.card_h);
     let fit_rows = (((avail_h + lay.gap) / (lay.card_h + lay.gap)).floor() as usize).clamp(1, lay.max_rows);
     let vis_rows = rows.min(fit_rows).max(1);
     let grid_w = cols as f32 * lay.card_w + (cols - 1) as f32 * lay.gap;
@@ -465,11 +357,6 @@ pub fn merge_dirty(rects: Vec<R>) -> Vec<R> {
     out
 }
 
-fn exe_stem(path: &str) -> String {
-    let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base).to_string()
-}
-
 impl App {
     pub fn switcher_open_view(&mut self) -> Option<Option<usize>> {
         self.home(|a| {
@@ -482,83 +369,7 @@ impl App {
     }
 
     fn switcher_collect(&self) -> (Vec<Item>, bool, isize) {
-        let mut raw = Vec::new();
-        let mut keys = Vec::new();
-        for w in &self.wins {
-            if !switcher_lists_win(w.away, w.mon, self.mon, self.cfg.wins_here) { continue; }
-            if is_closing_hwnd(&self.switcher.closing_wins, w.hwnd) { continue; }
-            let iconic = unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool();
-            let app = flat(&self.dock.items)
-                .chain(&self.dock.others)
-                .find(|i| i.key == w.key && !i.name.is_empty())
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| exe_stem(&w.exe));
-            keys.push((Entry::Win(w.hwnd), w.hwnd, iconic));
-            raw.push(Item {
-                entry: Entry::Win(w.hwnd),
-                hwnd: w.hwnd,
-                title: w.title.clone(),
-                app,
-                key: w.key.clone(),
-                exe: w.exe.clone(),
-                aumid: w.aumid.clone(),
-                iconic,
-            });
-        }
-        let prefs_hwnd = self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize);
-        if let Some(p) = &self.prefs {
-            if self.rest.is_empty() || !self.cfg.wins_here || !self.away() {
-                let ph = p.surf.hwnd.0 as isize;
-                let iconic = p.min || !p.surf.shown.get();
-                keys.push((Entry::Prefs, ph, iconic));
-                raw.push(Item {
-                    entry: Entry::Prefs,
-                    hwnd: ph,
-                    title: t!("dock.settings").to_string(),
-                    app: "DeskGlaze".to_string(),
-                    key: "deskglaze:settings".to_string(),
-                    exe: String::new(),
-                    aumid: String::new(),
-                    iconic,
-                });
-            }
-        }
-        let live_raw = unsafe { GetForegroundWindow() };
-        let chain = fg_owner_chain(live_raw);
-        let raw_hwnds: Vec<isize> = raw.iter().map(|it| it.hwnd).collect();
-        let live_fg = resolve_fg_candidate(&chain, prefs_hwnd, &raw_hwnds);
-        let fg_id = if live_fg != 0 {
-            Some(live_fg)
-        } else if self.fg != 0 {
-            Some(self.fg)
-        } else {
-            None
-        };
-        let prev_fg = if !live_raw.0.is_null() && live_raw.0 as isize != HWND_NOW.load(SeqCst) {
-            live_raw.0 as isize
-        } else {
-            self.fg
-        };
-        order_entries(&mut keys, fg_id, &self.mru, &self.tasks.z_order);
-        let items: Vec<Item> = keys.into_iter()
-            .filter_map(|(entry, _, _)| raw.iter().find(|it| it.entry == entry).cloned())
-            .collect();
-        let first_is_fg = items.first().is_some_and(|it| !it.iconic && live_fg != 0 && it.hwnd == live_fg);
-        (items, first_is_fg, prev_fg)
-    }
-
-    fn switcher_activate(&mut self, entry: Entry) {
-        match entry {
-            Entry::Prefs => self.home(|a| a.open_prefs()),
-            Entry::Win(h) => self.home(|a| {
-                if !tasks::is_window(h) { return; }
-                a.win_show(h);
-                // 仅在同步确认目标确实取得前台时更新 MRU，避免失败或异步路径污染排序
-                if tasks::is_fg_for(h) {
-                    a.touch_mru(h);
-                }
-            }),
-        }
+        self.collect_win_cards(self.cfg.switcher_here, HWND_NOW.load(SeqCst), &self.switcher.dismissed)
     }
 
     fn record_cancelled_session(&self, sid: u64) {
@@ -736,15 +547,13 @@ impl App {
                     if sid == 0 {
                         if !a.switcher_session_cancelled(sid) {
                             if let Some(entry) = items.get(sel).map(|it| it.entry) {
-                                a.switcher_activate(entry);
+                                wincard::activate(a, entry);
                             }
                         }
                     } else if !a.switcher_session_cancelled(sid) {
                         // 无界面快切缓冲态：先保留同轮候选与进度，等后续同轮 Step/Up 统一单次提交
                         let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
                         let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                        let next_close_req = a.switcher.next_close_req;
-                        let closing_wins = std::mem::take(&mut a.switcher.closing_wins);
                         a.switcher = State {
                             items,
                             sel,
@@ -755,8 +564,6 @@ impl App {
                             session_id: sid,
                             cancelled_sessions,
                             completed_sessions,
-                            next_close_req,
-                            closing_wins,
                             prev_fg,
                             want_hits: Cell::new(true),
                             ..Default::default()
@@ -768,8 +575,6 @@ impl App {
                     let delay_ms = (a.cfg.switcher_delay.round() as u32).clamp(50, 500);
                     let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
                     let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                    let next_close_req = a.switcher.next_close_req;
-                    let closing_wins = std::mem::take(&mut a.switcher.closing_wins);
                     a.switcher = State {
                         items,
                         sel,
@@ -780,8 +585,6 @@ impl App {
                         session_id: sid,
                         cancelled_sessions,
                         completed_sessions,
-                        next_close_req,
-                        closing_wins,
                         prev_fg,
                         want_hits: Cell::new(true),
                         ..Default::default()
@@ -792,8 +595,6 @@ impl App {
                 FirstStepAction::ShowNow => {
                     let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
                     let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                    let next_close_req = a.switcher.next_close_req;
-                    let closing_wins = std::mem::take(&mut a.switcher.closing_wins);
                     a.switcher = State {
                         items,
                         sel,
@@ -801,8 +602,6 @@ impl App {
                         session_id: sid,
                         cancelled_sessions,
                         completed_sessions,
-                        next_close_req,
-                        closing_wins,
                         prev_fg,
                         want_hits: Cell::new(true),
                         ..Default::default()
@@ -922,7 +721,7 @@ impl App {
             });
         self.switcher_clear_state();
         if let Some(entry) = picked {
-            self.switcher_activate(entry);
+            wincard::activate(self, entry);
         }
     }
 
@@ -956,7 +755,7 @@ impl App {
             .flatten();
         self.switcher_clear_state();
         if let Some(entry) = picked {
-            self.switcher_activate(entry);
+            wincard::activate(self, entry);
         } else if tasks::is_window(prev_fg) && !cfg!(feature = "shot") {
             unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(tasks::hw(prev_fg)); }
         }
@@ -976,6 +775,7 @@ impl App {
         self.switcher.hidden_commit = false;
         self.switcher.pending_view = None;
         self.switcher.session_id = 0;
+        self.switcher.dismissed.clear();
         self.switcher.mouse_press = None;
         self.switcher.draw_failed.set(false);
         self.switcher.prev_fg = 0;
@@ -1110,7 +910,7 @@ impl App {
         self.switcher_clear_state();
         self.close_pop_ex(empty);
         if let Some(entry) = picked {
-            self.switcher_activate(entry);
+            wincard::activate(self, entry);
         }
     }
 
@@ -1233,37 +1033,14 @@ impl App {
         let len_before = self.switcher.items.len();
         if idx >= len_before { return; }
         let entry = self.switcher.items[idx].entry;
-        match entry {
-            Entry::Prefs => {
-                if let Some(p) = self.prefs.take() {
-                    let h = p.surf.hwnd.0 as isize;
-                    self.mru.retain(|x| *x != h);
-                }
-                self.home(|a| a.sync_dock());
-            }
-            Entry::Win(h) => {
-                if !tasks::is_window(h) {
-                    self.mru.retain(|x| *x != h);
-                } else {
-                    let req_id = alloc_close_req_id(&mut self.switcher.next_close_req, &self.switcher.closing_wins);
-                    let use_fx = !unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.genie_ok() && tasks::can_direct_close(h);
-                    if use_fx && crate::fx::send(crate::fx::Cmd::Close(h, self.spot_here(h), req_id)).is_ok() {
-                        self.switcher.closing_wins.push(ClosingWin { req_id, hwnd: h, at: std::time::Instant::now() });
-                    } else {
-                        match tasks::try_close_req(h, req_id) {
-                            tasks::CloseStatus::DirectOk => self.mru.retain(|x| *x != h),
-                            tasks::CloseStatus::HelperSent => {
-                                self.switcher.closing_wins.push(ClosingWin { req_id, hwnd: h, at: std::time::Instant::now() });
-                            }
-                            tasks::CloseStatus::Failed => return,
-                        }
-                    }
-                }
+        if !wincard::close(self, entry) { return; }
+        if let Entry::Win(h) = entry {
+            if !self.switcher.dismissed.contains(&h) {
+                self.switcher.dismissed.push(h);
             }
         }
         let it = self.switcher.items.remove(idx);
-        self.switcher.shot_bmps.borrow_mut().remove(&it.hwnd);
-        self.switcher.icon_bmps.borrow_mut().remove(&it.hwnd);
+        self.switcher.cache.remove(it.hwnd);
         let Some(next_sel) = close_sel_after(self.switcher.sel, idx, len_before) else {
             self.switcher_cancel();
             return;
@@ -1276,33 +1053,8 @@ impl App {
         self.draw_pop();
     }
 
-    /// 按精确请求令牌结算异步关闭：仅成功时移除正式 MRU；失败时复用统一 refresh() 校正而不破坏 Dock 基线
-    pub fn switcher_close_done(&mut self, req_id: u16, ok: bool) {
-        let Some(_rec) = finish_close_req(&mut self.switcher.closing_wins, &mut self.mru, req_id, ok) else { return };
-        if ok { return; }
-        self.home(|a| a.refresh());
-        if let Some(v) = self.switcher_open_view() {
-            self.at_view(v, |a| a.switcher_sync_live());
-        } else if self.switcher.pending_show {
-            self.switcher_sync_pending();
-        }
-    }
-
-    /// 清理超时的在途关闭记录，并通过统一 refresh() 受控校正界面与切换器
-    pub fn switcher_expire_closing(&mut self) {
-        let expired = expire_closing_wins(&mut self.switcher.closing_wins, std::time::Duration::from_secs(3), std::time::Instant::now());
-        if expired.is_empty() { return; }
-        self.home(|a| a.refresh());
-        if let Some(v) = self.switcher_open_view() {
-            self.at_view(v, |a| a.switcher_sync_live());
-        } else if self.switcher.pending_show {
-            self.switcher_sync_pending();
-        }
-    }
-
     pub fn switcher_content(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, thumbs: &mut Vec<(isize, R, bool)>) -> (f32, f32, f32) {
         let (fg, fg2) = (g.fg(), g.fg2());
-        let white = rgba(0xFFFFFF, 1.0);
         let s = self.scale;
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let items = &self.switcher.items;
@@ -1318,10 +1070,6 @@ impl App {
         let paint_clip = self.switcher.paint_clip.get();
         let want_hits = self.switcher.want_hits.get();
         let liquid = self.pop_look(&p.kind).0 == crate::config::LIQUID;
-        let (rad_card, rad_img) = if liquid { (10.0, 6.0) } else { (8.0, 5.0) };
-        let edge = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.10) };
-        let soft_hover = C { a: g.hover().a * 0.72, ..g.hover() };
-        let thumb_h = lay.thumb_h();
         let clip_r = R::new(M + OUT, M + OUT, grid.w - 2.0 * OUT, grid.view_h);
         g.clip(Some(clip_r));
         for (i, it) in items.iter().enumerate() {
@@ -1334,109 +1082,33 @@ impl App {
             let selected = i == self.switcher.sel;
             let hovered = self.switcher.hover_card == Some(i);
             let show_close = selected || hovered;
-            let c = R::new(r.x + lay.card_w - 24.0, r.y + 4.0, 20.0, 20.0);
+            if paint_clip.is_some_and(|dr| !rects_overlap(r, dr)) {
+                if want_hits {
+                    hits.push((r, Act::SwitchPick(i)));
+                    if show_close { hits.push((wincard::card_close_rect(r), Act::SwitchClose(i))); }
+                }
+                continue;
+            }
+            let vis = CardVisual {
+                selected,
+                hovered,
+                hover_close: self.switcher.hover_close == Some(i),
+                show_close,
+                liquid,
+            };
+            let parts = wincard::draw_card(
+                g,
+                it,
+                r,
+                vis,
+                &self.switcher.cache,
+                || wincard::icon_for_card(self, it),
+                paint_clip.is_none(),
+                thumbs,
+            );
             if want_hits {
-                hits.push((r, Act::SwitchPick(i)));
-                if show_close { hits.push((c, Act::SwitchClose(i))); }
-            }
-            if paint_clip.is_some_and(|dr| !rects_overlap(r, dr)) { continue; }
-            if selected {
-                g.fill(r, rad_card, g.hover());
-                g.stroke(r.inset(1.0), (rad_card - 1.0).max(2.0), g.accent, 2.0);
-            } else if hovered {
-                g.fill(r, rad_card, soft_hover);
-                g.stroke(r.inset(0.5), (rad_card - 0.5).max(2.0), edge, 1.0);
-            }
-            let ir = R::new(r.x + PAD, r.y + (HEAD - 16.0) / 2.0, 16.0, 16.0);
-            let app_icon = if it.entry == Entry::Prefs {
-                crate::dock::prefs_icon(g, ir);
-                None
-            } else {
-                let cached = self.switcher.icon_bmps.borrow().get(&it.hwnd).cloned();
-                let ic = cached.or_else(|| {
-                    let loaded = flat(&self.dock.items)
-                        .chain(&self.dock.others)
-                        .find(|x| x.key == it.key)
-                        .and_then(|d| {
-                            let target = if d.icon.is_empty() { &d.target } else { &d.icon };
-                            self.icons.get(&d.icon_key(), target, it.hwnd, 64)
-                        })
-                        .or_else(|| {
-                            let target = if it.exe.is_empty() { &it.aumid } else { &it.exe };
-                            self.icons.get(&it.key, target, it.hwnd, 64)
-                        });
-                    if let Some(b) = &loaded {
-                        self.switcher.icon_bmps.borrow_mut().insert(it.hwnd, b.clone());
-                    }
-                    loaded
-                });
-                if let Some(b) = &ic { g.image(b, ir, 1.0); }
-                ic
-            };
-            let title_w = lay.card_w - PAD * 2.0 - 22.0 - if show_close { 22.0 } else { 0.0 };
-            g.text(&it.title, R::new(r.x + PAD + 22.0, r.y + 3.0, title_w, 22.0), 12.0, selected, Al::L, fg);
-            if show_close {
-                let hot = self.switcher.hover_close == Some(i);
-                g.circle(c.x + 10.0, c.y + 10.0, 8.5, if hot { rgba(0xFF5F57, 1.0) } else { g.hover() });
-                g.glyph(0xE711, c, 8.0, if hot { white } else { fg });
-            }
-            let t = R::new(r.x + PAD, r.y + HEAD, lay.card_w - 2.0 * PAD, thumb_h);
-            let draw_fallback = |slot: R, show_min: bool| {
-                g.fill(slot, rad_img, g.card());
-                g.stroke(slot.inset(0.4), rad_img, edge, 0.8);
-                let sz = 32.0;
-                let ir_big = R::new(slot.x + (slot.w - sz) / 2.0, slot.y + (slot.h - sz - if show_min { 20.0 } else { 0.0 }) / 2.0, sz, sz);
-                if it.entry == Entry::Prefs {
-                    crate::dock::prefs_icon(g, ir_big);
-                } else if let Some(ic) = &app_icon {
-                    g.image(ic, ir_big, 0.92);
-                }
-                if show_min {
-                    g.text(t!("preview.minimized"), R::new(slot.x + 4.0, slot.y + (slot.h + sz - 12.0) / 2.0, slot.w - 8.0, 18.0), 11.5, false, Al::C, fg2);
-                }
-            };
-            match it.entry {
-                Entry::Prefs => {
-                    if it.iconic {
-                        draw_fallback(t, true);
-                    } else {
-                        // 设置窗口自身是半透明玻璃底，先垫 card() 背景避免穿透杂乱
-                        g.fill(t, rad_img, g.card());
-                        g.stroke(t.inset(0.4), rad_img, edge, 0.8);
-                        if paint_clip.is_none() { thumbs.push((it.hwnd, t, false)); }
-                    }
-                }
-                Entry::Win(hwnd) => {
-                    if !it.iconic {
-                        if paint_clip.is_none() { thumbs.push((hwnd, t, false)); }
-                    } else {
-                        let cached = self.switcher.shot_bmps.borrow().get(&hwnd).cloned();
-                        let shot_bmp = match cached {
-                            Some(b) => b,
-                            None => {
-                                let loaded = tasks::shot(hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten();
-                                self.switcher.shot_bmps.borrow_mut().insert(hwnd, loaded.clone());
-                                loaded
-                            }
-                        };
-                        if let Some(b) = shot_bmp {
-                            let sz = unsafe { b.GetPixelSize() };
-                            let (pw, ph) = (sz.width as f32, sz.height as f32);
-                            if pw > 0.0 && ph > 0.0 {
-                                let k = (t.w / pw).min(t.h / ph);
-                                let (iw, ih) = (pw * k, ph * k);
-                                let img = R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih);
-                                g.image_round(&b, img, rad_img);
-                                g.stroke(img.inset(0.4), rad_img, edge, 0.8);
-                            } else {
-                                draw_fallback(t, true);
-                            }
-                        } else {
-                            draw_fallback(t, true);
-                            if paint_clip.is_none() { thumbs.push((hwnd, t, true)); }
-                        }
-                    }
-                }
+                hits.push((parts.card, Act::SwitchPick(i)));
+                if let Some(c) = parts.close { hits.push((c, Act::SwitchClose(i))); }
             }
         }
         g.clip(None);
@@ -1453,16 +1125,7 @@ impl App {
         let fr = footer_rect(&grid);
         if paint_clip.is_none_or(|dr| rects_overlap(fr, dr)) {
             if let Some(it) = items.get(self.switcher.sel) {
-                let mut label = if it.entry == Entry::Prefs {
-                    format!("DeskGlaze · {}", it.title)
-                } else if it.app.is_empty() || it.app == it.title {
-                    it.title.clone()
-                } else {
-                    format!("{} · {}", it.title, it.app)
-                };
-                if it.iconic {
-                    label.push_str(&format!(" · {}", t!("preview.minimized")));
-                }
+                let label = wincard::footer_label(it);
                 let fy = M + OUT + grid.view_h + 6.0;
                 g.text(&label, R::new(M + OUT, fy, grid.w - 2.0 * OUT, 20.0), 12.5, false, Al::C, fg);
             }
@@ -1476,18 +1139,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordering_puts_live_before_iconic_and_fg_first() {
-        let mut items = vec![
-            (Entry::Win(10), 10, true),
-            (Entry::Win(20), 20, false),
-            (Entry::Prefs, 99, false),
-            (Entry::Win(30), 30, false),
-            (Entry::Win(40), 40, true),
-        ];
-        order_entries(&mut items, Some(30), &[20, 40], &[30, 99, 20, 10]);
-        let ids: Vec<isize> = items.iter().map(|x| x.1).collect();
-        // 30 是前台强置第 0；接着非最小化里 20 在 MRU 中，99 在 z_order 中；最小化里 40 在 MRU 中，10 在 z_order 中
-        assert_eq!(ids, vec![30, 20, 99, 40, 10]);
+    fn small_viewport_scales_down_card_without_clipping() {
+        let mut o = crate::config::Opts::default();
+        o.switcher_w = 320.0;
+        // 800×600 @ 200% 缩放（逻辑视口 400×300）
+        for (sw, sh) in [(400.0, 300.0), (320.0, 240.0), (400.0, 700.0)] {
+            let lay = Layout::from_opts(&o, sw, sh);
+            let grid = grid_metrics(4, sw, sh, &lay);
+            assert!(
+                grid.w + 2.0 * M <= sw,
+                "vp {sw}x{sh}: popup width {} exceeds viewport",
+                grid.w + 2.0 * M
+            );
+            assert!(
+                grid.h + 2.0 * M <= sh,
+                "vp {sw}x{sh}: popup height {} exceeds viewport",
+                grid.h + 2.0 * M
+            );
+        }
     }
 
     #[test]
@@ -1621,11 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn switcher_filters_by_monitor_and_separates_sessions() {
-        assert!(switcher_lists_win(false, 2, 2, true));
-        assert!(!switcher_lists_win(false, 1, 2, true));
-        assert!(switcher_lists_win(false, 1, 2, false));
-        assert!(!switcher_lists_win(true, 2, 2, true));
+    fn session_switch_detects_new_physical_cycle() {
         assert!(should_start_new_session(100, 102, true));
         assert!(should_start_new_session(100, 102, false));
         assert!(!should_start_new_session(100, 100, false));
@@ -1673,13 +1338,8 @@ mod tests {
     }
 
     #[test]
-    fn fg_candidate_walks_owner_chain_for_modal_dialogs() {
-        // 模态对话框 500 由主窗口 200 拥有，candidates 中仅含 [100, 200, 300]
-        assert_eq!(resolve_fg_candidate(&[500, 200, 100], Some(999), &[100, 200, 300]), 200);
-        // 前台为设置窗口的子弹窗，owner 链命中 prefs_hwnd
-        assert_eq!(resolve_fg_candidate(&[700, 999], Some(999), &[100, 200]), 999);
-        // 无 owner 的桌面/外壳窗口不匹配任何候选
-        assert_eq!(resolve_fg_candidate(&[800, 801], Some(999), &[100, 200]), 0);
+    fn fg_candidate_lives_in_wincard() {
+        assert_eq!(wincard::resolve_fg_candidate(&[500, 200, 100], Some(999), &[100, 200, 300]), 200);
     }
 
     #[test]
@@ -1703,60 +1363,5 @@ mod tests {
         assert_eq!(pending_step_act(true, false), PendingStepAct::StepAndKeepHidden);
         assert_eq!(pending_step_act(false, false), PendingStepAct::StepAndKeepHidden);
         assert_eq!(pending_step_act(false, true), PendingStepAct::StepAndReveal);
-    }
-
-    #[test]
-    fn closing_wins_isolate_req_ids_and_preserve_mru_order() {
-        let now = std::time::Instant::now();
-        let mut mru = vec![10, 20, 30, 40];
-        let mut cur = 0u16;
-        let mut closing = Vec::new();
-
-        let r1 = alloc_close_req_id(&mut cur, &closing);
-        assert_eq!(r1, 1);
-        closing.push(ClosingWin { req_id: r1, hwnd: 20, at: now });
-        let r2 = alloc_close_req_id(&mut cur, &closing);
-        assert_eq!(r2, 2);
-        closing.push(ClosingWin { req_id: r2, hwnd: 30, at: now });
-
-        // 异步关闭尚未确认前，正式 MRU 原序不变，仅对切换器候选屏蔽
-        assert_eq!(mru, vec![10, 20, 30, 40]);
-        assert!(is_closing_hwnd(&closing, 20));
-        assert!(is_closing_hwnd(&closing, 30));
-
-        // 令牌 0 或不匹配的令牌绝不消费在途记录
-        assert_eq!(finish_close_req(&mut closing, &mut mru, 0, true), None);
-        assert_eq!(finish_close_req(&mut closing, &mut mru, 99, true), None);
-        assert_eq!(closing.len(), 2);
-
-        // 先失败 r2 再失败 r1（乱序），正式 MRU 100% 保持原序 [10, 20, 30, 40]
-        assert_eq!(finish_close_req(&mut closing, &mut mru, r2, false).map(|r| r.hwnd), Some(30));
-        assert_eq!(finish_close_req(&mut closing, &mut mru, r1, false).map(|r| r.hwnd), Some(20));
-        assert_eq!(mru, vec![10, 20, 30, 40]);
-        assert!(closing.is_empty());
-
-        // 仅在精确 req_id 确认成功时才删除正式 MRU
-        let r3 = alloc_close_req_id(&mut cur, &closing);
-        closing.push(ClosingWin { req_id: r3, hwnd: 20, at: now });
-        assert_eq!(finish_close_req(&mut closing, &mut mru, r3, true).map(|r| r.hwnd), Some(20));
-        assert_eq!(mru, vec![10, 30, 40]);
-
-        // 令牌分配跳过 0 和仍在途的 req_id
-        let active = vec![ClosingWin { req_id: 1, hwnd: 30, at: now }];
-        let mut wrap = u16::MAX;
-        assert_eq!(alloc_close_req_id(&mut wrap, &active), 2);
-
-        // 超时清理淘汰过期记录并保留未过期记录；过期后迟到旧回执被忽略
-        let old = now - std::time::Duration::from_secs(4);
-        let fresh = now - std::time::Duration::from_secs(1);
-        let mut mix = vec![
-            ClosingWin { req_id: 10, hwnd: 30, at: old },
-            ClosingWin { req_id: 11, hwnd: 40, at: fresh },
-        ];
-        let expired = expire_closing_wins(&mut mix, std::time::Duration::from_secs(3), now);
-        assert_eq!(expired.iter().map(|r| r.req_id).collect::<Vec<_>>(), vec![10]);
-        assert_eq!(mix.iter().map(|r| r.req_id).collect::<Vec<_>>(), vec![11]);
-        assert_eq!(finish_close_req(&mut mix, &mut mru, 10, true), None);
-        assert_eq!(mru, vec![10, 30, 40]);
     }
 }

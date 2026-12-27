@@ -127,7 +127,7 @@ opts! {
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true,
+        slide_fx = true, dock_float = false, text_follow = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -752,20 +752,24 @@ mod tests {
         assert!(!d.alt_tab);
         assert!(!d.alt_tab_skip_full);
         assert!(d.switcher_delay_on);
+        assert!(!d.switcher_here);
         assert_eq!(d.switcher_delay, 180.0);
         assert!(Config::parse("alt_tab=1").alt_tab);
         assert!(Config::parse("alt_tab_skip_full=1").alt_tab_skip_full);
+        assert!(Config::parse("switcher_here=1").switcher_here);
         assert!(!look_ok("alt_tab", "1"));
         assert!(!look_ok("alt_tab_skip_full", "1"));
         assert!(!look_ok("switcher_delay_on", "0"));
         assert!(!look_ok("switcher_delay", "250"));
+        assert!(!look_ok("switcher_here", "1"));
         assert_eq!((d.switcher_w, d.switcher_cols, d.switcher_rows, d.switcher_gap), (208.0, 5.0, 3.0, 10.0));
         assert_eq!((d.switcher_style, d.switcher_alpha, d.switcher_radius), (0, 0.80, 0.0));
         // 旧配置中残留的 switcher_h 会被自动忽略，不影响解析
-        let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
+        let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_here=1\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
         let rt = Config::parse(&c.text());
         assert!(rt.alt_tab_skip_full);
         assert!(!rt.switcher_delay_on);
+        assert!(rt.switcher_here);
         assert_eq!(rt.switcher_delay, 240.0);
         assert_eq!(rt.switcher_w, 260.0);
         assert_eq!(rt.switcher_cols, 6.0);

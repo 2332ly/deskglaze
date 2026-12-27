@@ -76,12 +76,8 @@ pub const T_PANEL_IN: usize = 44;
 pub const T_SWITCH: usize = 45;
 /// Alt+Tab 首次按下后的延迟显示定时器（默认 180ms，可在设置中调整）
 pub const T_SWITCH_SHOW: usize = 46;
-/// 管理员助手停用 Alt+Tab 超时后重试确认并延迟注销替代热键
-pub const T_ALTTAB_SYNC: usize = 47;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
-/// 主程序当前是否真正启用并成功注册了 Alt+Tab 热键（供管理员助手无锁反向核实）
-pub static ALT_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -460,8 +456,6 @@ pub struct App {
     shot_i: usize,
     /// 主程序当前是否已注册 Alt+Tab 替代热键
     alt_tab_reg: bool,
-    /// 助手停用尚未获确认，需暂留替代热键并在后台重试停用
-    alt_tab_unreg_pending: bool,
     /// 自研 Alt+Tab 切换器状态
     pub switcher: crate::switcher::State,
     /// 可复用的隐藏切换器窗口（避免每次 Alt+Tab 重建 DirectComposition 与位图）
@@ -475,10 +469,8 @@ fn pack() -> HashMap<String, String> {
 
 impl Drop for App {
     fn drop(&mut self) {
-        ALT_TAB_ACTIVE.store(false, SeqCst);
         if self.alt_tab_reg {
             crate::winkey::set_alt_tab(false, true);
-            let _ = admin::alt_tab(false);
             unsafe {
                 let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
                 let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
@@ -645,7 +637,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, alt_tab_unreg_pending: false, switcher: Default::default(), switcher_cache: None,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -658,7 +650,6 @@ impl App {
         // 卡死后要靠它重启；窗口动画预先关掉的系统过渡，异常退出后也由它还原
         else if !cfg!(feature = "shot") { taskbar::spawn_watchdog(); }
         tray::badges(a.cfg.badges);
-        crate::winkey::init_shared_host();
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
         a.arts_sync();
@@ -685,6 +676,7 @@ impl App {
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         crate::winkey::set_target(ctl);
+        crate::winkey::ui_heartbeat();
         a.hotkeys();
         a.fit_arm();
         a.corner_arm();
@@ -734,63 +726,25 @@ impl App {
             let ok2 = unsafe { RegisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, crate::winkey::ALT_TAP.0 as u32) }.is_ok();
             if ok1 && ok2 {
                 self.alt_tab_reg = true;
-                self.alt_tab_unreg_pending = false;
-                self.untimer(T_ALTTAB_SYNC);
-                ALT_TAB_ACTIVE.store(true, SeqCst);
+                crate::winkey::ui_heartbeat();
                 crate::winkey::set_alt_tab(!cfg!(feature = "shot"), false);
-                let _ = admin::alt_tab(true);
             } else {
                 log("Alt+Tab 快捷键不可用");
                 unsafe {
                     let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
                     let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
                 }
-                ALT_TAB_ACTIVE.store(false, SeqCst);
                 crate::winkey::set_alt_tab(false, false);
-                let _ = admin::alt_tab(false);
             }
-        } else if self.cfg.alt_tab && self.alt_tab_reg && self.alt_tab_unreg_pending {
-            self.alt_tab_unreg_pending = false;
-            self.untimer(T_ALTTAB_SYNC);
-            ALT_TAB_ACTIVE.store(true, SeqCst);
-            crate::winkey::set_alt_tab(!cfg!(feature = "shot"), false);
-            let _ = admin::alt_tab(true);
         } else if !self.cfg.alt_tab && self.alt_tab_reg {
-            // 先停用主进程与助手钩子；助手超时未确认时暂留热键占位并定时重试，避免窗口期内死吞 Tab
-            ALT_TAB_ACTIVE.store(false, SeqCst);
             crate::winkey::set_alt_tab(false, false);
-            if admin::alt_tab(false) {
-                unsafe {
-                    let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
-                    let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
-                }
-                self.alt_tab_reg = false;
-                self.alt_tab_unreg_pending = false;
-                self.untimer(T_ALTTAB_SYNC);
-            } else {
-                self.alt_tab_unreg_pending = true;
-                self.timer(T_ALTTAB_SYNC, 300);
-            }
-        }
-        crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
-        admin::alt_tab_skip_full(self.cfg.alt_tab_skip_full);
-    }
-
-    fn retry_alt_tab_unreg(&mut self) {
-        if self.cfg.alt_tab || !self.alt_tab_reg || !self.alt_tab_unreg_pending {
-            self.untimer(T_ALTTAB_SYNC);
-            self.alt_tab_unreg_pending = false;
-            return;
-        }
-        if admin::alt_tab(false) {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
                 let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
             }
             self.alt_tab_reg = false;
-            self.alt_tab_unreg_pending = false;
-            self.untimer(T_ALTTAB_SYNC);
         }
+        crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
     }
 
     fn hotkeys(&mut self) {
@@ -1037,7 +991,6 @@ impl App {
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
             crate::winkey::set_alt_tab_skip_full(n.alt_tab_skip_full);
-            admin::alt_tab_skip_full(n.alt_tab_skip_full);
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
@@ -1248,6 +1201,7 @@ impl App {
             }
         }
         self.wins = w;
+        crate::wincard::prune_mru(&mut self.mru, &self.wins, self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize));
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
@@ -1771,7 +1725,7 @@ impl App {
                 self.draw_bars();
             }
             Ev::Timer(T_IME) => {
-                self.switcher_expire_closing();
+                crate::winkey::ui_heartbeat();
                 self.check_full();
                 self.heal_z_order();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
@@ -1833,7 +1787,6 @@ impl App {
             Ev::Timer(T_OSD) => { self.untimer(T_OSD); self.osd = None; }
             Ev::Timer(T_SWITCH) => self.switcher_poll_any(),
             Ev::Timer(T_SWITCH_SHOW) => self.switcher_show_due(),
-            Ev::Timer(T_ALTTAB_SYNC) => self.retry_alt_tab_unreg(),
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
@@ -1890,13 +1843,12 @@ impl App {
             Ev::Hotkey(i) => self.hotkey(i),
             Ev::Note(n) => self.note(n),
             Ev::AltTabStep(delta, sid, is_new) => {
-                if (self.cfg.alt_tab && ALT_TAB_ACTIVE.load(SeqCst)) || self.alt_tab_unreg_pending {
+                if self.cfg.alt_tab && self.alt_tab_reg {
                     self.switcher_step_session(delta, sid, is_new);
                 }
             }
             Ev::AltTabUp(sid) => self.switcher_commit_any(sid),
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
-            Ev::CloseDone(req_id, ok) => self.switcher_close_done(req_id, ok),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
@@ -2356,14 +2308,7 @@ impl App {
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_HELPER => {
-                if !admin::verify_running_helper() {
-                    self.draw_prefs();
-                    return;
-                }
-                if self.cfg.admin { admin::mark_on(); }
                 admin::keys_again();
-                admin::alt_tab_again();
-                admin::alt_tab_skip_full_again();
                 fx::helper_back();
                 self.draw_prefs();
             }
@@ -2392,7 +2337,7 @@ impl App {
     }
     pub fn win_close(&mut self, h: isize) {
         // 已最小化的窗口看不见，直接关
-        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h), 0)).is_err() { tasks::close(h); }
+        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h))).is_err() { tasks::close(h); }
     }
     pub fn win_show(&mut self, h: isize) {
         if unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.genie_ok() {
