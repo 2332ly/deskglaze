@@ -239,8 +239,8 @@ impl Icons {
         let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
         let (t, max_dim) = known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
-            let max_dim = png_max_dim(file);
             let mut s = self.stamp.borrow_mut();
+            let max_dim = s.get(file).filter(|s| s.1 == t).map_or_else(|| png_max_dim(file), |s| s.2);
             if s.len() > 256 { s.clear(); }
             s.insert(file.into(), (Instant::now(), t, max_dim));
             (t, max_dim)
@@ -2243,7 +2243,7 @@ impl App {
                     self.draw_prefs();
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
-                if dirty && !matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
+                if dirty && self.pop.is_none() {
                     let live = self.live_pics();
                     self.icons.drop_pics(self.prefs.is_some(), &live);
                     self.timer(T_TRIM, 5000);

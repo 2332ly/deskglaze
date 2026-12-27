@@ -8,16 +8,19 @@ use crate::canvas::{self, Op};
 use crate::gfx::*;
 use crate::popup;
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 一个插件最多几块
 const MOST: usize = 16;
-/// 多久看一次鼠标附近与顶栏/Dock/窗口布局（毫秒）
+/// 多久看一次周围的布局（毫秒）
 const LOOK: u32 = 120;
+/// 左键已经松开、却一直没收到松开消息，等这么久再补（毫秒）
+const LOST: u128 = 220;
+
 /// 要改的几项；gone 是拿掉
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Put { pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>, /** 鼠标离多近时告诉插件，0 是不用 */ pub near: Option<f32>, pub gone: bool }
@@ -93,7 +96,7 @@ impl App {
         let born = std::mem::take(&mut self.plugins.born);
         let before = self.layers.len();
         self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.list.iter().any(|p| p.on && p.id == l.plug));
-        if (self.layers.len() < before || !born.is_empty()) && !matches!(self.pop, Some(crate::popup::Popup { kind: crate::popup::Kind::Panel(_), .. })) {
+        if (self.layers.len() < before || !born.is_empty()) && self.pop.is_none() {
             let live = self.live_pics();
             self.icons.drop_pics(self.prefs.is_some(), &live);
             self.timer(T_TRIM, 5000);
@@ -145,7 +148,8 @@ impl App {
         let mut out: Vec<String> = Vec::with_capacity(ordered.len().min(64));
         for (_, hwnd, r) in ordered {
             if out.len() >= 64 { break; }
-            if rect_covered_by_front(r, &front_rects) { continue; }
+            let seen = RECT { left: r.left.max(q.left), top: r.top.max(q.top), right: r.right.min(q.right), bottom: r.bottom.min(q.bottom) };
+            if rect_covered_by_front(seen, &front_rects) { continue; }
             front_rects.push(r);
             out.push(format!("{{\"id\":\"{:x}\",{}}}", hwnd, rect((r.left - q.left) as f32 / s, (r.top - q.top) as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)));
         }
@@ -240,35 +244,23 @@ impl App {
     /// 岛和图层正在用的图片，清理缓存时要留着
     pub fn live_pics(&mut self) -> Vec<String> { self.home(|a| { let mut v = a.isle_pics(); v.extend(a.layer_pics()); v }) }
 
-    /// 鼠标到了要留意的图层附近：动了才说，走远了说一次；同时自愈跨进程截图/钩子导致的按下捕获残留
+    /// 鼠标到了要留意的图层附近：动了才说，走远了说一次
     fn layer_near(&mut self) {
-        if self.layers.iter().any(|l| l.down) && !crate::dock::button_down() {
-            let mut c = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut c) };
-            let (x, y) = ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale);
-            let mut lost = Vec::new();
+        // 截图工具会吞掉松开的消息，图层就一直以为还按着：补一次 up，插件照常收尾
+        if self.layers.iter().any(|l| l.down && l.down_at.elapsed().as_millis() >= LOST) && !crate::dock::button_down() {
+            let c = crate::dock::cursor_pt();
+            let (x, y) = ((c.0 - self.screen.left) as f32 / self.scale, (c.1 - self.screen.top) as f32 / self.scale);
             for l in &mut self.layers {
-                if l.down {
-                    let cap_lost = unsafe { GetCapture() } != l.surf.hwnd;
-                    let grace = if cap_lost { Duration::from_millis(80) } else { Duration::from_millis(220) };
-                    if l.down_at.elapsed() >= grace {
-                        l.down = false;
-                        unsafe {
-                            if GetCapture() == l.surf.hwnd { let _ = ReleaseCapture(); }
-                        }
-                        lost.push((l.plug.clone(), l.name.clone()));
-                    }
-                }
-            }
-            for (plug, name) in lost {
-                self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"cancel\",\"x\":{x:.1},\"y\":{y:.1},\"button\":0}}", crate::live::quote(&name)));
+                if !std::mem::take(&mut l.down) { continue; }
+                unsafe { let _ = ReleaseCapture(); }
+                self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"up\",\"x\":{x:.1},\"y\":{y:.1},\"button\":0}}", crate::live::quote(&l.name)));
             }
         }
         let mut c = POINT::default();
         if !self.layers.iter().any(|l| l.near > 0.0 || l.met.is_some()) || unsafe { GetCursorPos(&mut c) }.is_err() { return; }
         let m = in_rect(c, self.screen).then(|| ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale));
         for l in &mut self.layers {
-            // 按住拖拽期间不发出伪造的 far，松手或取消后再恢复邻近检测
+            // 拖着的时候不说 far，松手后再看
             if l.down { continue; }
             let now = m.filter(|m| l.near > 0.0 && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
             if now == l.met { continue; }
@@ -295,38 +287,15 @@ impl App {
         let l = &mut self.layers[k];
         let mut say = what;
         match what {
-            "down" if b == 0 => { l.down = true; l.down_at = Instant::now(); l.moved = l.down_at; unsafe { SetCapture(l.surf.hwnd); } }
+            "down" if b == 0 => { l.down = true; l.down_at = Instant::now(); unsafe { SetCapture(l.surf.hwnd); } }
             "up" if b == 0 => { if !std::mem::take(&mut l.down) { return true; } unsafe { let _ = ReleaseCapture(); } }
-            // 按着时被系统打断，也当作取消/松开
-            "cancel" => {
-                if !std::mem::take(&mut l.down) { return true; }
-                unsafe { if GetCapture() == l.surf.hwnd { let _ = ReleaseCapture(); } }
-                say = "cancel";
-            }
-            "leave" => {
-                let stale = l.down && !crate::dock::button_down() && l.down_at.elapsed() >= if unsafe { GetCapture() } != l.surf.hwnd { Duration::from_millis(80) } else { Duration::from_millis(220) };
-                if stale {
-                    l.down = false;
-                    l.over = false;
-                    unsafe { if GetCapture() == l.surf.hwnd { let _ = ReleaseCapture(); } }
-                    say = "cancel";
-                } else if l.down || !std::mem::take(&mut l.over) {
-                    return true;
-                }
-            }
+            // 按着时被系统打断，也当作松开
+            "cancel" => { if !std::mem::take(&mut l.down) { return true; } say = "up"; }
+            "leave" => if l.down || !std::mem::take(&mut l.over) { return true; },
             "move" => {
-                let stale = l.down && !crate::dock::button_down() && l.down_at.elapsed() >= if unsafe { GetCapture() } != l.surf.hwnd { Duration::from_millis(80) } else { Duration::from_millis(220) };
-                if stale {
-                    l.down = false;
-                    unsafe { if GetCapture() == l.surf.hwnd { let _ = ReleaseCapture(); } }
-                    say = "cancel";
-                } else if !std::mem::replace(&mut l.over, true) && !l.down {
-                    say = "enter";
-                }
+                if !std::mem::replace(&mut l.over, true) && !l.down { say = "enter"; }
                 // 没按着时不必事事告诉插件；按着时跟随屏幕刷新率节流
-                else if !l.down || l.moved.elapsed().as_millis() < pace {
-                    return true;
-                }
+                else if !l.down || l.moved.elapsed().as_millis() < pace { return true; }
                 l.moved = Instant::now();
             }
             _ => {}
@@ -364,7 +333,8 @@ fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
         right: target.right - 4,
         bottom: target.bottom - 4,
     };
-    if inner.right <= inner.left || inner.bottom <= inner.top { return true; }
+    // 太小的不判断，照常告诉插件
+    if inner.right - inner.left < 12 || inner.bottom - inner.top < 12 { return false; }
     let mut pieces = vec![inner];
     for f in front {
         if pieces.is_empty() { return true; }
@@ -456,5 +426,7 @@ mod tests {
         assert!(rect_covered_by_front(rc(200, 150, 1700, 900), &[rc(0, 0, 965, 1080), rc(955, 0, 1920, 1080)]));
         // 极细边框缝隙忽略
         assert!(rect_covered_by_front(thin_sliver, &[agy]));
+        // 前面没有窗口时，再小也不算被盖住
+        assert!(!rect_covered_by_front(rc(0, 0, 10, 10), &[]) && !rect_covered_by_front(agy, &[]));
     }
 }

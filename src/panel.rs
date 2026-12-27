@@ -35,11 +35,13 @@ pub struct PanelNav { pub act: Act, pub aux: Option<Act>, pub preview: Option<Ac
 /// 实时面板上下键导航：opt_sel 为真时以 0（未选行）为首尾缓冲，便于在打字与选行间往返
 pub(crate) fn step_nav(sel: usize, n: usize, down: bool, opt_sel: bool) -> usize {
     if n == 0 { return 0; }
+    // 插件可能刚换了更短的列表
+    let sel = sel.min(n);
     if opt_sel {
         if down { if sel >= n { 0 } else { sel + 1 } }
         else if sel == 0 { n } else { sel - 1 }
     } else {
-        let cur = if sel == 0 { 1 } else { sel.min(n) };
+        let cur = sel.max(1);
         if down { cur % n + 1 } else if cur <= 1 { n } else { cur - 1 }
     }
 }
@@ -768,6 +770,8 @@ mod tests {
         // 显式选行模式下首尾经 0（未选行）循环；默认模式保持旧循环
         assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, true, true)), [1, 2, 3, 0]);
         assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, false, true)), [3, 0, 1, 2]);
+        // 列表变短：不会指到不存在的行
+        assert_eq!([step_nav(5, 2, false, true), step_nav(5, 2, true, true), step_nav(5, 2, false, false), step_nav(5, 2, true, false)], [1, 0, 1, 1]);
         assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, true, false)), [2, 2, 3, 1]);
         assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, false, false)), [3, 3, 1, 2]);
     }

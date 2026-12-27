@@ -65,6 +65,8 @@ const SETS: usize = 64;
 const HINTS: usize = 32;
 const PEER_PUT: usize = 16 << 10;
 const PEERS: usize = 16;
+/// 插件互相跟着动时，多久通知一次位置
+const PEER_GAP: Duration = Duration::from_millis(16);
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 const UI: usize = 3;
 
@@ -556,7 +558,8 @@ struct Shared {
 }
 impl Shared {
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
-    fn say(&mut self, t: &str, rest: &str) { if self.says.len() < SAYS { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } }
+    /// 这一轮说得太多时不收，返回收没收下
+    fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
     fn fail(&mut self, s: &str) { self.say("error", &format!(",\"text\":{}", quote(&cut(s, 500)))); }
 }
 type Share = Rc<RefCell<Shared>>;
@@ -757,7 +760,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
         let short = cut(&name, 40);
-        q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&short)));
+        // 主程序收不到的，也不告诉别的插件
+        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&short))) { return Ok(()); }
         let mut moved = false;
         {
             let mut map = q.peer_layers.borrow_mut();
@@ -802,7 +806,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(out)
     })?)?;
     let q = s.clone();
-    o.set("wantPeers", Function::new(c.clone(), move || { q.borrow_mut().want_peers = true; })?)?;
+    o.set("wantPeers", Function::new(c.clone(), move |on: bool| { q.borrow_mut().want_peers = on; })?)?;
     let q = s.clone();
     o.set("send", Function::new(c.clone(), move |c: Ctx<'js>, to: String, v: String| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
@@ -972,10 +976,13 @@ const desk = {
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
-    if (name === 'peers') n.wantPeers();
+    if (name === 'peers') n.wantPeers(true);
     if (!on.has(name)) on.set(name, []);
     on.get(name).push(fn);
-    return () => { on.set(name, on.get(name).filter(f => f !== fn)); };
+    return () => {
+      on.set(name, on.get(name).filter(f => f !== fn));
+      if (name === 'peers' && !on.get(name).length) n.wantPeers(false);
+    };
   },
   storage: {
     get: (k, d) => has(k) ? data[k] : d,
@@ -1002,12 +1009,13 @@ const desk = {
     },
     pipe(o = {}) {
       const wantBytes = o.encoding === 'bytes';
+      const writeOnly = !!o.writeOnly;
       let reqText = null, reqB64 = null;
       if (o.data != null) reqB64 = b64enc(toBytes(o.data));
       else reqText = o.text == null ? '' : S(o.text);
-      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, writeOnly: !!o.writeOnly, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
+      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, writeOnly, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
         const p = parse(r.body);
-        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok && !o.writeOnly ? b64dec(p.b64) : null, truncated: p.truncated };
+        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok && !writeOnly ? b64dec(p.b64) : null, truncated: p.truncated };
       });
     },
     listPipes: prefix => call(id => n.listPipes(id, S(prefix ?? ''))).then(r => parse(r.body)),
@@ -1067,7 +1075,7 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers }
+struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1083,7 +1091,7 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default() }, rx))
+        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
@@ -1114,7 +1122,7 @@ impl Host {
                 let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
-                    Err(e) => { let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
+                    Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
                 }
             }
             "unload" => self.unload(&id),
@@ -1137,6 +1145,19 @@ impl Host {
         for p in &mut self.list {
             if p.due().is_some_and(|t| t <= Instant::now()) { p.tick(); }
         }
+        // 先说谁动了，回调里发的消息赶得上下面的分发
+        if self.peers_at.is_none_or(|t| t <= Instant::now()) {
+            let moved: Vec<String> = self.peers_dirty.borrow_mut().drain(..).collect();
+            if !moved.is_empty() {
+                let snap = self.peer_layers.borrow().clone();
+                for p in &mut self.list {
+                    if p.strikes >= STRIKES { continue; }
+                    let want = { let s = p.s.borrow(); (s.want_peers && s.may("layer") && moved.iter().any(|m| m != &s.id)).then(|| s.id.clone()) };
+                    if let Some(id) = want { p.event("peers", &peers_json(&snap, &id, "")); }
+                }
+            }
+            self.peers_at = None;
+        }
         for _ in 0..2 {
             let mut batch: Vec<(String, String, String)> = Vec::new();
             for p in &mut self.list {
@@ -1155,24 +1176,20 @@ impl Host {
                 }
             }
         }
-        let moved: Vec<String> = self.peers_dirty.borrow_mut().drain(..).collect();
-        if !moved.is_empty() {
-            let snap = self.peer_layers.borrow().clone();
-            for p in &mut self.list {
-                if p.strikes >= STRIKES { continue; }
-                let want = { let s = p.s.borrow(); (s.want_peers && s.may("layer") && moved.iter().any(|m| m != &s.id)).then(|| s.id.clone()) };
-                if let Some(id) = want { p.event("peers", &peers_json(&snap, &id, "")); }
-            }
-        }
         for p in &mut self.list {
             p.s.borrow_mut().peers.clear();
             if p.strikes >= STRIKES { p.s.borrow_mut().fail(&tr("连续超时，已停止这个插件", "Stopped after repeated timeouts")); }
             p.pump(&self.tx);
             p.flush(&mut self.out);
         }
-        self.list.retain(|p| p.strikes < STRIKES);
+        // 停掉的插件，它的图层位置也不留
+        let dead: Vec<String> = self.list.iter().filter(|p| p.strikes >= STRIKES).map(|p| p.s.borrow().id.clone()).collect();
+        for id in dead { self.unload(&id); }
+        if self.peers_dirty.borrow().is_empty() { self.peers_at = None; }
+        else if self.list.iter().any(|p| p.s.borrow().want_peers) { self.peers_at.get_or_insert_with(|| Instant::now() + PEER_GAP); }
+        else { self.peers_dirty.borrow_mut().clear(); self.peers_at = None; }
     }
-    fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).min() }
+    fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).chain(self.peers_at).min() }
     fn drain(&mut self, rx: &Receiver<Msg>, first: Msg) -> bool {
         if !self.take(first) { return false; }
         for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } }
@@ -1669,5 +1686,22 @@ mod tests {
         assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
         assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
         assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
+    }
+    #[test]
+    fn peer_layers_follow() {
+        let mut t = T::new("peer_follow");
+        // b 跟着 a 动，还在回调里发消息；c 看着 b。取消订阅后不再收到
+        t.load("a", "desk.on('peer', e => desk.sub('m:' + e.data)); desk.on('act', e => { if (e.act === 'flood') for (let i = 0; i < 200; i++) console.log(i); desk.layer('p', { x: e.act === 'flood' ? 99 : 7, y: 0, w: 10, h: 10 }); });", "\"layer\"");
+        t.load("b", "desk.on('peers', l => { const a = l.find(p => p.id === 'a'); if (a) { desk.layer('q', { x: a.x + 1, y: 0, w: 10, h: 10 }); desk.send('a', a.x); } });", "\"layer\"");
+        t.load("c", "const off = desk.on('peers', l => desk.sub(l.map(p => p.id + p.x).join())); desk.on('act', off);", "\"layer\"");
+        assert!(t.act("a", "go").contains(r#""id":"a","sub":"m:7""#));
+        let (t0, mut o) = (Instant::now(), String::new());
+        while !o.contains("a7,b8") && t0.elapsed() < Duration::from_secs(5) { o += &t.wait(); }
+        assert!(o.contains(r#""id":"c","sub":"a7,b8""#), "{o}");
+        // 说得太多、主程序收不到的那次，别的插件也不知道
+        assert!(!t.act("a", "flood").contains("a99"));
+        assert!(t.h.peers_at.is_none() && t.h.due().is_none());
+        t.act("c", "off");
+        assert!(!t.h.at("c").unwrap().s.borrow().want_peers && t.h.at("b").unwrap().s.borrow().want_peers);
     }
 }
