@@ -458,6 +458,14 @@ pub fn run() {
                 with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
                 storewait(v.parse().unwrap_or(30));
             }
+            // 停在商店页时最小化再打开，应当自动取一次；隔 v 秒
+            "storeback" => {
+                pump(v.parse::<u64>().unwrap_or(6) * 1000);
+                with(|a| { if let Some(p) = &mut a.prefs { p.minimize(); } });
+                pump(500);
+                with(|a| { a.open_prefs(); say(format!("重新打开后在取: {}", store::SHOP.lock().unwrap().loading)); });
+                storewait(30);
+            }
             "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
             "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
             "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }

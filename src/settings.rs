@@ -2058,7 +2058,11 @@ impl App {
         r.note(t!("set.store.note1"));
         r.note(t!("set.store.note2"));
     }
-    fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
+    fn store_list(&self, force: bool, gap: u64) { crate::store::refresh(self.ctl.0 as isize, force, gap, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
+    /// 设置窗口重新露面时，要是正停在商店页，也自动取一次新的
+    pub fn store_seen(&mut self, gap: u64) {
+        if self.prefs_mut().is_some_and(|p| !p.min && p.page.as_deref() == Some(crate::store::PAGE)) { self.store_list(false, gap); }
+    }
     fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
     /// 插件文件有增减：重新扫描并刷新各处
@@ -2096,7 +2100,9 @@ impl App {
             self.glide = Default::default();
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
         }
+        let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
+        if hid { self.store_seen(5); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             p.surf.raise();
@@ -2288,7 +2294,7 @@ impl App {
             Act::FindClear => { if let Some(p) = self.prefs_mut() { p.unfind(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
-                if id == crate::store::PAGE { crate::store::scan(); self.store_list(false); } else { crate::store::warm(); }
+                if id == crate::store::PAGE { crate::store::scan(); self.store_list(false, 5); } else { crate::store::warm(); }
                 self.load_prefs_plugins();
                 if self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); p.unfind(); }
@@ -2313,7 +2319,7 @@ impl App {
             Act::StoreTab(i) => { if let Some(p) = self.prefs_mut() { (p.shop, p.scroll) = (i, 0.0); } return self.draw_pop(); }
             Act::PlugKind(k) => { if let Some(p) = self.prefs_mut() { (p.plug, p.scroll) = (k, 0.0); } return self.draw_pop(); }
             Act::StoreClear => { if let Some(p) = self.prefs_mut() { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
-            Act::StoreList => { self.store_list(true); return self.draw_pop(); }
+            Act::StoreList => { self.store_list(true, 0); return self.draw_pop(); }
             Act::StoreGet(id) => {
                 let own = self.cfg.val(crate::store::PAGE, "url").unwrap_or("").to_string();
                 crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own);

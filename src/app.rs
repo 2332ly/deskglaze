@@ -1418,6 +1418,7 @@ impl App {
                     self.untimer(T_TRAY_MENU);
                 }
                 if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
+                if self.is_pop(h) || self.is_prefs(h) { self.store_seen(60); }
             }
             Ev::Dirty => self.dirty(),
             Ev::Press(h) => {

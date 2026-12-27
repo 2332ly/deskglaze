@@ -342,11 +342,11 @@ fn latest() -> Option<(String, bool)> {
     get(cdn("main", INDEX)).map(|t| (t, true))
 }
 
-/// 取清单；一分钟内取过就不再取。force 是主人自己点的刷新
-pub fn refresh(ui: isize, force: bool, src: usize, own: &str) {
+/// 取清单；gap 秒内取过就不再取。force 是主人自己点的刷新
+pub fn refresh(ui: isize, force: bool, gap: u64, src: usize, own: &str) {
     {
         let mut s = SHOP.lock().unwrap();
-        if s.loading || s.busy.is_some() || !force && s.when.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+        if s.loading || s.busy.is_some() || !force && s.when.is_some_and(|t| t.elapsed() < Duration::from_secs(gap)) { return; }
         (s.loading, s.err) = (true, String::new());
         s.fail.clear();
     }
