@@ -329,6 +329,8 @@ pub struct Plugin {
     /// 软件会自己在任务栏里找空位
     pub slot_seek: bool,
     pub anim: bool,
+    /// 顶栏上把两个空格隔开的两段叠成两行小字
+    pub stack: bool,
     pub cover: bool,
     online: bool,
     pub run: String,
@@ -441,6 +443,7 @@ impl Plugin {
                 _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
                 _ if k.starts_with("opt_") => p.opts.push((k[4..].into(), v.into())),
                 "anim" => p.anim = v == "bars" || v == "1",
+                "stack" => p.stack = v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
@@ -567,6 +570,8 @@ impl Plugin {
     }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
+    /// 要叠成两行的上下两段；只有一段时是 None，照常一行
+    pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
     fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
@@ -1329,6 +1334,15 @@ pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_rows() {
+        let src = "text={@show}\nstack={@two}\nset=show | 显示 | choice 都要:↓{down}  ↑{up}; 仅下载:↓{down}\nset=two | 两行 | switch 1";
+        let p = |v: &str| Plugin::parse("a", PathBuf::new(), src.into(), &[("a".into(), "two".into(), v.into())]);
+        assert_eq!(p("1").rows("↓1K/s  ↑2K/s"), Some(("↓1K/s", "↑2K/s")));
+        // 只有一段、没有打开时还是一行
+        for t in ["", "↓1K/s", "a b", "  a"] { assert_eq!(p("1").rows(t), None, "{t}"); }
+        assert_eq!(p("0").rows("↓1K/s  ↑2K/s"), None);
+    }
     #[test]
     fn numbers_keep_their_width() {
         let w = |t: &str| Sampler::widest(t, || "31.9".into());

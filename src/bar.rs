@@ -231,6 +231,8 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
+/// 叠成两行时的字号：两行都要放进顶栏
+fn small(f: f32, bh: f32) -> f32 { (f - 3.0).min(bh / 2.0 - 3.5).max(8.0) }
 impl App {
     /// 按这块屏的实际像素取，小图标才清晰
     fn ime_icon(&self) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
@@ -330,8 +332,10 @@ impl App {
         if p.place != crate::plugin::Place::Bar || !p.visible() { return None; }
         let f = c.bar_font;
         let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
+        // 叠成两行的按较长的一行算
+        let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, false), |(a, b)| { let s = small(f, c.bar_h); g.width(a, s, false).max(g.width(b, s, false)) });
         // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-        let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
+        let tw = if p.bar.text.is_empty() { 0.0 } else { (wide(&p.bar.text).max(if p.wide.is_empty() { 0.0 } else { wide(&p.wide) }) / 8.0).ceil() * 8.0 };
         Some(Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) })
     }
     /// 不跟着「插件」模块走的：单独放在顶栏某处，或者代替了某个内置模块
@@ -632,7 +636,13 @@ impl App {
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
                             let mut x = x + 7.0;
                             if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
-                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
+                            let tw = r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 };
+                            if let Some((a, b)) = plugins[*i].rows(&l.text) {
+                                let s = small(f, bh);
+                                let h = s + 2.5;
+                                g.text(a, R::new(x, mid - h, tw, h), s, false, Al::L, col);
+                                g.text(b, R::new(x, mid, tw, h), s, false, Al::L, col);
+                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, false, Al::L, col); }
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {
