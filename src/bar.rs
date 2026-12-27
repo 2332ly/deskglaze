@@ -52,6 +52,10 @@ pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desk
     pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: (String, String), pub ime_pic: String, pub ime_name: String }
 impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: Default::default(), ime_pic: String::new(), ime_name: String::new() } } }
 
+/// 底板多高（逻辑坐标）。窗口高度和给它留的位置是取整后的像素，贴边时底板要铺满这个高度，
+/// 不然 125%、175% 缩放下会和最大化的窗口差出一条缝，透出壁纸
+fn plate_h(h: f32, gap: f32, px: i32, s: f32) -> f32 { if gap == 0.0 { px as f32 / s } else { h } }
+
 /// 顶栏自动隐藏的目标值：1.0 收起，0.0 展开
 pub fn bar_hide_to(bar_on: bool, autohide: bool, hide_when: u8, blocked: bool, mouse: bool, busy: bool) -> f32 {
     if bar_on && autohide && (hide_when == 0 || blocked) && !mouse && !busy { 1.0 } else { 0.0 }
@@ -443,7 +447,7 @@ impl App {
         // 不贴边或不满宽时是悬浮条
         let pw = sw * c.bar_w / 100.0 - 2.0 * c.bar_gap;
         let slide = if c.low() { self.bar.hide * (h + 2.0) } else { -self.bar.hide * (h + 2.0) };
-        let plate = R::new((sw - pw) / 2.0, c.bar_gap + slide, pw, c.bar_h);
+        let plate = R::new((sw - pw) / 2.0, c.bar_gap + slide, pw, plate_h(c.bar_h, c.bar_gap, self.bar.surf.h, s));
         let float = c.bar_gap > 0.0 || c.bar_w < 100.0;
         let rad = c.bar_radius.min(c.bar_h / 2.0);
         let mut look = c.bar_look();
@@ -1480,6 +1484,19 @@ mod tests {
         assert_eq!(tray_drop_pop(m - 2.0, m + 20.0, 270.0, 92.0, 3, false), None);
         assert_eq!(tray_drop_pop(m + 60.0, m + 25.0, 270.0, 92.0, 3, false), Some(1));
         assert_eq!(tray_drop_pop(m + 250.0, m + 25.0, 270.0, 92.0, 6, true), Some(6));
+    }
+
+    #[test]
+    fn plate_fills_window() {
+        use super::plate_h;
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for h in 24..=48 {
+                let px = (h as f32 * s).round() as i32;
+                assert_eq!(crate::gfx::snap(plate_h(h as f32, 0.0, px, s) * s), px as f32, "{h} {s}");
+            }
+        }
+        // 悬浮的条四周本来就空着，高度不变
+        assert_eq!(plate_h(30.0, 6.0, 53, 1.25), 30.0);
     }
 
     #[test]

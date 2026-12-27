@@ -795,6 +795,9 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+/// 本该落在整像素上、只差浮点误差的，对齐过去
+pub fn snap(v: f32) -> f32 { let n = v.round(); if (v - n).abs() < 0.01 { n } else { v } }
+
 pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 
 pub fn transient(class: &str) -> bool {
@@ -1026,10 +1029,10 @@ impl Surface {
         let r = r.unwrap_or_default();
         let v = Vector2 { X: rad * s, Y: rad * s };
         let c = &gl.clip;
-        let _ = c.SetLeft(r.x * s);
-        let _ = c.SetTop(r.y * s);
-        let _ = c.SetRight((r.x + r.w) * s);
-        let _ = c.SetBottom((r.y + r.h) * s);
+        let _ = c.SetLeft(snap(r.x * s));
+        let _ = c.SetTop(snap(r.y * s));
+        let _ = c.SetRight(snap((r.x + r.w) * s));
+        let _ = c.SetBottom(snap((r.y + r.h) * s));
         let _ = c.SetTopLeftRadius(v);
         let _ = c.SetTopRightRadius(v);
         let _ = c.SetBottomLeftRadius(v);
