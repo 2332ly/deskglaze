@@ -476,6 +476,35 @@ impl Rows<'_> {
         self.hit(r, a);
         self.y += 38.0;
     }
+    fn field_combo(&mut self, t: &str, v: &str, placeholder: Option<&str>, on: bool, a: Act, drop_a: Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
+        let full = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
+        let r = R::new(full.x, full.y, (full.w - 30.0).max(60.0), 26.0);
+        let b = R::new(full.x + full.w - 26.0, full.y, 26.0, 26.0);
+        g.fill(r, 7.0, g.track());
+        if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
+        let (show, ink) = if !on && v.is_empty() {
+            (placeholder.unwrap_or(""), g.fg2())
+        } else {
+            (v, g.fg())
+        };
+        let mut s = show;
+        while g.width(s, 12.5, false) > r.w - 20.0 {
+            let mut c = s.chars();
+            if on || !v.is_empty() { c.next(); s = c.as_str(); }
+            else { c.next_back(); s = c.as_str(); }
+        }
+        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, ink);
+        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        g.fill(b, 7.0, g.track());
+        if self.over(b) { g.fill(b, 7.0, g.hover()); }
+        g.glyph(0xE70D, b, 9.5, g.fg2());
+        self.hit(r, a);
+        self.hit(b, drop_a);
+        self.y += 38.0;
+    }
 }
 
 /// 方案文件，就是一份完整的配置
@@ -1976,7 +2005,13 @@ impl App {
                 }
                 Ctl::Text => {
                     let focused = p.focus.as_ref() == Some(&k);
-                    r.field(&f.name, p.draft.as_deref().filter(|_| focused).unwrap_or(v), focused, Act::PlugFocus(k));
+                    let cur = p.draft.as_deref().filter(|_| focused).unwrap_or(v);
+                    if let Some(opts) = x.field_opts.get(&k).filter(|o| !o.is_empty()) {
+                        let ph = opts.iter().find(|(_, val)| val.is_empty()).map(|(label, _)| label.as_str());
+                        r.field_combo(&f.name, cur, ph, focused, Act::PlugFocus(k.clone()), Act::PlugFieldDrop(k));
+                    } else {
+                        r.field(&f.name, cur, focused, Act::PlugFocus(k));
+                    }
                 }
             }
         }
@@ -2561,7 +2596,16 @@ impl App {
                 }
                 return self.draw_pop();
             }
-            Act::PlugSet(k, v) => self.cfg.put(&page, &k, v),
+            Act::PlugSet(k, v) => {
+                if let Some(p) = self.prefs_mut() {
+                    if p.focus.as_deref() == Some(k.as_str()) {
+                        p.focus = None;
+                        p.draft = None;
+                        unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+                    }
+                }
+                self.cfg.put(&page, &k, v);
+            }
             Act::PlugReset => {
                 self.plugins.reset_sets(&page);
                 self.cfg.sets.retain(|s| s.0 != page);

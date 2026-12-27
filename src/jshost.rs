@@ -62,6 +62,7 @@ const WAIT: usize = 64;
 const TIMERS: usize = 200;
 const SAYS: usize = 100;
 const SETS: usize = 64;
+const HINTS: usize = 32;
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 const UI: usize = 3;
 
@@ -99,7 +100,7 @@ enum Work {
     Run { cmd: String, secs: u32 },
     Fetch { cfg: String, body: Option<String>, head: bool },
     CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
-    Pipe { name: String, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool },
+    Pipe { name: String, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool },
     ListPipes { prefix: String },
 }
 struct Job { call: u32, work: Work }
@@ -326,12 +327,13 @@ fn wait_ov(h: HANDLE, ev: HANDLE, ov: &mut OVERLAPPED, deadline: Instant) -> Res
         Err(e) => Err((e.code().0 as u32) & 0xFFFF),
     }
 }
-fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u32) -> (bool, bool, u32, Vec<u8>, bool) {
+fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, write_only: bool, timeout_ms: u32) -> (bool, bool, u32, Vec<u8>, bool) {
     let wide = wide_z(path);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let access = if write_only { GENERIC_WRITE.0 } else { GENERIC_READ.0 | GENERIC_WRITE.0 };
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
     let h = loop {
-        match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) } {
+        match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) } {
             Ok(h) => break OwnHandle(h),
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
@@ -349,7 +351,7 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
         return (true, false, unsafe { GetLastError().0 }, vec![], false);
     };
     let ev = OwnHandle(ev);
-    if message_mode {
+    if message_mode && !write_only {
         let mode = PIPE_READMODE_MESSAGE;
         if let Err(e) = unsafe { SetNamedPipeHandleState(h.0, Some(&mode), None, None) } {
             return (true, false, (e.code().0 as u32) & 0xFFFF, vec![], false);
@@ -372,6 +374,7 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
         if n == 0 { return (true, false, ERROR_BROKEN_PIPE.0, vec![], false); }
         sent += n as usize;
     }
+    if write_only { return (true, true, 0, vec![], false); }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let mut truncated = false;
@@ -416,8 +419,8 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
     }
     (true, true, 0, buf, truncated)
 }
-fn ipc_pipe(path: &str, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool) -> Answer {
-    let (found, ok, err, bytes, truncated) = ipc_pipe_exchange(path, &data, message_mode, timeout_ms);
+fn ipc_pipe(path: &str, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool) -> Answer {
+    let (found, ok, err, bytes, truncated) = ipc_pipe_exchange(path, &data, message_mode, write_only, timeout_ms);
     let (text, b64) = if want_bytes { (String::new(), b64_encode(&bytes)) } else { (String::from_utf8_lossy(&bytes).into_owned(), String::new()) };
     Ok((0, format!(
         "{{\"found\":{found},\"ok\":{ok},\"error\":{err},\"text\":{},\"b64\":{},\"truncated\":{truncated}}}",
@@ -524,7 +527,7 @@ struct Shared {
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, sets: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -656,8 +659,8 @@ impl Plug {
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
                     }
-                    Work::Pipe { name, data, message_mode, timeout_ms, want_bytes } => {
-                        ipc_pipe(name, data.clone(), *message_mode, *timeout_ms, *want_bytes)
+                    Work::Pipe { name, data, message_mode, write_only, timeout_ms, want_bytes } => {
+                        ipc_pipe(name, data.clone(), *message_mode, *write_only, *timeout_ms, *want_bytes)
                     }
                     Work::ListPipes { prefix } => ipc_list_pipes(prefix),
                 })).unwrap_or_else(|_| Err("worker panic".into()));
@@ -682,6 +685,7 @@ impl Plug {
         }
         if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
         out.extend(s.sets.drain(..).map(|(_, line)| line));
+        out.extend(s.hints.drain(..).map(|(_, line)| line));
         out.append(&mut s.says);
     }
 }
@@ -730,6 +734,19 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
         q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&cut(&name, 40))));
+        Ok(())
+    })?)?;
+    let q = s.clone();
+    o.set("hints", Function::new(c.clone(), move |c: Ctx<'js>, k: String, v: String| -> rquickjs::Result<()> {
+        if !crate::plugin::write_key(&k) { return Ok(()); }
+        if v.len() > 32 * 1024 { return Err(oops(&c, &tr("下拉建议太大", "Too many hint bytes"))); }
+        let mut s = q.borrow_mut();
+        let line = format!("{{\"t\":\"hints\",\"id\":{},\"rev\":{},\"k\":{},\"list\":{v}}}", quote(&s.id), s.rev, quote(&k));
+        if let Some(entry) = s.hints.iter_mut().find(|entry| entry.0 == k) { entry.1 = line; }
+        else {
+            if s.hints.len() >= HINTS { return Ok(()); }
+            s.hints.push((k, line));
+        }
         Ok(())
     })?)?;
     // 先取文字再借用：取的时候可能运行脚本里的 getter
@@ -797,12 +814,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let req_text: Option<String> = cfg.get("text")?;
         let req_b64: Option<String> = cfg.get("b64")?;
         let message_mode: bool = cfg.get::<_, Option<bool>>("messageMode")?.unwrap_or(true);
+        let write_only: bool = cfg.get::<_, Option<bool>>("writeOnly")?.unwrap_or(false);
         let timeout_ms: f64 = cfg.get::<_, Option<f64>>("timeout")?.unwrap_or(1500.0);
         let want_bytes: bool = cfg.get::<_, Option<bool>>("wantBytes")?.unwrap_or(false);
         add(&q, "ipc", call, || {
             let name = pipe_path(&name)?;
             let data = parse_ipc_payload(req_text, req_b64)?;
-            Ok(Work::Pipe { name, data, message_mode, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes })
+            Ok(Work::Pipe { name, data, message_mode, write_only, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes })
         }).map_err(|e| oops(&c, &e))
     })?)?;
     let q = s.clone();
@@ -867,6 +885,7 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
+  hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
@@ -904,9 +923,9 @@ const desk = {
       let reqText = null, reqB64 = null;
       if (o.data != null) reqB64 = b64enc(toBytes(o.data));
       else reqText = o.text == null ? '' : S(o.text);
-      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
+      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, writeOnly: !!o.writeOnly, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
         const p = parse(r.body);
-        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok ? b64dec(p.b64) : null, truncated: p.truncated };
+        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok && !o.writeOnly ? b64dec(p.b64) : null, truncated: p.truncated };
       });
     },
     listPipes: prefix => call(id => n.listPipes(id, S(prefix ?? ''))).then(r => parse(r.body)),
@@ -1472,5 +1491,40 @@ mod tests {
         let o = t.wait();
         th.join().unwrap();
         assert_eq!(o, r#"{"t":"out","id":"a","sub":"true:true:got:ping:false"}"#);
+    }
+    #[test]
+    fn ipc_pipe_write_only() {
+        use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+        let short = format!("deskglaze_ipc_wo_{}", std::process::id());
+        let full = format!(r"\\.\pipe\{short}");
+        let wname = wide_z(&full);
+        let (tx, rx) = channel();
+        let (dtx, drx) = channel();
+        let th = std::thread::spawn(move || unsafe {
+            let h = CreateNamedPipeW(PCWSTR(wname.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 4096, 0, None);
+            assert!(!h.is_invalid());
+            tx.send(()).unwrap();
+            let _ = ConnectNamedPipe(h, None);
+            let mut b = [0u8; 256];
+            let mut n = 0u32;
+            let _ = ReadFile(h, Some(&mut b), Some(&mut n), None);
+            dtx.send(String::from_utf8_lossy(&b[..n as usize]).into_owned()).unwrap();
+            let _ = CloseHandle(h);
+        });
+        rx.recv().unwrap();
+        let mut t = T::new("ipc_wo");
+        t.load("a", &format!(r#"
+            (async () => {{
+                const rw = await desk.ipc.pipe({{ name: '{short}', text: 'x', messageMode: false, writeOnly: false }});
+                const wo = await desk.ipc.pipe({{ name: '{short}', text: 'hello\r\n', messageMode: true, writeOnly: true, encoding: 'bytes' }});
+                desk.sub(`${{rw.error}}:${{wo.ok}}:${{wo.bytes === null}}`);
+            }})();
+        "#), "\"ipc\"");
+        let o = t.wait();
+        let got = drx.recv().unwrap();
+        th.join().unwrap();
+        assert_eq!(got, "hello\r\n");
+        assert_eq!(o, r#"{"t":"out","id":"a","sub":"5:true:true"}"#);
     }
 }
