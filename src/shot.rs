@@ -103,6 +103,37 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            // 开始菜单固定的应用，和用快捷键打开指定样式
+            "startpins" => {
+                let was = { let mut n = 0; with(|a| n = a.cfg.apps_view); n };
+                let state = || { let mut s = String::new(); with(|a| s = format!("开着={} 样式={} 设置里={}", matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Apps, .. })), a.view(), a.cfg.apps_view)); s };
+                with(|a| a.command(":apps:3", ""));
+                pump(300);
+                say(format!("Dock 固定的: {}", state()));
+                save("start-dock");
+                with(|a| a.command(":apps:3", ""));
+                say(format!("同一个快捷键再按: {}", state()));
+                with(|a| { a.cfg.start_pins = 1; a.command(":apps:3", ""); });
+                pump(100);
+                say(format!("刚打开: {:?}", startpins::list().map(|v| v.len())));
+                save("start-first");
+                let t = Instant::now();
+                while startpins::list().is_err() && t.elapsed().as_secs() < 20 { pump(50); }
+                say(format!("读到 {:?} 项，用了 {} 毫秒，按快捷方式打开的 {} 项", startpins::list().map(|v| v.len()), t.elapsed().as_millis(), startpins::extras().len()));
+                pump(3000);
+                save("start-menu");
+                with(|a| a.command(":apps:6", ""));
+                pump(300);
+                say(format!("换成聚焦搜索: {}", state()));
+                save("start-spot");
+                with(|a| a.command(":apps", ""));
+                pump(300);
+                say(format!("再按打开应用面板: {}", state()));
+                with(|a| a.command(":apps", ""));
+                say(format!("关掉: {}", state()));
+                with(|a| { a.command(":apps:9", ""); assert_eq!(a.cfg.apps_view, was); });
+                say(format!("没有的样式: {}", state()));
+            }
             // 拖应用面板的滚动条，v 是面板样式；日志里是按下前、拖到底、拖回顶时滚到哪
             "rail" => {
                 with(|a| { a.cfg.apps_view = v.parse().unwrap_or(0); a.cfg.apps_tab = 2; a.open_by_code(3); });

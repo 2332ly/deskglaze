@@ -382,6 +382,8 @@ pub struct App {
     hot: usize,
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
+    /// 这次打开的应用面板用哪种样式，None 是设置里选的；快捷键「:apps:样式」用。next 是即将打开的那次
+    pub apps_as: Option<u8>, pub apps_next: Option<u8>,
     icons_due: bool, status_due: bool,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
@@ -617,7 +619,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -753,7 +755,11 @@ impl App {
     /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
     pub fn command(&mut self, target: &str, args: &str) {
         match target {
-            ":apps" => self.open_by_code(3),
+            ":apps" => self.open_apps(None),
+            t if t.starts_with(":apps:") => match t[":apps:".len()..].parse::<u8>() {
+                Ok(v) if (v as usize) < crate::launcher::VIEWS.len() => self.open_apps(Some(v)),
+                _ => log(&format!("没有这种面板样式: {t}")),
+            },
             ":settings" => self.open_by_code(4),
             t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
             ":control" => self.open_by_code(1),

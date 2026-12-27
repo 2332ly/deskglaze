@@ -1165,6 +1165,13 @@ pub fn gone(p: &str) -> bool {
     b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !std::path::Path::new(p).exists()
 }
 pub fn all_apps() -> Vec<crate::launcher::Item> {
+    let mut v: Vec<_> = app_list().into_iter().map(|x| x.0).collect();
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v.dedup_by(|a, b| a.target == b.target);
+    v
+}
+/// (应用, 指向的程序, 参数)
+pub fn app_list() -> Vec<(crate::launcher::Item, String, String)> {
     let mut v = vec![];
     unsafe {
         let Ok(f): windows::core::Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) else { return vec![] };
@@ -1186,10 +1193,17 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
         }
     }
     crate::launcher::demote(&mut v);
-    let mut v: Vec<_> = v.into_iter().map(|x| x.0).collect();
-    v.sort_by_key(|a| a.name.to_lowercase());
-    v.dedup_by(|a, b| a.target == b.target);
     v
+}
+/// 快捷方式的信息；文件不在时为 None
+pub fn link_info(f: &str) -> Option<crate::startpins::Link> {
+    if !std::path::Path::new(f).is_file() { return None; }
+    unsafe {
+        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(f), None).ok()?;
+        let own = |p: PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
+        let prop = |k: &PROPERTYKEY| it.GetString(k).map(own).unwrap_or_default();
+        Some((it.GetDisplayName(SIGDN_NORMALDISPLAY).map(own).ok()?, prop(&PKEY_AppUserModel_ID), prop(&PKEY_Link_TargetParsingPath), prop(&PKEY_Link_Arguments)))
+    }
 }
 
 const SHOT_W: u32 = 448;

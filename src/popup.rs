@@ -600,6 +600,8 @@ impl App {
         if matches!(&kind, Kind::Menu(v) if v.is_empty()) { return; }
         let passive = matches!(kind, Kind::Preview(_) | Kind::Toast(_));
         if matches!(kind, Kind::Apps) {
+            self.apps_as = self.apps_next.take();
+            self.start_refresh();
             self.icons.apps_open(self.ctl, false);
             self.used = crate::launcher::used();
         }
@@ -934,7 +936,7 @@ impl App {
         let soft = self.pop_look(k).0 == crate::config::LIQUID;
         let own = self.cfg.panel_radius;
         match k {
-            Kind::Apps if self.cfg.apps_view == 2 => 0.0,
+            Kind::Apps if self.view() == 2 => 0.0,
             Kind::Apps if self.cfg.apps_radius > 0.0 => self.cfg.apps_radius,
             Kind::Settings => if soft { 18.0 } else { 11.0 },
             Kind::Menu(_) if own > 0.0 => own.min(14.0),
@@ -996,8 +998,8 @@ impl App {
         // 顶栏在底部时向上弹出
         let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
         // 全屏的应用面板铺满屏幕
-        let full = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 2;
-        let spot = matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 6;
+        let full = matches!(p.kind, Kind::Apps) && self.view() == 2;
+        let spot = matches!(p.kind, Kind::Apps) && self.view() == 6;
         let apps_pos = if matches!(p.kind, Kind::Apps) && !full { self.cfg.apps_pos } else { 0 };
         let apps_box = (apps_pos > 0).then(|| self.apps_bounds());
         let (x, y) = if let Some((l, t, r, b)) = apps_box {
@@ -2284,7 +2286,7 @@ impl App {
                 return;
             }
             Act::AppsViews => {
-                let c = self.cfg.apps_view;
+                let c = self.view();
                 let v: Vec<Mi> = std::iter::once(head(t!("menu.view.title"))).chain(crate::launcher::VIEWS.iter().enumerate().map(|(i, n)| mi(crate::lang::tr(n), Act::AppsView(i as u8)).check(c == i as u8))).chain([sep(), mi(t!("menu.view.more"), Act::Goto(crate::settings::APPS))]).collect();
                 let m = self.pop.as_ref().map(|p| p.mouse).unwrap_or_default();
                 return self.open_sub(v, (m.0 * self.scale) as i32, (m.1 * self.scale) as i32);
@@ -2343,8 +2345,9 @@ impl App {
                     (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
                     (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
                 );
-                let mut v: Vec<Mi> = crate::settings::PLUG_KEYS.iter().map(|(label, key)| mi(&crate::settings::hotkey_label(label), Act::HotkeySet(target.clone(), (*key).into())).check(cur.eq_ignore_ascii_case(key))).collect();
-                if !cur.is_empty() && !crate::settings::PLUG_KEYS.iter().any(|(_, k)| cur.eq_ignore_ascii_case(k)) {
+                let more: &[(&str, &str)] = if target.starts_with(":apps:") { &[("win", "win"), ("ctrl+`", "ctrl+`")] } else { &[] };
+                let mut v: Vec<Mi> = crate::settings::PLUG_KEYS.iter().chain(more).map(|(label, key)| mi(&crate::settings::hotkey_label(label), Act::HotkeySet(target.clone(), (*key).into())).check(cur.eq_ignore_ascii_case(key))).collect();
+                if !cur.is_empty() && !crate::settings::PLUG_KEYS.iter().chain(more).any(|(_, k)| cur.eq_ignore_ascii_case(k)) {
                     v.push(sep());
                     v.push(mi(&cur, Act::HotkeySet(target.clone(), cur.clone())).check(true));
                 }
@@ -2431,10 +2434,10 @@ impl App {
             Act::Copy(t) => tasks::copy_text(&t),
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }
             Act::AppsView(i) => {
-                self.cfg.apps_view = i;
-                self.cfg.save();
-                // 菜单执行时面板暂存在 sub 里
-                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
+                // 用快捷键指定了样式的，只换这一次，不改设置
+                if self.apps_as.is_some() { self.apps_as = Some(i); } else { self.cfg.apps_view = i; self.cfg.save(); }
+                self.apps_top();
+                self.start_refresh();
                 self.draw_prefs();
             }
             Act::Isle(d) => self.isle_do(d),
@@ -2494,7 +2497,7 @@ impl App {
         }
         let Some(fname) = p.folder.as_deref() else { return false };
         if !crate::launcher::naming(p) && !p.query.is_empty() { return false; }
-        let in_view = match self.cfg.apps_view {
+        let in_view = match self.view() {
             3 => p.tab == 0,
             4 | 6 => false,
             _ => self.cfg.apps_tab == 4,
@@ -2516,7 +2519,7 @@ impl App {
         let prefill = page.strip_prefix('=').unwrap_or("").to_string();
         let is_pick = page.starts_with('*');
         let is_new = page.starts_with('+');
-        let apps_view = self.cfg.apps_view;
+        let apps_view = self.view();
         let apps_tab = self.cfg.apps_tab;
         let nudge_y = page.strip_prefix('=').and_then(|old| {
             let geo = self.apps_geo.borrow();
@@ -2562,7 +2565,7 @@ impl App {
             self.cfg.group_put(&name, &k[1..]);
             self.cfg.apps_tab = 4;
             let base = self.split_group_base();
-            tab = Some(if self.cfg.apps_view == 4 { base + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
+            tab = Some(if self.view() == 4 { base + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
         }
         self.cfg.save();
         if let Some(p) = &mut self.pop {
@@ -2623,7 +2626,7 @@ impl App {
                 let has_sort = pos.and_then(|i| self.cfg.groups.get(i)).is_some_and(|g| g.items.len() > 1);
                 let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
                 let mut m = vec![head(&n)];
-                if gv == 0 && matches!(self.cfg.apps_view, 0 | 1 | 2 | 3 | 5) { m.push(go(t!("group.open"), Do::OpenFolder(n.clone()))); }
+                if gv == 0 && matches!(self.view(), 0 | 1 | 2 | 3 | 5) { m.push(go(t!("group.open"), Do::OpenFolder(n.clone()))); }
                 m.extend([
                     go(t!("group.apps"), Do::Apps(n.clone())),
                     go(t!("group.files"), Do::Pick(n.clone(), false)),
@@ -2668,7 +2671,7 @@ impl App {
                 return open_menu(self, m);
             }
             Do::OpenFolder(n) => {
-                if self.cfg.apps_group_view != 0 || !matches!(self.cfg.apps_view, 0 | 1 | 2 | 3 | 5) { return; }
+                if self.cfg.apps_group_view != 0 || !matches!(self.view(), 0 | 1 | 2 | 3 | 5) { return; }
                 if !self.cfg.groups.iter().any(|g| g.name == n) { return; }
                 for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
                     if matches!(p.kind, Kind::Apps) {
@@ -2966,7 +2969,7 @@ impl App {
 
     /// 记录分栏布局当前正在查看的自定义分组名，用于分组重排后保持右侧内容不变
     fn active_split_group(&self) -> Option<String> {
-        if self.cfg.apps_view != 4 { return None; }
+        if self.view() != 4 { return None; }
         let base = self.split_group_base();
         [&self.pop, &self.sub].into_iter().flatten()
             .find(|p| matches!(p.kind, Kind::Apps))

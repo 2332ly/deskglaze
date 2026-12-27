@@ -1226,6 +1226,7 @@ impl App {
             r.tiles(4, &crate::launcher::VIEWS.map(|v| tr(v).to_string()), Some(self.cfg.apps_view as usize), |i| Act::Pick("apps_view", i as u8));
             r.shut();
             r.note(t!("set.apps.switch"));
+            if self.cfg.apps_view == 3 || !self.cfg.hotkey_of(":apps:3").is_empty() { r.pick(t!("set.apps.start"), "start_pins", &[t!("set.apps.start.dock"), t!("set.apps.start.menu")]); }
             r.pick(t!("set.material"), "apps_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
             if self.cfg.apps_style != 0 { r.slide(t!("set.tint"), "apps_alpha", pc); }
             if self.cfg.apps_view != 2 { r.dropdown(t!("set.apps.pos"), "apps_pos", &crate::launcher::POSITIONS); }
@@ -1480,7 +1481,11 @@ impl App {
             }
             r.note(t!("set.hotkey.plugins.note"));
         }
-        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
+        r.head(t!("set.hotkey.views"));
+        for (i, v) in crate::launcher::VIEWS.iter().enumerate() { self.hotkey_row(r, tr(v), &format!(":apps:{i}")); }
+        r.note(t!("set.hotkey.views.note"));
+        let views = |t: &str| t.strip_prefix(":apps:").and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| i < crate::launcher::VIEWS.len());
+        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && !views(&h.target) && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
         if !others.is_empty() {
             r.head(t!("set.hotkey.custom"));
             for h in others {

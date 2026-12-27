@@ -328,6 +328,8 @@ impl Item {
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
         Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(path) } else { String::new() } }
     }
+    /// 开始菜单里固定的、应用列表里没有的快捷方式
+    pub fn link(name: &str, path: &str) -> Item { Item { name: name.into(), py: initials(name), full: crate::pinyin::read(name), ..Item::file(path) } }
     /// 分组里的文件或文件夹。只看路径，不访问磁盘：网络位置可能很慢
     fn file(path: &str) -> Item {
         let f = path.trim_end_matches('\\').rsplit('\\').next().filter(|f| !f.is_empty() && !f.ends_with(':')).unwrap_or(path);
@@ -760,7 +762,29 @@ impl App {
             *e = (self.cfg.groups.clone(), f.into_iter().map(|t| Item::file(t)).collect());
         }
         v.extend(e.1.iter().cloned());
+        if self.start_menu() { for i in crate::startpins::extras() { if !v.iter().any(|x| x.target == i.target) { v.push(i); } } }
         v
+    }
+    /// 应用面板现在的样式
+    pub fn view(&self) -> u8 { self.apps_as.unwrap_or(self.cfg.apps_view) }
+    /// 面板里「已固定」要不要显示系统开始菜单固定的
+    fn start_menu(&self) -> bool { self.cfg.start_pins == 1 && self.view() == 3 }
+    pub fn start_refresh(&self) { if self.start_menu() { crate::startpins::refresh(self.ctl); } }
+    /// 快捷键打开应用面板。已经开着另一种样式时换过来，同一种就关掉
+    pub fn open_apps(&mut self, v: Option<u8>) {
+        if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) && self.view() != v.unwrap_or(self.cfg.apps_view) {
+            self.apps_as = v;
+            self.apps_top();
+            self.start_refresh();
+            return self.draw_pop();
+        }
+        self.apps_next = v;
+        self.open_by_code(3);
+        self.apps_next = None;
+    }
+    /// 换了样式：回到最上面。菜单执行时面板暂存在 sub 里
+    pub fn apps_top(&mut self) {
+        for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.sel, p.tab, p.page) = (0.0, 0, 0, None); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
     }
     /// 当前要显示的分组
     fn shelves(&self, all: &[Item], q: &str) -> Vec<(String, Vec<usize>)> { sections(all, q, self.cfg.apps_tab, &self.cfg, &self.used, now()) }
@@ -863,7 +887,7 @@ impl App {
     }
     /// 当前面板是否直接展示「新建分组」入口（有则原地展开输入框，否则退回顶部搜索框）
     pub fn inline_new_here(&self, p: &Popup) -> bool {
-        match self.cfg.apps_view {
+        match self.view() {
             4 => true,
             3 => p.tab == 0,
             6 => false,
@@ -1548,7 +1572,7 @@ impl App {
         let res = if let Some(n) = picking(p) {
             self.apps_pick(g, p, hits, &mut geo, n)
         } else {
-            match self.cfg.apps_view {
+            match self.view() {
                 3 => self.apps_start(g, p, hits, &mut geo),
                 4 => self.apps_split(g, p, hits, &mut geo),
                 6 => self.apps_spot(g, p, hits, &mut geo),
@@ -1565,7 +1589,7 @@ impl App {
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
         let (mut rw, mut rh) = (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0));
-        if self.cfg.apps_pos > 0 && self.cfg.apps_view != 2 {
+        if self.cfg.apps_pos > 0 && self.view() != 2 {
             let (l, t, r, b) = self.apps_bounds();
             rw = rw.min((r - l).max(200.0));
             rh = rh.min((b - t).max(300.0));
@@ -1582,8 +1606,8 @@ impl App {
     fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, name: &str) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let room = self.app_room();
-        let full = self.cfg.apps_view == 2;
-        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.cfg.apps_view { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
+        let full = self.view() == 2;
+        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.view() { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
         let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
         let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.cfg.bar_top()) } else { 16.0 });
         self.app_search(g, p, hits, geo, R::new(x0, y0, iw - 84.0, 34.0), false);
@@ -1726,34 +1750,44 @@ impl App {
         } else {
             geo.own_tab = !self.cfg.groups.is_empty();
             title(&mut y, t!("apps.pinned"), Some((t!("apps.all.go"), 1)), hits);
-            // Dock 上固定的应用，直接用 Dock 已加载的图标
-            let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
-            let cw = iw / 6.0;
-            for (i, it) in pins.iter().enumerate() {
-                let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
-                let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
-                let nav_idx = geo.nav.len();
-                if !g.dry.get() {
-                    let yt = r.y + p.scroll - top;
-                    geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + 88.0, act: act.clone() });
+            if self.start_menu() {
+                let (ids, note): (Vec<usize>, &str) = match crate::startpins::list() {
+                    Ok(v) if v.is_empty() => (vec![], t!("apps.start.none")),
+                    Ok(v) => (v.iter().filter_map(|p| all.iter().position(|a| a.target == p.1)).collect(), ""),
+                    Err(bad) => (vec![], if bad { t!("apps.start.bad") } else { t!("apps.loading") }),
+                };
+                if !note.is_empty() { g.text(note, R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+                list(&ids, &mut y, 6, false, 88.0, false, None, hits, geo);
+            } else {
+                // Dock 上固定的应用，直接用 Dock 已加载的图标
+                let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
+                let cw = iw / 6.0;
+                for (i, it) in pins.iter().enumerate() {
+                    let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
+                    let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                    let nav_idx = geo.nav.len();
+                    if !g.dry.get() {
+                        let yt = r.y + p.scroll - top;
+                        geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + 88.0, act: act.clone() });
+                    }
+                    if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
+                    let hov = has && r.has(mx, my);
+                    let kb = p.sel == nav_idx + 1;
+                    let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
+                    if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
+                    match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
+                    let tw = cw - 8.0;
+                    g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
+                    if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
+                        geo.tip = Some((r, it.name.clone(), format!("pin:{}:{}", it.key, i)));
+                    }
+                    let t = r.y.max(top);
+                    let vis = R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t);
+                    hits.push((vis, act));
                 }
-                if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
-                let hov = has && r.has(mx, my);
-                let kb = p.sel == nav_idx + 1;
-                let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
-                if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
-                match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
-                let tw = cw - 8.0;
-                g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
-                if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
-                    geo.tip = Some((r, it.name.clone(), format!("pin:{}:{}", it.key, i)));
-                }
-                let t = r.y.max(top);
-                let vis = R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t);
-                hits.push((vis, act));
+                y += pins.len().div_ceil(6) as f32 * 88.0;
+                if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             }
-            y += pins.len().div_ceil(6) as f32 * 88.0;
-            if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             y += 8.0;
             let gs = sections(&all, "", 4, &self.cfg, &self.used, now());
             if !gs.is_empty() {
@@ -1937,6 +1971,7 @@ impl App {
         let (mx, my) = p.mouse;
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
         let mut c = self.cfg.o;
+        c.apps_view = self.view();
         let slim = c.apps_view == 5;
         if slim { (c.apps_w, c.apps_h) = (340.0, 620.0); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
