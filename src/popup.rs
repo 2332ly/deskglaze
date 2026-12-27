@@ -883,6 +883,8 @@ impl App {
         self.show_note(n);
     }
     fn show_note(&mut self, n: Note) {
+        // 弹过的留给灵动岛的通知页回看，不管是弹在岛上还是横幅
+        if self.island.is_some() { notify::remember(&n); }
         if self.isle_note(&n) { return; }
         self.open(Kind::Toast(n), At::Corner(self.cfg.toast_pos));
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);

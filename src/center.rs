@@ -25,7 +25,7 @@ fn groups(v: &[Note]) -> Vec<Vec<&Note>> {
 }
 
 /// 按宽度折行，最多 max 行，放不下时最后一行交给绘图层加省略号
-fn wrap(s: &str, max: usize, w: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+pub(crate) fn wrap(s: &str, max: usize, w: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     let mut o = vec![];
     for para in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut rest: Vec<char> = para.chars().take(600).collect();

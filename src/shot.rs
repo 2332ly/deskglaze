@@ -1126,6 +1126,24 @@ pub fn run() {
                 SetProcessWindowStation(old);
                 say(format!("文字往返 {a:?}；放文件后文字 {b:?}；文件往返 {v:?}"));
             },
+            // 灵动岛的通知页：islenotes 有内容，islenotes:0 空的；最后一条是弹过后被系统收走的
+            "islenotes" => {
+                notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                pump(300);
+                let t = notify::now_filetime();
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                *notify::LIST.lock().unwrap() = if v == "0" { vec![] } else { vec![
+                    n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0),
+                    n(4, "示例邮件", "", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！下周一上午十点开会，会议室另行通知", 42),
+                    n(5, "旧程序", "", "下载完成", "", 130),
+                    n(6, "示例日历", "", "一个特别特别特别特别特别特别特别特别特别特别特别特别长的标题", "第一行\n第二行\n第三行", 1500),
+                    n(7, "太旧的", "", "不该出现", "", 9000),
+                ] };
+                if v != "0" { notify::remember(&n(3, "示例下载", "", "已被系统收走", "弹过之后就不在通知中心里了", 9)); }
+                with(|a| { a.isle_do(island::Do::Page(island::A::Notes)); if let Some(i) = &mut a.island { i.open = true; } a.island_update(); });
+                pump(700);
+                with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
+            }
             "clips" => { with(|a| { a.isle.clips = vec!["https://example.com/a/very/long/path?query=1".into(), "第一行\n    第二行，带缩进".into(), "短".into(), "四".into(), "五".into()]; if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             "mon" => {

@@ -2097,6 +2097,7 @@ impl App {
                 self.dirty_docks();
                 self.draw_bars();
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.draw_pop(); });
+                self.isle_notes_changed();
             }
             NOTE_ICON => {
                 let (apps, other) = self.icons.drain(&self.g);
