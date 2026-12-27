@@ -147,8 +147,7 @@ impl App {
                     // 应用图标
                     let q = R::new(x + 14.0, y + 13.0, 38.0, 38.0);
                     if !dry {
-                        let t = notify::target(&n.aumid);
-                        match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                        match (self.icons.note(n.id), self.note_pic(n)) {
                             (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
                             (_, Some(b)) => g.image(&b, q, 1.0),
                             _ => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }

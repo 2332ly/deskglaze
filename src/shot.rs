@@ -183,6 +183,22 @@ pub fn run() {
                 with(|a| { a.draw_bar(); say(format!("托盘 直接显示/收起 {:?}", a.cfg.tray_split(&tray::snap(|_| true)))); });
             }
             // 托盘：替这些窗口（十六进制句柄，逗号分隔）登记同名图标，看各自坐几号；分几次运行可检查重启后号码是否不变
+            // 托盘用图标包：traypack:QQ.exe,Weixin.exe 登记这些程序，图都是纯色的
+            "traypack" => {
+                *tray::ICONS.lock().unwrap() = v.split(',').enumerate().map(|(k, f)| {
+                    let mut i = tray::Icon { hwnd: 2000 + k as isize, uid: 1, tip: f.into(), promoted: true, exe: format!("C:\\x\\{f}"), seat: tray::Seat { n: 1, ..Default::default() }, ..Default::default() };
+                    i.show((16, [40, 40, 250, 255].repeat(256)));
+                    i
+                }).collect();
+                with(|a| a.draw_bar());
+                pump(600);
+                with(|a| a.draw_bar());
+            }
+            // 全部换一张图，像来了消息；trayflip:back 换回来
+            "trayflip" => {
+                for i in tray::ICONS.lock().unwrap().iter_mut() { i.show((16, if v == "back" { [40, 40, 250, 255] } else { [40, 220, 40, 255] }.repeat(256))); }
+                with(|a| a.draw_bar());
+            }
             "trayreg" => {
                 if tray::ICONS.lock().unwrap().is_empty() { tray::load_seats(); }
                 for h in v.split(',').filter_map(|h| isize::from_str_radix(h, 16).ok()) { tray::enlist(h, "微信"); }
@@ -1558,6 +1574,21 @@ pub fn run() {
                 with(|a| if let Some(p) = &a.pop { at = Some((p.surf.hwnd.0 as isize, (x * a.scale) as i32, (y * a.scale) as i32)); });
                 if let Some((h, x, y)) = at { emit(Ev::Move(h, x, y)); }
                 pump(100);
+            }
+            // 开关图标插件：iconpack:标识 打开，iconpack: 全部关掉。报告 Dock 上各应用的图标、存下的固定项里有没有混进插件的图标
+            "iconpack" => {
+                let t = Instant::now();
+                with(|a| { let old = a.cfg.clone(); a.cfg.plugins = v.split(',').filter(|s| !s.is_empty()).map(String::from).collect(); if a.plugins.list.is_empty() { a.plugins.load(&old, false); } a.apply(&old); });
+                let took = t.elapsed();
+                pump(1200);
+                with(|a| {
+                    a.save_pins();
+                    let f = |s: &str| s.rsplit('\\').next().unwrap_or("").to_string();
+                    let on: Vec<_> = dock::flat(&a.dock.items).filter(|i| i.k == dock::K::App && i.pinned).map(|i| format!("{}={} 可恢复={}", i.name, f(&i.icon), a.icon_own(i))).collect();
+                    say(format!("图标插件「{v}」{took:?}：{on:?} 铃铛={} 存进配置的={:?} 错误={:?}", a.builtin("#bell").is_some(), a.cfg.pins.iter().map(|p| f(&p.icon)).collect::<Vec<_>>(), a.plugins.list.iter().map(|p| p.err.clone()).collect::<Vec<_>>()));
+                    a.draw_bars();
+                });
+                pump(300);
             }
             "save" => save(v),
             // 鼠标停在设置窗口的某处：setpoint:x,y

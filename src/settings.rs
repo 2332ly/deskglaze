@@ -920,7 +920,7 @@ impl App {
         }
         if r.sec == 1 {
             for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
-                r.icon(&it.name, &it.key, !it.icon.is_empty(), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
+                r.icon(&it.name, &it.key, self.icon_own(it), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
             }
             r.note(t!("set.icons.note"));
             return;
@@ -1109,7 +1109,7 @@ impl App {
             let i = &ic[n];
             let y = r.y;
             r.switch(&format!("        {}", tray::label(i, &ic)), "", show.contains(&n), Act::TrayKeep(self.cfg.tray_key(i, &ic), !show.contains(&n)));
-            if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { r.g.image(b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
+            if let Some(b) = self.tray_pic(i) { r.g.image(&b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
         }
         r.slide(t!("set.tray.max"), "tray_max", px);
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
@@ -1685,7 +1685,7 @@ impl App {
                 }
                 self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { 146.0 } else { 90.0 }, LINE);
                 r.shut();
-                if p.has_prefs() || p.alive() || !p.looks.is_empty() || p.place == plugin::Place::Bar {
+                if p.has_prefs() || p.alive() || p.dresses() || p.place == plugin::Place::Bar {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
@@ -1782,7 +1782,7 @@ impl App {
             }
         }
         r.end();
-        if let Some(m) = (x.place == plugin::Place::Bar && x.looks.is_empty()).then(|| crate::config::own(&x.id)).flatten() {
+        if let Some(m) = (x.place == plugin::Place::Bar && !x.dresses()).then(|| crate::config::own(&x.id)).flatten() {
             let z = self.cfg.zone_of(m);
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
             r.end();
@@ -1792,6 +1792,7 @@ impl App {
         }
         if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
         if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }
+        if !x.art.none() { r.note(t!("set.plugins.icons")); }
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
@@ -2071,6 +2072,7 @@ impl App {
         self.plugins.load(&c, force);
         // 主题、控制中心里的插件可能增减了
         if self.cfg.dressed() || self.plugins.list.iter().any(|p| p.on && (p.shape.is_some() || !p.looks.is_empty())) { self.apply(&c); }
+        if self.arts_sync() { self.arts_draw(); }
         self.sync_dock();
         self.plug_sync();
         self.draw_bars();

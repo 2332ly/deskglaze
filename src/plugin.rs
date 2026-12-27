@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
-/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件
-const API: &str = "5";
+/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys）
+const API: &str = "6";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
@@ -310,6 +310,8 @@ pub struct Plugin {
     pub replaces: Vec<String>,
     /// 清单里 look_名称= 写的外观
     pub looks: Vec<(String, String)>,
+    /// 要换的应用图标，见 iconset.rs
+    pub art: crate::iconset::Decl,
     /// 往应用面板的搜索里加结果（见 seek.rs），以及只管哪个前缀
     pub search: bool,
     pub search_key: String,
@@ -422,6 +424,7 @@ impl Plugin {
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
+            if p.art.read(k, v) { continue; }
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
@@ -576,7 +579,9 @@ impl Plugin {
     pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
-    fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
+    fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }
+    /// 会改外观或图标
+    pub fn dresses(&self) -> bool { !self.looks.is_empty() || !self.art.none() }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
@@ -949,6 +954,8 @@ pub fn decode(b: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
     from_cp(b, system_cp())
 }
+/// 压缩包里的文件名：资源管理器压的，中文名可能是 GBK
+pub fn zip_name(b: &[u8]) -> Option<String> { Some(decode(b)) }
 /// 系统控制台代码页，中文系统是 936
 fn system_cp() -> u32 {
     use windows::Win32::Globalization::*;
@@ -1022,7 +1029,7 @@ impl Host {
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
-            layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
+            layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
                 if n.fields != p.fields {
@@ -1073,6 +1080,10 @@ impl Host {
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
         on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new())).flat_map(|p| p.looks.iter().map(|(k, v)| (p.id.clone(), k.clone(), v.clone()))).collect()
+    }
+    /// 启用的图标插件，照启用的先后
+    pub fn arts(&self, on: &[String]) -> Vec<crate::iconset::Spec> {
+        on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new() && !p.art.none())).map(|p| crate::iconset::Spec { id: p.id.clone(), dir: p.dir.clone(), decl: p.art.clone() }).collect()
     }
     /// 登记名称和形状；返回启用着的、要放进控制中心的
     pub fn enlist(&self, on: &[String]) -> Vec<String> {
@@ -1823,6 +1834,21 @@ mod tests {
         assert!(p.may_open(":settings:other"));
     }
 
+    #[test]
+    fn icon_plugins() {
+        let src = "name=图标\napi=6\nset=z | 样式 | text a.zip\nicons={@z}\nicon_app=chrome.exe | c.png\nicon_sys=bell | b.png\n";
+        let p = |id: &str, s: &str, sets: &[(String, String, String)]| Plugin::parse(id, PathBuf::new(), s.into(), sets);
+        let mut h = Host { list: vec![p("i", src, &[]), p("new", "api=99\nicons=a.zip", &[]), p("x", "text=a", &[])], ..Default::default() };
+        let on: Vec<String> = ["x", "new", "i"].map(String::from).to_vec();
+        let v = h.arts(&on);
+        assert_eq!((v.len(), v[0].id.as_str(), v[0].decl.zip.as_str(), v[0].decl.apps.len(), v[0].decl.sys.len()), (1, "i", "a.zip", 1, 1));
+        assert!(h.arts(&[]).is_empty() && h.list[0].plain() && !h.list[2].plain());
+        // 设置里换了另一包，要重新准备
+        assert!(h.set(&[("i".into(), "z".into(), "b.zip".into())]) && h.arts(&on)[0].decl.zip == "b.zip");
+        // 有问题也不在顶栏上占地方
+        h.list[0].err = "坏的".into();
+        assert!(h.list[0].plain());
+    }
     #[test]
     fn writeback_actions_and_bar_icon() {
         let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";

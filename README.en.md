@@ -91,7 +91,7 @@ Plugins can also have their own panels: a script prints a few lines describing t
 
 Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.
 
-For more, write a JS plugin. The engine is built in, clicks respond instantly, and a plugin can use the network, store data, sit anywhere on the top bar, replace built-in modules, join the control center and add results to app search. Panels have switches, sliders, columns and a free-form canvas. A few look options make a theme that is undone when turned off. Files reload as you save. See [JS plugins and themes](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) (in Chinese) and the [examples](examples/plugins).
+For more, write a JS plugin. The engine is built in, clicks respond instantly, and a plugin can use the network, store data, sit anywhere on the top bar, replace built-in modules, join the control center and add results to app search. Panels have switches, sliders, columns and a free-form canvas. A few look options make a theme, and a zip of images makes an icon pack (see [icon-pack](examples/plugins/icon-pack/plugin.ini)); both are undone when turned off. Files reload as you save. See [JS plugins and themes](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) (in Chinese) and the [examples](examples/plugins).
 
 📖 See the [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md) (in Chinese) for the full format. Pull requests with your own plugins are welcome in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
@@ -100,7 +100,7 @@ For more, write a JS plugin. The engine is built in, clicks respond instantly, a
 Click the leftmost top bar icon and open DeskGlaze settings, or right-click an empty part of the Dock.
 
 - **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; app button first or last; optional dimming of apps that are not running; pinned folders can fan out their contents on click; right-click an icon to change its image
-- **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icons can be unified into rounded squares
+- **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icon pack plugins replace whole sets; icons can be unified into rounded squares
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
 - **Top bar**: drag each module left, center or right, or hide it, and drag to change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; drag plugins in the top bar or the Dock to reorder them, or drag them under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings

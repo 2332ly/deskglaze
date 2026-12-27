@@ -34,8 +34,11 @@ pub fn kind(s: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kind { key: String, names: Vec<(String, String)> }
 impl Kind { pub fn new(k: &str, en: &str) -> Kind { Kind { key: kind(k), names: vec![("en".into(), en.chars().take(24).collect())] } } }
-/// 单个文件最大多少。插件仓库只收到 1 MB：0.2.2 及更早的版本遇到更大的，整个商店都打不开
-const BIG: usize = 4 << 20;
+/// 一次下载最大多少，也是一个插件所有文件加起来的上限；单个文件不另外限制。
+/// 旧清单 index.txt 里仍不能放超过 1 MB 的：0.2.2 及更早的版本遇到了，整个商店都打不开
+const BIG: usize = 20 << 20;
+/// 商店里的图片：滚动时就会下载，不能太大
+const PIC: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Have { No, Same, Differs, /** 装着的比目录里的新 */ Newer, /** 主人改过，或者不知道是哪来的 */ Edited }
@@ -133,9 +136,9 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
     }
     let ok = |e: &Entry| (1..=20).contains(&e.files.len()) && e.files.iter().any(|f| f.name == "plugin.ini");
     if !plain(&tag) || !v.iter().all(ok) { return None; }
-    // 文件太大的只跳过那一个插件，图片太大就不显示，其他的照常
-    let fits = |f: &File| f.size <= BIG;
-    v.retain(|e| e.files.iter().all(fits));
+    // 总共太大的只跳过那一个插件，图片太大就不显示，其他的照常
+    let fits = |f: &File| f.size <= PIC;
+    v.retain(|e| e.files.iter().try_fold(0usize, |a, f| a.checked_add(f.size)).is_some_and(|n| n <= BIG));
     for e in &mut v { e.icon = e.icon.take().filter(fits); e.preview = e.preview.take().filter(fits); }
     Some(Index { tag, time, top, kinds, list: v })
 }
@@ -266,7 +269,7 @@ fn pics(mut left: Vec<Want>) {
         #[cfg(feature = "shot")]
         if let Ok(b) = std::env::var("DESKGLAZE_BLOCK") { if v.iter().any(|x| x.0.contains(&b)) { std::thread::sleep(Duration::from_millis(400)); continue; } }
         let to: String = v.iter().map(|(u, f)| format!(" -o {}.part \"{u}\"", f.sha)).collect();
-        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {BIG}{to}"), &d, 20, 96);
+        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {PIC}{to}"), &d, 20, 96);
         for (_, f) in v {
             let p = d.join(format!("{}.part", f.sha));
             if std::fs::read(&p).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) { let _ = std::fs::rename(&p, pic(f)); } else { let _ = std::fs::remove_file(&p); }
@@ -471,7 +474,7 @@ mod tests {
     #[test]
     fn large() {
         let h = "a".repeat(64);
-        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|3000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
+        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|15000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
         assert_eq!(v.iter().map(|e| (e.id.as_str(), e.icon.is_some())).collect::<Vec<_>>(), [("a", false), ("c", false)]);
     }
     #[test]

@@ -34,7 +34,7 @@ pub enum TrayDrop {
 pub struct TrayDrag {
     pub hwnd: isize,
     pub uid: u32,
-    pub rev: u64,
+    pic: Option<ID2D1Bitmap>,
     pub from: TrayFrom,
     pub cap: HWND,
     pub start: (i32, i32),
@@ -638,7 +638,7 @@ impl App {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
-                            if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
+                            if let Some(bm) = self.tray_pic(ic) { g.image(&bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
                         }
@@ -979,7 +979,7 @@ impl App {
         let ic = tray::snap(|_| true);
         let Some(icon) = ic.iter().find(|i| (i.hwnd, i.uid) == (hwnd, uid)) else { return };
         self.tray_drag = Some(TrayDrag {
-            hwnd, uid, rev: icon.rev, from, cap, start: (sx, sy),
+            hwnd, uid, pic: self.tray_pic(icon), from, cap, start: (sx, sy),
             on: false, drop: TrayDrop::None, ghost: None, badge: 255, opened: false, over_more: false,
         });
         unsafe { SetCapture(cap); }
@@ -1031,7 +1031,7 @@ impl App {
             return;
         }
         d.badge = badge;
-        let rev = d.rev;
+        let pic = d.pic.clone();
         let ic_size = (self.cfg.bar_icon + 3.0).clamp(16.0, 22.0);
         ghost.place(gx, gy, gw, gh);
         ghost.draw(&self.g, |g| {
@@ -1040,7 +1040,7 @@ impl App {
             let bd = if badge > 0 { g.accent } else if g.dark { rgba(0xFFFFFF, 0.24) } else { rgba(0, 0.14) };
             g.fill(tile, 9.0, bg);
             g.stroke(tile.inset(0.6), 9.0, bd, if badge > 0 { 1.5 } else { 0.9 });
-            if let Some(Some(bm)) = self.bar.tray.borrow().get(&rev) {
+            if let Some(bm) = &pic {
                 g.image(bm, R::new(52.0 - ic_size / 2.0, 20.0 - ic_size / 2.0, ic_size, ic_size), 1.0);
             }
             let tag = match badge { 2 => Some(t!("bar.tray.stow")), 3 => Some(t!("bar.tray.keep")), _ => None };

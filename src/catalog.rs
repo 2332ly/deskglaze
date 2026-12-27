@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BIG: usize = 24 << 20;
-/// 一个插件解压后最多多少：旧插件 20 个文件，每个 1 MB
+/// 一个插件解压后总共最多多少；单个文件不另外限制
 const TOTAL: usize = 20 << 20;
 const PERMS: [&str; 6] = ["net", "run", "window", "media", "layer", "layout"];
-const CAPS: [&str; 8] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot"];
+const CAPS: [&str; 9] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot", "icons"];
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct StoreDoc { top: Option<String>, categories: Vec<Category>, pub plugins: Vec<Item>, revoked: Vec<Revoked> }
@@ -61,7 +61,7 @@ impl Release {
         let mut names = HashSet::new();
         // 包名里有 40 位的提交号，比普通文件名长
         let pack = self.package.name.strip_suffix(".zip").is_some_and(|n| n.len() <= 120 && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))) && self.package.size <= BIG && hex(&self.package.sha256, 64);
-        from && pack && (1..=20).contains(&self.files.len()) && self.files.iter().all(|f| f.ok(1 << 20) && names.insert(f.name.to_ascii_lowercase())) && names.contains("plugin.ini")
+        from && pack && (1..=20).contains(&self.files.len()) && self.files.iter().try_fold(0usize, |a, f| a.checked_add(f.size)).is_some_and(|n| n <= TOTAL) && self.files.iter().all(|f| f.ok(TOTAL) && names.insert(f.name.to_ascii_lowercase())) && names.contains("plugin.ini")
     }
     /// 这个程序能用
     fn fits(&self) -> bool { !plugin::above(self.api) && self.min_app.as_ref().is_none_or(|v| crate::update::ver(v).is_some_and(|v| v <= crate::update::mine())) && self.permissions.iter().all(|p| PERMS.contains(&p.as_str())) && self.capabilities.iter().all(|p| CAPS.contains(&p.as_str())) }
@@ -343,6 +343,9 @@ mod tests {
         assert_eq!(picked(&with(&|r| r["minApp"] = json!("99.0.0"))), Some((false, false)));
         assert_eq!(picked(&with(&|r| r["permissions"] = json!(["root"]))), Some((false, false)));
         assert_eq!(picked(&with(&|r| r["capabilities"] = json!(["fly"]))), Some((false, false)));
+        // 单个文件不限大小，只看总共多少
+        let sized = |n: usize| picked(&with(&|r| r["files"][0]["size"] = json!(n)));
+        assert_eq!((sized(15 << 20), sized(TOTAL + 1), sized(usize::MAX)), (Some((true, false)), Some((false, false)), Some((false, false))));
         // 写法不对的版本
         for (k, x) in [("files", json!([])), ("package", json!({ "name": "../x.zip", "size": 1, "sha256": "b".repeat(64) }))] { assert_eq!(picked(&with(&|r| r[k] = x.clone())), Some((false, false)), "{k}"); }
         for n in ["..\\x.js", "a/b.js", "", "PLUGIN.INI"] { assert_eq!(picked(&with(&|r| r["files"][0]["name"] = json!(n))), Some((false, false)), "{n}"); }

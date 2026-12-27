@@ -27,6 +27,7 @@ mod glance;
 mod gfx;
 mod glide;
 mod helper;
+mod iconset;
 mod hot;
 mod island;
 mod jshost;
@@ -147,6 +148,8 @@ pub const NOTE_HELPER: usize = 42;
 pub const NOTE_AWAY: usize = 60;
 /// 插件文件变了，见 hot.rs
 pub const NOTE_HOT: usize = 41;
+/// 图标插件的图片解好了，见 iconset.rs
+pub const NOTE_ICONSET: usize = 61;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");

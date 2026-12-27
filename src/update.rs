@@ -461,21 +461,23 @@ fn unpack(z: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 fn entries(z: &[u8]) -> Option<Vec<(String, Vec<u8>)>> { Some(members(z, MAX_EXE)?.into_iter().filter_map(|(n, b)| Some((n.strip_prefix("DeskGlaze/").filter(|n| !n.contains('/'))?.to_string(), b))).collect()) }
 /// 所有文件 (用 / 隔开的路径, 内容)；max 是解压后的总大小上限
-pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> { members_in(z, max, 64, |b| std::str::from_utf8(b).ok().map(String::from)) }
+/// count 是最多几项，text 把文件名变成文字
+pub(crate) fn members_in(z: &[u8], max: usize, count: usize, text: impl Fn(&[u8]) -> Option<String>) -> Option<Vec<(String, Vec<u8>)>> {
     let u16 = |i: usize| z.get(i..i.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32 = |i: usize| Some(u16(i)? | u16(i.checked_add(2)?)? << 16);
     // 末尾的目录记录，后面最多跟 64 KB 注释
     let end = (z.len().saturating_sub(22 + 65535)..=z.len().checked_sub(22)?).rev().find(|i| z[*i..].starts_with(b"PK\x05\x06"))?;
     let (n, mut at, mut left, mut v) = (u16(end + 10)?, u32(end + 16)?, max, vec![]);
-    if n > 64 { return None; }
+    if n > count { return None; }
     for _ in 0..n {
         if !z.get(at..)?.starts_with(b"PK\x01\x02") { return None; }
         let (flag, how, crc, len, size, nl, head) = (u16(at + 8)?, u16(at + 10)?, u32(at + 16)?, u32(at + 20)?, u32(at + 24)?, u16(at + 28)?, u32(at + 42)?);
-        let name = std::str::from_utf8(z.get(at + 46..at + 46 + nl)?).ok()?;
+        let name = text(z.get(at + 46..at + 46 + nl)?)?;
         at += 46 + nl + u16(at + 30)? + u16(at + 32)?;
         // 文件夹条目以斜杠结尾
         let dir = name.ends_with(['/', '\\']);
-        let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(name))?;
+        let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(&name))?;
         if dir { continue; }
         // 加密的不要；解压后的总大小有上限
         if flag & 1 != 0 || !z.get(head..)?.starts_with(b"PK\x03\x04") { return None; }
@@ -488,7 +490,7 @@ pub(crate) fn members(z: &[u8], max: usize) -> Option<Vec<(String, Vec<u8>)>> {
     }
     Some(v)
 }
-fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
+pub(crate) fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
 
 struct Bits<'a> { s: &'a [u8], i: usize, b: u32, n: u32 }
 impl Bits<'_> {

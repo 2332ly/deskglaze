@@ -51,6 +51,13 @@ impl Item {
     /// 固定的本地文件夹（网络路径不查，免得卡住）
     /// 目标是 Java / Python 的，图标和身份都要看窗口
     pub fn hosted(&self) -> bool { self.key.contains('|') && tasks::host(&self.target).is_some() }
+    /// 找图标用的名字：应用名、程序名、应用标识
+    fn names(&self) -> Vec<String> {
+        // 没在运行的固定项不知道程序在哪，归组键里常常有
+        let k = self.key.split('|').next().unwrap_or("");
+        let exe = if !self.exe.is_empty() { &self.exe } else if k.contains(":\\") { k } else { &self.target };
+        vec![self.name.clone(), crate::iconset::prog(exe), self.aumid.clone(), crate::iconset::prog(&self.target)]
+    }
     /// 图标要跟着窗口变的。打包应用的窗口图标不可靠；文件资源管理器的随文件夹变，任务栏上不跟
     pub fn follows(&self) -> bool {
         self.k == K::App && self.icon.is_empty() && !self.wins.is_empty() && !self.target.starts_with("shell:") && !self.aumid.contains('!') && !self.exe.to_lowercase().ends_with("\\explorer.exe")
@@ -608,11 +615,9 @@ impl App {
             self.dock.bin_full = tasks::bin_cached();
             v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
-        // 单独设过图标的；其次是图标文件夹里同名的图片
+        // 单独设过图标的；其次是图标文件夹和图标插件里的
         for i in v.iter_mut().chain(&mut others).filter(|i| i.k == K::App && i.icon.is_empty()) {
-            let exe = if i.exe.is_empty() { &i.target } else { &i.exe };
-            let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
+            if let Some(f) = self.art(&[&i.key, &i.target], || i.names()).map(String::from) { i.icon = f; }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
         // 只有任务栏时没有地方展开，照旧一个个列出
@@ -1226,7 +1231,7 @@ impl App {
         for i in flat_mut(&mut self.dock.items).filter(|i| i.k == K::App && i.pinned && i.icon.is_empty() && i.hosted()) {
             if let Some(f) = i.wins.first().and_then(|h| tasks::keep_icon(*h, &i.key)) { self.icons.forget(&f); i.icon = f; }
         }
-        self.cfg.pins = flat(&self.dock.items).filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: i.icon.clone(), group: i.group.clone() }).collect();
+        self.cfg.pins = flat(&self.dock.items).filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: if self.icon_lent(i) { String::new() } else { i.icon.clone() }, group: i.group.clone() }).collect();
     }
 
     /// 分组里前四个应用的图标
@@ -1250,8 +1255,39 @@ impl App {
         self.icons.forget(&file);
         self.apply(&old);
     }
-    /// 内置图标：有自定义图片就用它
-    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).and_then(|f| self.icons.custom(f)) }
+    /// 应用的图标图片：主人选的（ids 是它在配置里可能用的键），其次是图标文件夹、图标插件里对得上名字的
+    pub fn art(&self, ids: &[&str], names: impl FnOnce() -> Vec<String>) -> Option<&str> {
+        ids.iter().find_map(|k| self.cfg.image(k)).or_else(|| self.art_by(names))
+    }
+    fn art_by(&self, names: impl FnOnce() -> Vec<String>) -> Option<&str> {
+        if self.pack.is_empty() && self.arts.is_empty() { return None; }
+        let v = names();
+        crate::iconset::find(&self.pack, &self.arts, &v.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    /// 现在的图标是按名字自动找来的，不是主人选的
+    fn icon_lent(&self, i: &Item) -> bool {
+        let f = i.icon.as_str();
+        !f.is_empty() && ![&i.key, &i.target].iter().any(|k| self.cfg.image(k) == Some(f)) && (crate::iconset::lent(&self.arts, f) || self.art_by(|| i.names()) == Some(f))
+    }
+    /// 主人换过图标，可以恢复
+    pub fn icon_own(&self, i: &Item) -> bool { !i.icon.is_empty() && !self.icon_lent(i) }
+    /// 通知用的应用图标
+    pub fn note_pic(&self, n: &crate::notify::Note) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        if n.aumid.is_empty() { return None; }
+        let t = crate::notify::target(&n.aumid);
+        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), crate::iconset::prog(&t), exe] };
+        let own = if n.plug().is_some() { None } else { self.art(&[&t], names) };
+        own.and_then(|f| self.icons.custom(f)).or_else(|| self.icons.get(&t, &t, 0, 64))
+    }
+    /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
+    pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        let own = if self.arts.is_empty() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || vec![crate::iconset::prog(&i.exe), i.aumid.clone()]) };
+        // 照托盘的大小读：大图直接缩到这么小有锯齿
+        let n = ((self.cfg.bar_icon + 1.0) * self.scale * 2.0).round() as i32;
+        own.and_then(|f| self.icons.get(&format!("file:{n}:{f}"), f, 0, n)).or_else(|| self.bar.tray.borrow().get(&i.rev).cloned().flatten())
+    }
+    /// 内置图标：有自定义图片就用它，其次是图标插件的
+    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).or_else(|| crate::iconset::builtin(&self.arts, k)).and_then(|f| self.icons.custom(f)) }
 
     /// 滚轮在同一应用的窗口间切换
     pub fn dock_wheel(&mut self, d: i32) {

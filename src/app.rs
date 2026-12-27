@@ -434,6 +434,9 @@ pub struct App {
     pub wraps: RefCell<HashMap<(u32, usize), Vec<String>>>,
     /// 图标文件夹：文件名（小写）→ 路径
     pub pack: HashMap<String, String>,
+    /// 图标插件的图标，和它们是照什么准备的
+    pub arts: Vec<crate::iconset::Set>,
+    arts_of: Vec<(crate::iconset::Spec, Option<(u64, std::time::SystemTime)>)>,
     /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
     pub shots: HashMap<isize, Instant>,
     shot_i: usize,
@@ -607,7 +610,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -622,6 +625,7 @@ impl App {
         tray::badges(a.cfg.badges);
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
+        a.arts_sync();
         a.arrange();
         tasks::set_shots_enabled(a.cfg.previews);
         if a.cfg.previews && !cfg!(feature = "shot") { tasks::load_shots(); }
@@ -901,6 +905,7 @@ impl App {
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
         self.prepare_layout(old);
+        self.arts_sync();
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
@@ -918,7 +923,32 @@ impl App {
         self.each(|a| a.draw_pop());
         self.draw_prefs();
     }
+    /// 图标插件有增减、换了图片：重新准备。返回图标是不是已经换好，要解压的稍后由 NOTE_ICONSET 告知
+    pub fn arts_sync(&mut self) -> bool {
+        let v: Vec<_> = self.plugins.arts(&self.cfg.plugins).into_iter().map(|s| { let t = s.stamp(); (s, t) }).collect();
+        if v == self.arts_of { return false; }
+        self.arts_of = v;
+        match crate::iconset::load(self.arts_of.iter().map(|x| x.0.clone()).collect(), self.ctl.0 as isize) { Some(b) => { self.arts_put(b); true } None => false }
+    }
+    fn arts_put(&mut self, (sets, errs): (Vec<crate::iconset::Set>, Vec<(String, String)>)) {
+        self.arts = sets;
+        for (id, e) in errs {
+            log(&format!("图标插件 {id}: {e}"));
+            crate::plog::add(&id, "error", &e);
+            if let Some(p) = self.plugins.list.iter_mut().find(|p| p.id == id) { p.err = e; }
+        }
+    }
+    pub fn arts_draw(&mut self) {
+        self.sync_dock();
+        self.dirty_docks();
+        self.draw_bars();
+        self.each(|a| a.draw_pop());
+        if self.toast.is_some() { self.draw_toast(); }
+        self.draw_prefs();
+    }
     pub fn reload(&mut self) {
+        // 图片可能换了内容、名字没变
+        self.arts_of.clear();
         let old = std::mem::replace(&mut self.cfg, Config::load());
         self.pack = pack();
         self.icons.clear();
@@ -2070,12 +2100,12 @@ impl App {
             }
             NOTE_ICON => {
                 let (apps, other) = self.icons.drain(&self.g);
-                if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
+                if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || !self.arts.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
                 if other && self.prefs.is_some() { self.draw_prefs(); }
                 if other { self.home(|a| a.layer_draw()); }
                 if other && self.isle_pic_due() { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
-                if apps && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
+                if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
                 if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_), .. })) { a.draw_pop(); }); }
             }
@@ -2083,6 +2113,7 @@ impl App {
             // 显卡出错等：退回系统模糊
             NOTE_LENS => { self.each(|a| a.close_pop()); self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             NOTE_AWAY => self.quiet_close(),
+            NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
             // 面板或横幅的玻璃画好了第一帧
             NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_BIN => {
