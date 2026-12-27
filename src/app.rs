@@ -730,11 +730,11 @@ impl App {
         for (v, to) in self.level.iter_mut().zip(to) { *v += (to - *v) * (1.0 - (-dt / if to > *v { 0.028 } else { 0.13 }).exp()); }
         self.beating = self.dance || self.level.iter().any(|v| *v > 0.02);
         if !self.beating { self.level = Default::default(); }
-        let (s, level) = (self.scale, self.level);
+        let (s, level, tall) = (self.scale, self.level, self.slot_tall());
         if let Some(r) = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full && self.bar.hide < 0.02) {
             if self.eq.is_none() { self.eq = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
             if let Some(q) = &mut self.eq {
-                q.place(self.screen.left + (r.x * s) as i32, self.screen.top + (r.y * s) as i32 + self.bar.surf.y - self.screen.top, (r.w * s).round() as i32, (r.h * s).round() as i32);
+                q.place(self.screen.left + (r.x * s) as i32, self.screen.top + (r.y * s) as i32 + self.bar.surf.y - self.screen.top, (r.w * s).round() as i32, ((r.h * s).round() as i32).max(tall));
                 self.g.ink.set(self.bar.ink);
                 let c = self.g.fg();
                 self.g.ink.set(0);
@@ -753,7 +753,7 @@ impl App {
             Some(r) => {
                 if self.eq2.is_none() { self.eq2 = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
                 if let Some(q) = &mut self.eq2 {
-                    q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, (r.h * s).ceil() as i32 + 1);
+                    q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
                     let fx = |v: f32| v - v.floor();
                     q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol));
                     if !was { q.raise(); }
@@ -1894,7 +1894,7 @@ impl App {
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
-            NOTE_HELPER => { admin::keys_again(); fx::helper_back(); }
+            NOTE_HELPER => { admin::keys_again(); fx::helper_back(); self.draw_prefs(); }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
