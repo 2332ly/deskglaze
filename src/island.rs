@@ -917,8 +917,8 @@ impl App {
             catch(shape);
             let Some(path) = (if notch { g.notch(shape, neck, rad, false) } else { g.round(shape, rad) }) else { return };
             if let Some(o) = if notch { g.notch(shape, neck, rad, true) } else { Some(path.clone()) } {
-                // 投影随展开加深
-                if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.055 * p), k as f32 * 4.2); } }
+                // 投影随展开加深。岛本身就是深色的，浓淡、宽窄与面板的投影相当就够，也跟着「阴影」设置走
+                if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.018 * p * g.shadow), k as f32 * 3.0); } }
                 g.path(&path, base);
                 if !soft { g.line_path(&o, rgba(0xFFFFFF, if notch { 0.09 } else { 0.12 }), 1.0); }
             }
