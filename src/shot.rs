@@ -1237,7 +1237,19 @@ pub fn run() {
             "wifi" => {
                 let (k, key) = v.split_once(',').unwrap_or((v, ""));
                 with(|a| a.run(popup::Act::Wlan(wifi::Do::Open)));
-                if k == "live" { pump(4000); } else { wifi::fake(k); }
+                if k == "live" {
+                    // 每一小段界面线程最长停多久、面板多高、有几个网络
+                    let (t, mut was) = (Instant::now(), (0, 0));
+                    while t.elapsed() < Duration::from_secs(8) {
+                        let n0 = LAP.get()[4];
+                        let (worst, _) = pump(50);
+                        let mut h = 0;
+                        with(|a| h = a.pop.as_ref().map_or(0, |p| p.surf.h));
+                        let now = (wifi::STATE.lock().unwrap().nets.len(), h);
+                        if now != was || worst.as_millis() > 12 { say(format!("  {:?} 网络 {} 高 {} 最长停顿 {worst:?} 画了 {}", t.elapsed(), now.0, now.1, LAP.get()[4] - n0)); }
+                        was = now;
+                    }
+                } else { wifi::fake(k); }
                 with(|a| {
                     a.wifi_tick();
                     if !key.is_empty() { a.run(popup::Act::Wlan(wifi::Do::Pick(b"Neighbor".to_vec()))); for c in key.encode_utf16() { a.pop_char(c); } }
