@@ -888,7 +888,7 @@ impl App {
         if btn == 1 && h == Hit::Control {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
-            let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), mi(t!("bar.show.control"), Act::Goto(6)), mi(t!("menu.settings"), Act::Settings)];
+            let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), mi(t!("bar.show.control"), Act::Goto(crate::settings::CONTROL)), mi(t!("menu.settings"), Act::Settings)];
             return self.toggle(Kind::Menu(m), At::Below(r.x));
         }
         match h {

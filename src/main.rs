@@ -57,6 +57,7 @@ mod sys;
 mod taskbar;
 mod tile;
 mod store;
+mod switcher;
 mod update;
 mod user;
 mod uwp;
@@ -150,6 +151,18 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
+/// 关闭请求最终结果（wParam = req_id: u16, lParam = 1 成功 / 0 失败）
+pub const WM_CLOSE_DONE: u32 = WM_APP + 24;
+/// Alt+Tab 钩子专用消息（lParam 携带 GetTickCount64 时间戳）与提权助手反向校验消息
+pub const WM_ALTTAB_UP: u32 = WM_APP + 20;
+pub const WM_ALTTAB_CANCEL: u32 = WM_APP + 21;
+/// 供管理员助手反向核实主程序当前是否真正启用并注册了 Alt+Tab 热键
+pub const WM_ALTTAB_QUERY: u32 = WM_APP + 22;
+pub const ALTTAB_QUERY_MAGIC: usize = 0x4447_4154;
+pub const ALTTAB_QUERY_ACK: isize = 0x4447_4F4B;
+pub const ALTTAB_QUERY_OFF: isize = 0x4447_4E4F;
+/// Alt+Tab 步进与新周期消息（wParam: bit0=shift, bit1=is_new; lParam: session_id）
+pub const WM_ALTTAB_STEP: u32 = WM_APP + 23;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -164,6 +177,10 @@ pub enum Ev {
     Wheel(isize, i32),
     Key(isize, u16),
     Char(isize, u16),
+    AltTabStep(isize, u64, bool),
+    AltTabUp(u64),
+    AltTabCancel(u64),
+    CloseDone(u16, bool),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -234,6 +251,23 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDBLCLK => emit(Ev::Dbl(id, x, y)),
         WM_MOUSEWHEEL => emit(Ev::Wheel(id, (wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
+        WM_SYSKEYDOWN if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_ESCAPE | VK_RETURN | VK_DELETE | VK_TAB) {
+                emit(Ev::Key(id, wp.0 as u16));
+            } else {
+                return DefWindowProcW(h, m, wp, lp);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_MENU | VK_LMENU | VK_RMENU) && !winkey::alt_still_down() {
+                emit(Ev::AltTabUp(0));
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        WM_CLOSE if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            emit(Ev::AltTabCancel(0));
+            return LRESULT(0);
+        }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
@@ -272,7 +306,20 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
+        WM_CLOSE_DONE => emit(Ev::CloseDone(wp.0 as u16, lp.0 != 0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_ALTTAB_STEP => {
+            let (delta, is_new) = winkey::unpack_step_wp(wp.0);
+            emit(Ev::AltTabStep(delta, lp.0 as u64, is_new));
+        }
+        WM_ALTTAB_UP => emit(Ev::AltTabUp(lp.0 as u64)),
+        WM_ALTTAB_CANCEL => emit(Ev::AltTabCancel(lp.0 as u64)),
+        WM_ALTTAB_QUERY => {
+            if wp.0 != ALTTAB_QUERY_MAGIC { return LRESULT(0); }
+            let ok = lp.0 == winkey::SHARED_ABI as isize
+                && app::ALT_TAB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
+            return LRESULT(if ok { ALTTAB_QUERY_ACK } else { ALTTAB_QUERY_OFF });
+        }
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
@@ -316,6 +363,7 @@ fn shutdown_clean(keep_shots: bool) {
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
     lens::set(false, HWND::default());
+    winkey::stop();
     fx::stop();
     tray::stop();
     notify::quit();
@@ -355,6 +403,7 @@ pub fn watch_windows(genie: bool, wobble: bool) {
     if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+pub fn ctl_hwnd() -> isize { APP_CTL.get().copied().unwrap_or(0) }
 
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }

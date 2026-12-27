@@ -50,7 +50,7 @@ impl Spot {
 pub enum Cmd {
     /// 动画结束后窗口已最小化 / 关闭；由 Dock 或菜单发起
     Min(isize, Spot),
-    Close(isize, Spot),
+    Close(isize, Spot, u16),
     /// 在标题栏按钮上按下了鼠标：提前备好画面，看接下来是最小化还是关闭
     Press(isize, Spot),
     /// 点击托盘图标收起主窗口：等待窗口隐藏后播放收起动画（bool = 点击前该窗口是否为前台）
@@ -65,7 +65,7 @@ pub enum Cmd {
     Quit,
 }
 impl Cmd {
-    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Quit => 0 } }
+    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Quit => 0 } }
     /// 种类编号：最小化、关闭排在 PRESS 之前
     fn kind(&self) -> u8 { match self { Cmd::Min(..) => 0, Cmd::Close(..) => 1, Cmd::Press(..) => PRESS, Cmd::Restore(..) => 3, Cmd::Open(..) => 4, Cmd::Drag(..) => 5, Cmd::Quit => 6, Cmd::Shrink(..) => 7, Cmd::TrayHide(..) => TRAY_HIDE, Cmd::Warm(..) => 9 } }
 }
@@ -2131,11 +2131,37 @@ struct Fx {
     gpu: Option<Gpu>,
 }
 
+fn notify_close_done(req_id: u16, ok: bool) {
+    if req_id == 0 { return; }
+    let ctl = crate::ctl_hwnd();
+    if ctl != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(ctl as _)), crate::WM_CLOSE_DONE, WPARAM(req_id as usize), LPARAM(isize::from(ok)));
+        }
+    }
+}
+
 fn plain(c: &Cmd) {
     // 自检时还原窗口不抢主人的焦点
     #[cfg(feature = "shot")]
     if let (Cmd::Restore(h, _), None) = (c, crate::shot::real()) { unsafe { let _ = ShowWindowAsync(hw(*h), SW_SHOWNOACTIVATE); } return; }
-    match c { Cmd::Min(h, _) => tasks::minimize(*h), Cmd::Close(h, _) => tasks::close(*h), Cmd::Restore(h, _) => tasks::activate(*h), Cmd::Shrink(h, _) => leave(*h), _ => {} }
+    match c {
+        Cmd::Min(h, _) => tasks::minimize(*h),
+        Cmd::Close(h, _, req_id) => {
+            if *req_id != 0 {
+                match tasks::try_close_req(*h, *req_id) {
+                    tasks::CloseStatus::DirectOk => notify_close_done(*req_id, true),
+                    tasks::CloseStatus::HelperSent => {}
+                    tasks::CloseStatus::Failed => notify_close_done(*req_id, false),
+                }
+            } else {
+                tasks::close(*h);
+            }
+        }
+        Cmd::Restore(h, _) => tasks::activate(*h),
+        Cmd::Shrink(h, _) => leave(*h),
+        _ => {}
+    }
 }
 
 fn run(rx: Receiver<Cmd>) {
@@ -2189,6 +2215,21 @@ fn run(rx: Receiver<Cmd>) {
     }
 }
 
+impl Drop for Fx {
+    fn drop(&mut self) {
+        for c in self.queue.drain(..) {
+            if let Cmd::Close(_, _, req_id) = c {
+                notify_close_done(req_id, false);
+            }
+        }
+        while let Ok(c) = self.rx.try_recv() {
+            if let Cmd::Close(_, _, req_id) = c {
+                notify_close_done(req_id, false);
+            }
+        }
+    }
+}
+
 impl Fx {
     fn new(rx: Receiver<Cmd>) -> Fx {
         Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, shots: vec![], idle: Instant::now(), gpu: None }
@@ -2203,13 +2244,22 @@ impl Fx {
     }
     /// 新来的命令要不要。不要的：同一个窗口的重复操作
     /// （连点 Dock 时前台窗口还没更新，会再发一次最小化；最小化、关闭途中又按到它的标题栏）
-    fn sift(&self, c: Cmd) -> Option<Cmd> {
+    fn sift_with(&self, c: Cmd, on_drop: impl FnOnce(u16)) -> Option<Cmd> {
         let (h, k) = (c.win(), c.kind());
-        if h != 0 && h == self.cur.0 && (k == self.cur.1 || k == PRESS && (self.cur.1 < PRESS || self.cur.1 == TRAY_HIDE)) { return None; }
+        let dup_cur = h != 0 && h == self.cur.0 && (k == self.cur.1 || k == PRESS && (self.cur.1 < PRESS || self.cur.1 == TRAY_HIDE));
         // 它的画面正往图标里收、或正往外展开：同方向的重复操作不要
         let same = |f: &Flight| if f.back { f.tail.is_none() && matches!(k, 3 | 4 | PRESS) } else { matches!(k, 0 | PRESS | TRAY_HIDE) || k == 1 && !f.iconic };
-        if h != 0 && self.flights.iter().any(|f| !f.dead && f.h.0 as isize == h && same(f)) { return None; }
+        let dup_flight = h != 0 && self.flights.iter().any(|f| !f.dead && f.h.0 as isize == h && same(f));
+        if dup_cur || dup_flight {
+            if let Cmd::Close(_, _, req_id) = c {
+                if req_id != 0 { on_drop(req_id); }
+            }
+            return None;
+        }
         Some(c)
+    }
+    fn sift(&self, c: Cmd) -> Option<Cmd> {
+        self.sift_with(c, |req_id| notify_close_done(req_id, false))
     }
     /// 收下一条命令。预热不排队：记下来等手上没事时办，免得打断正在等窗口消失的动画
     fn take_in(&mut self, c: Cmd) -> Option<Cmd> {
@@ -2407,7 +2457,7 @@ impl Fx {
 
     fn play(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
         match c {
-            Cmd::Min(h, s) | Cmd::Close(h, s) | Cmd::Press(h, s) | Cmd::TrayHide(h, s, _) => self.vanish(c, hw(*h), *s, done),
+            Cmd::Min(h, s) | Cmd::Close(h, s, _) | Cmd::Press(h, s) | Cmd::TrayHide(h, s, _) => self.vanish(c, hw(*h), *s, done),
             Cmd::Restore(h, s) | Cmd::Open(h, s) => self.appear(c, hw(*h), *s, done),
             Cmd::Drag(h) => self.drag(hw(*h)),
             Cmd::Shrink(..) => { *done = true; self.shrink(c) }
@@ -2683,19 +2733,31 @@ mod tests {
 
     #[test]
     fn sifts_repeats() {
-        let f = Fx { cur: (7, Cmd::Min(7, S).kind()), ..Fx::new(channel().1) };
+        let mut f = Fx::new(channel().1);
+        f.cur = (7, Cmd::Min(7, S).kind());
         // 同一个窗口：重复的最小化、途中又按到标题栏，都不要；还原、关闭要
         assert!(f.sift(Cmd::Min(7, S)).is_none() && f.sift(Cmd::Press(7, S)).is_none());
-        assert!(f.sift(Cmd::Restore(7, S)).is_some() && f.sift(Cmd::Close(7, S)).is_some());
+        assert!(f.sift(Cmd::Restore(7, S)).is_some() && f.sift(Cmd::Close(7, S, 0)).is_some());
         // 别的窗口照收
         assert!(f.sift(Cmd::Min(8, S)).is_some() && f.sift(Cmd::Quit).is_some());
         // 晃动途中按标题栏按钮不算重复
-        let f = Fx { cur: (0, 5), ..f };
+        f.cur = (0, 5);
         assert!(f.sift(Cmd::Drag(0)).is_some() && f.sift(Cmd::Press(0, S)).is_some());
         // 预热不排队，记下来等空了再办；不带窗口的不顶掉带窗口的
-        let mut f = f;
         assert!(f.take_in(Cmd::Warm(9)).is_none() && f.take_in(Cmd::Warm(0)).is_none() && f.want == Some(9));
         assert!(f.take_in(Cmd::Min(8, S)).is_some());
+    }
+    #[test]
+    fn sift_notifies_dropped_tracked_close() {
+        let mut f = Fx::new(channel().1);
+        f.cur = (7, Cmd::Close(7, S, 0).kind());
+        let mut dropped = Vec::new();
+        assert!(f.sift_with(Cmd::Close(7, S, 42), |id| dropped.push(id)).is_none());
+        assert_eq!(dropped, vec![42]);
+        assert!(f.sift_with(Cmd::Close(7, S, 0), |id| dropped.push(id)).is_none());
+        assert_eq!(dropped, vec![42]);
+        assert!(f.sift_with(Cmd::Close(8, S, 43), |id| dropped.push(id)).is_some());
+        assert_eq!(dropped, vec![42]);
     }
     #[test]
     fn crops() {
