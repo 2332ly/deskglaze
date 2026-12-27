@@ -123,7 +123,7 @@ impl Bar {
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
     pub fn cursor_over(&self) -> bool {
-        if !self.surf.shown.get() { return false; }
+        if !crate::dock::live_cursor() || !self.surf.shown.get() { return false; }
         let p = crate::dock::cursor_pt();
         let s = &self.surf;
         let (l, r) = if self.span.1 > self.span.0 { self.span } else { (s.x, s.x + s.w) };
@@ -229,6 +229,13 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
     let (mut le, mut lw) = (0, 0.0);
     while le < w[0].len() && x0 + lw + w[0][le] <= limit { lw += w[0][le]; le += 1; }
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
+}
+
+/// 上方右角留给最大化窗口的标题栏按钮。所有坐标都用虚拟桌面的物理像素。
+fn bar_sensor_at(a: RECT, screen: RECT, low: bool, scale: f32) -> (i32, i32, i32, i32) {
+    let end = if low { a.right } else { a.right.min(screen.right - (150.0 * scale).round() as i32) };
+    let h = (4.0 * scale).round().clamp(3.0, 12.0) as i32;
+    (a.left, if low { screen.bottom - h } else { screen.top }, (end - a.left).max(1), h)
 }
 
 impl App {
@@ -374,20 +381,13 @@ impl App {
         }
     }
 
-    /// 仅在顶栏完全收起且启用自动隐藏时显示 3px 边缘感应条
+    /// 仅在顶栏完全收起且启用自动隐藏时显示边缘感应条（按缩放适配厚度）
     pub fn sync_bar_sensor(&mut self) {
         if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
-            // 顶栏在上方时，右上角留给最大化窗口的最小化、关闭按钮：移过去点它们时顶栏不能冒出来挡住
-            let end = if self.cfg.low() { a.right } else { a.right.min(self.screen.right - (150.0 * self.scale) as i32) };
-            let sw = (end - a.left).max(1);
-            let sy = if self.cfg.low() { self.screen.bottom - 3 } else { self.screen.top };
-            if !self.bar.sensor.shown.get() || (self.bar.sensor.x, self.bar.sensor.y, self.bar.sensor.w, self.bar.sensor.h) != (a.left, sy, sw, 3) {
-                self.bar.sensor.place(a.left, sy, sw, 3);
-                self.bar.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
-                if !self.away() { self.isle_top(); }
-            }
+            let q = bar_sensor_at(a, self.screen, self.cfg.low(), self.scale);
+            if self.bar.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.bar.sensor); }
         } else if self.bar.sensor.shown.get() {
             self.bar.sensor.show(false);
         }
@@ -421,6 +421,7 @@ impl App {
             if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
             return;
         }
+        let appearing = !self.bar.surf.shown.get();
         if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         let c = self.cfg.o;
         let s = self.scale;
@@ -698,6 +699,8 @@ impl App {
             tray::set_slot_host(Some(host));
             if host.visible { tray::raise_bar(self.bar.surf.hwnd); }
         }
+        // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
+        if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
@@ -1294,6 +1297,14 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 mod tests {
     use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
+    #[test]
+    fn sensor_reserves_only_the_top_right_corner() {
+        let screen = super::RECT { left: -1920, top: -240, right: 0, bottom: 840 };
+        assert_eq!(super::bar_sensor_at(screen, screen, false, 1.25), (-1920, -240, 1732, 5));
+        assert_eq!(super::bar_sensor_at(screen, screen, true, 1.25), (-1920, 835, 1920, 5));
+        let a = super::RECT { left: -1500, right: -400, ..screen };
+        assert_eq!(super::bar_sensor_at(a, screen, false, 2.0), (-1500, -240, 1100, 8));
+    }
     #[test]
     fn drag_slots() {
         // 按给定宽度从 100 起排开，把 id 的左边依次拖到 xs，记下 (到哪里时, 换成的先后)
