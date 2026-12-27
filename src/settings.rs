@@ -1773,8 +1773,7 @@ impl App {
         r.y += c.h + 12.0;
         for (id, why) in &crate::store::SHOP.lock().unwrap().banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
-        let kinds: Vec<String> = self.plugins.list.iter().map(|p| crate::store::kind(&p.tag)).collect();
-        let kinds = crate::store::SHOP.lock().unwrap().kinds(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
+        let (kind, kinds) = { let s = crate::store::SHOP.lock().unwrap(); let m: std::collections::HashMap<&str, String> = self.plugins.list.iter().map(|p| (p.id.as_str(), s.kind_of(&p.id, &p.tag))).collect(); let v = s.kinds(&m.values().map(String::as_str).collect::<Vec<_>>()); (m, v) };
         let tips: std::collections::HashMap<&str, Tip> = { let s = crate::store::SHOP.lock().unwrap(); self.plugins.list.iter().map(|p| (p.id.as_str(), self.plug_tip(&s, p))).collect() };
         let ups = tips.values().filter(|t| t.up.is_some()).count();
         let oops = crate::store::SHOP.lock().unwrap().oops.clone();
@@ -1788,7 +1787,7 @@ impl App {
         }
         let mut none = true;
         for (w, t) in [(plugin::Place::Bar, if pick.is_empty() { t!("set.plugins.bar") } else { tr(TABS[3].0) }), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
-            let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).filter(|p| match pick { "" => true, HAVE => p.on, UP => tips[p.id.as_str()].up.is_some(), k => crate::store::kind(&p.tag) == k }).collect();
+            let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).filter(|p| match pick { "" => true, HAVE => p.on, UP => tips[p.id.as_str()].up.is_some(), k => kind[p.id.as_str()] == k }).collect();
             if v.is_empty() { continue; }
             none = false;
             r.head(t);
