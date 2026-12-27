@@ -1144,7 +1144,8 @@ impl App {
             hits.clear();
             let mut all_ok = true;
             for (idx, dr) in parts.iter().enumerate() {
-                self.switcher.paint_clip.set(Some(*dr));
+                let clip = p.surf.aligned_part(*dr).unwrap_or(*dr);
+                self.switcher.paint_clip.set(Some(clip));
                 self.switcher.want_hits.set(idx == 0);
                 let ok = p.surf.try_draw_in(&self.g, 255, Some(*dr), |g| {
                     g.plate(plate, rad, look);

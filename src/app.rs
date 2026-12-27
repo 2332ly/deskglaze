@@ -790,6 +790,7 @@ impl App {
                 let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
             }
             self.alt_tab_reg = false;
+            self.switcher_cancel_any(0);
         }
         crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
     }
@@ -843,7 +844,7 @@ impl App {
         }
     }
     fn hotkey(&mut self, i: usize) {
-        // Alt+Tab 步进由 WM_ALTTAB_STEP 严格按 FIFO 驱动，WM_HOTKEY 仅负责获取 Win32 前台切换锁豁免
+        // Alt+Tab 步进由 WM_ALTTAB 唤醒进程内队列严格按 FIFO 驱动，WM_HOTKEY 仅负责获取 Win32 前台切换锁豁免
         if i == HOT_ALTTAB_NEXT || i == HOT_ALTTAB_PREV {
             if let Some(v) = self.switcher_open_view() {
                 self.at_view(v, |a| {
@@ -1285,7 +1286,7 @@ impl App {
         self.on_pop(|a| if let Some(Popup { kind: Kind::Preview(k), .. }) = &a.pop {
             let k = k.clone();
             if !a.wins.iter().any(|w| w.key == k && !w.away) { a.close_pop(); } else if changed { a.draw_pop(); }
-        } else if matches!(a.pop, Some(Popup { kind: Kind::Switcher, .. })) && changed {
+        } else if matches!(a.pop, Some(Popup { kind: Kind::Switcher, .. })) {
             a.switcher_sync_live();
         });
         if changed && self.switcher.pending_show {

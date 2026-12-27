@@ -156,11 +156,8 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
-/// Alt+Tab 钩子专用消息（lParam 携带 session_id）
-pub const WM_ALTTAB_UP: u32 = WM_APP + 20;
-pub const WM_ALTTAB_CANCEL: u32 = WM_APP + 21;
-/// Alt+Tab 步进与新周期消息（wParam: bit0=shift, bit1=is_new; lParam: session_id）
-pub const WM_ALTTAB_STEP: u32 = WM_APP + 23;
+/// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
+pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -304,13 +301,16 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
-        WM_ALTTAB_STEP => {
-            let (delta, is_new) = winkey::unpack_step_wp(wp.0);
-            emit(Ev::AltTabStep(delta, lp.0 as u64, is_new));
-            winkey::ui_ack_step();
+        WM_ALTTAB => {
+            while let Some(ev) = winkey::pop_alttab_event() {
+                match ev {
+                    winkey::AltTabEv::Step { delta, sid, is_new, .. } => emit(Ev::AltTabStep(delta, sid, is_new)),
+                    winkey::AltTabEv::Up(sid) => emit(Ev::AltTabUp(sid)),
+                    winkey::AltTabEv::Cancel(sid) => emit(Ev::AltTabCancel(sid)),
+                }
+                winkey::finish_alttab_event();
+            }
         }
-        WM_ALTTAB_UP => { emit(Ev::AltTabUp(lp.0 as u64)); winkey::ui_heartbeat(); }
-        WM_ALTTAB_CANCEL => { emit(Ev::AltTabCancel(lp.0 as u64)); winkey::ui_heartbeat(); }
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),

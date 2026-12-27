@@ -938,6 +938,30 @@ fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: i
 /// 文字落在半个像素上时往哪边取整，与画布的起点有关；起点随便取的话，过渡时文字和图标会上下跳一个像素
 fn grid(v: i32, s: f32) -> i32 { let n = 8.0 * s; if n >= 1.0 && n.fract() == 0.0 { v - v % n as i32 } else { v } }
 
+fn align_part_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<(RECT, R)> {
+    if surf_w <= 0 || surf_h <= 0 || scale <= 0.0 { return None; }
+    let px = RECT {
+        left: ((part.x * scale).floor() as i32).max(0),
+        top: ((part.y * scale).floor() as i32).max(0),
+        right: (((part.x + part.w) * scale).ceil() as i32).min(surf_w),
+        bottom: (((part.y + part.h) * scale).ceil() as i32).min(surf_h),
+    };
+    let px = RECT { left: grid(px.left, scale), top: grid(px.top, scale), ..px };
+    if px.left >= px.right || px.top >= px.bottom { return None; }
+    let logical = R::new(
+        px.left as f32 / scale,
+        px.top as f32 / scale,
+        (px.right - px.left) as f32 / scale,
+        (px.bottom - px.top) as f32 / scale,
+    );
+    Some((px, logical))
+}
+
+/// 返回局部重绘经过 Surface 像素网格对齐后的实际清除逻辑矩形（与绘制共用同一公式）
+pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<R> {
+    align_part_rect(part, surf_w, surf_h, scale).map(|(_, r)| r)
+}
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -1298,6 +1322,10 @@ impl Surface {
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         let _ = self.draw_then_ex(g, alpha, part, true, f, then);
     }
+    /// 返回给定脏矩形经过像素网格对齐后的实际清除范围（逻辑坐标）
+    pub fn aligned_part(&self, part: R) -> Option<R> {
+        align_dirty_rect(part, self.w, self.h, self.scale)
+    }
     fn draw_then_ex<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, reveal: bool, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) -> bool {
         if self.w <= 0 || self.h <= 0 { return false; }
         unsafe {
@@ -1305,10 +1333,17 @@ impl Surface {
             let s = self.scale;
             let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
             // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
-            let px = part.map_or(all, |r| RECT { left: ((r.x * s).floor() as i32).max(0), top: ((r.y * s).floor() as i32).max(0), right: (((r.x + r.w) * s).ceil() as i32).min(self.w), bottom: (((r.y + r.h) * s).ceil() as i32).min(self.h) });
-            let px = RECT { left: grid(px.left, s), top: grid(px.top, s), ..px };
-            if px.left >= px.right || px.top >= px.bottom { return false; }
-            let part = part.map(|_| R::new(px.left as f32 / s, px.top as f32 / s, (px.right - px.left) as f32 / s, (px.bottom - px.top) as f32 / s));
+            let (px, part) = match part {
+                Some(r) => {
+                    let Some((px, aligned)) = align_part_rect(r, self.w, self.h, s) else { return false };
+                    (px, Some(aligned))
+                }
+                None => {
+                    let px = RECT { left: grid(all.left, s), top: grid(all.top, s), ..all };
+                    if px.left >= px.right || px.top >= px.bottom { return false; }
+                    (px, None)
+                }
+            };
             #[cfg(feature = "shot")] let lap = std::time::Instant::now();
             let (pw, ph) = ((px.right - px.left) as u32, (px.bottom - px.top) as u32);
             let pad = match (&g.gpu, &g.soft) {

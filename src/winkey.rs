@@ -40,7 +40,65 @@ static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 static RECENT_CANCELS: std::sync::Mutex<[u64; 16]> = std::sync::Mutex::new([0; 16]);
 static CANCEL_POS: AtomicUsize = AtomicUsize::new(0);
-/// 主线程心跳与未确认 Alt+Tab 步进投递时间（用于零阻塞判断主界面卡死）
+/// 进程内 Alt+Tab 事件队列（避免外部窗口消息伪造与步进确认原子竞态）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AltTabEv {
+    Step { delta: isize, sid: u64, is_new: bool, at: u64 },
+    Up(u64),
+    Cancel(u64),
+}
+
+struct AltQueue {
+    events: std::collections::VecDeque<AltTabEv>,
+    /// UI 线程当前正在处理的 Step 的入队时间戳（0 表示无正在处理的 Step）
+    active_step_at: u64,
+}
+
+impl AltQueue {
+    const fn new() -> Self {
+        Self { events: std::collections::VecDeque::new(), active_step_at: 0 }
+    }
+    fn pending_step_at(&self) -> u64 {
+        if self.active_step_at != 0 {
+            return self.active_step_at;
+        }
+        self.events.iter().find_map(|ev| match *ev {
+            AltTabEv::Step { at, .. } => Some(at),
+            _ => None,
+        }).unwrap_or(0)
+    }
+    fn push(&mut self, ev: AltTabEv) -> bool {
+        if self.events.len() >= 64 { return false; }
+        self.events.push_back(ev);
+        true
+    }
+    fn rollback_back(&mut self, ev: AltTabEv) {
+        if self.events.back() == Some(&ev) {
+            self.events.pop_back();
+        }
+    }
+    fn pop(&mut self) -> Option<AltTabEv> {
+        let ev = self.events.pop_front()?;
+        self.active_step_at = match ev {
+            AltTabEv::Step { at, .. } => at,
+            _ => 0,
+        };
+        Some(ev)
+    }
+    fn finish(&mut self) {
+        self.active_step_at = 0;
+    }
+    fn clear(&mut self) {
+        self.events.clear();
+        self.active_step_at = 0;
+    }
+    fn has_up(&self, sid: u64) -> bool {
+        self.events.iter().any(|ev| matches!(*ev, AltTabEv::Up(s) if s == 0 || s == sid))
+    }
+}
+
+static ALT_QUEUE: std::sync::Mutex<AltQueue> = std::sync::Mutex::new(AltQueue::new());
+/// 主线程心跳与队头/处理中 Alt+Tab 步进时间（仅在持有 ALT_QUEUE 锁时更新 PENDING_STEP_AT）
 static UI_ALIVE_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_STEP_AT: AtomicU64 = AtomicU64::new(0);
 const HEARTBEAT_TIMEOUT_MS: u64 = 3500;
@@ -51,10 +109,33 @@ pub fn ui_heartbeat() {
     UI_ALIVE_MS.store(unsafe { GetTickCount64() }.max(1), SeqCst);
 }
 
-/// 主线程已收到并开始处理 WM_ALTTAB_STEP，清除未确认计时并刷新心跳
-pub fn ui_ack_step() {
-    PENDING_STEP_AT.store(0, SeqCst);
+/// 弹出队头一条待处理 Alt+Tab 事件，并保持未确认时间戳同步直到 finish_alttab_event
+pub fn pop_alttab_event() -> Option<AltTabEv> {
+    let mut q = ALT_QUEUE.lock().unwrap();
+    let ev = q.pop();
+    PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    ev
+}
+
+/// 标记当前 Alt+Tab 事件已处理完成，顺延队内下一条 Step 的待确认时间并刷新心跳
+pub fn finish_alttab_event() {
+    {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        q.finish();
+        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    }
     ui_heartbeat();
+}
+
+/// 检查进程内队列中是否已排入对应会话（或全局 0）的释放事件
+pub fn has_queued_up(sid: u64) -> bool {
+    ALT_QUEUE.lock().unwrap().has_up(sid)
+}
+
+fn clear_alttab_queue() {
+    let mut q = ALT_QUEUE.lock().unwrap();
+    q.clear();
+    PENDING_STEP_AT.store(0, SeqCst);
 }
 
 fn is_ui_unresponsive(now: u64, alive_ms: u64, pending_step_at: u64, hung_api: bool) -> bool {
@@ -315,15 +396,6 @@ fn alt_sync_gen(tab: TabKey, tab_down_now: bool) -> (AltMode, TabKey) {
     (AltMode::Idle, next_tab)
 }
 
-/// 打包/解包 WM_ALTTAB_STEP 的 wParam（bit0=Shift 反向，bit1=是否新周期）
-pub fn pack_step_wp(shift: bool, is_new: bool) -> usize {
-    usize::from(shift) | (usize::from(is_new) << 1)
-}
-
-pub fn unpack_step_wp(wp: usize) -> (isize, bool) {
-    (if wp & 1 != 0 { -1 } else { 1 }, (wp & 2) != 0)
-}
-
 fn next_session_id() -> u64 {
     NEXT_SESSION.fetch_add(1, SeqCst)
 }
@@ -335,10 +407,21 @@ fn record_cancel(sid: u64) {
     buf[idx] = sid;
 }
 
-fn post_alttab_msg(msg: u32, wp: usize, sid: u64) -> bool {
+fn push_alttab_ev(ev: AltTabEv) -> bool {
     let t = TARGET.load(SeqCst);
     if t == 0 { return false; }
-    unsafe { PostMessageW(Some(HWND(t as _)), msg, WPARAM(wp), LPARAM(sid as isize)).is_ok() }
+    {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        if !q.push(ev) { return false; }
+        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    }
+    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(0), LPARAM(0)).is_ok() };
+    if !ok {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        q.rollback_back(ev);
+        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
+    }
+    ok
 }
 
 /// 当前是否仍有任一侧 Alt 键处于按下状态
@@ -439,7 +522,10 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let ui_hung = fresh_alt_tab && is_ui_hung_now();
                 if ui_hung {
                     let old = CUR_SESSION.replace(0);
-                    if old != 0 { ENDED_SESSION.set(old); }
+                    if old != 0 {
+                        ENDED_SESSION.set(old);
+                        record_cancel(old);
+                    }
                     ALT_MODE.set(AltMode::Idle);
                 }
                 let prev_mode = ALT_MODE.get();
@@ -473,9 +559,9 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             (next_session_id(), true)
                         };
                         let shift = on(VK_LSHIFT) || on(VK_RSHIFT);
-                        if alt_tap() && post_alttab_msg(crate::WM_ALTTAB_STEP, pack_step_wp(shift, is_new), sid) {
-                            let now = GetTickCount64().max(1);
-                            let _ = PENDING_STEP_AT.compare_exchange(0, now, SeqCst, SeqCst);
+                        let delta = if shift { -1 } else { 1 };
+                        let now = GetTickCount64().max(1);
+                        if alt_tap() && push_alttab_ev(AltTabEv::Step { delta, sid, is_new, at: now }) {
                             CUR_SESSION.set(sid);
                             return LRESULT(1);
                         }
@@ -492,12 +578,15 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     AltDo::Swallow => return LRESULT(1),
                     AltDo::Cancel => {
                         let sid = CUR_SESSION.replace(0);
-                        if sid == 0 || is_ui_hung_now() {
+                        if sid == 0 {
                             return CallNextHookEx(None, n, wp, lp);
                         }
                         ENDED_SESSION.set(sid);
                         record_cancel(sid);
-                        let _ = post_alttab_msg(crate::WM_ALTTAB_CANCEL, 0, sid);
+                        if is_ui_hung_now() {
+                            return CallNextHookEx(None, n, wp, lp);
+                        }
+                        let _ = push_alttab_ev(AltTabEv::Cancel(sid));
                         return LRESULT(1);
                     }
                     // 绝不吞掉 Alt 松开，以免修饰键卡住
@@ -505,8 +594,10 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         let sid = CUR_SESSION.replace(0);
                         if sid != 0 && sid != ENDED_SESSION.get() && !is_session_cancelled(sid) {
                             ENDED_SESSION.set(sid);
-                            if !is_ui_hung_now() {
-                                let _ = post_alttab_msg(crate::WM_ALTTAB_UP, 0, sid);
+                            if is_ui_hung_now() {
+                                record_cancel(sid);
+                            } else {
+                                let _ = push_alttab_ev(AltTabEv::Up(sid));
                             }
                         }
                     }
@@ -608,7 +699,7 @@ pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], quiet
 
 /// 开关 Alt+Tab 窗口切换监听
 pub fn set_alt_tab(on: bool, quiet: bool) {
-    PENDING_STEP_AT.store(0, SeqCst);
+    clear_alttab_queue();
     if on { ui_heartbeat(); }
     let prev = ALTTAB_ON.swap(on, SeqCst);
     if prev != on {
@@ -622,7 +713,7 @@ pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
 
 /// 退出前关闭所有监听并结束钩子线程
 pub fn stop() {
-    PENDING_STEP_AT.store(0, SeqCst);
+    clear_alttab_queue();
     WIN_SOLO.store(false, SeqCst);
     for i in 0..4 {
         DOUBLE_IDS[i].store(0, SeqCst);
@@ -881,11 +972,49 @@ mod tests {
     }
 
     #[test]
-    fn pack_step_wp_roundtrips() {
-        for (shift, is_new) in [(false, false), (true, false), (false, true), (true, true)] {
-            let expected_delta = if shift { -1 } else { 1 };
-            assert_eq!(unpack_step_wp(pack_step_wp(shift, is_new)), (expected_delta, is_new));
-        }
+    fn alttab_queue_tracks_pending_step_without_ack_race() {
+        let mut q = AltQueue::new();
+        assert_eq!(q.pending_step_at(), 0);
+        let s1 = AltTabEv::Step { delta: 1, sid: 11, is_new: true, at: 100 };
+        let s2 = AltTabEv::Step { delta: -1, sid: 11, is_new: false, at: 250 };
+        let up = AltTabEv::Up(11);
+        assert!(q.push(s1));
+        assert_eq!(q.pending_step_at(), 100);
+        assert!(q.push(s2));
+        assert!(q.push(up));
+        assert!(q.has_up(11));
+        assert!(!q.has_up(12));
+        // 弹出 s1 后，处理期间 s1 仍占住 pending_step_at，且队内 up 仍可见
+        assert_eq!(q.pop(), Some(s1));
+        assert_eq!(q.pending_step_at(), 100);
+        assert!(q.has_up(11));
+        // 完成 s1 后，自动顺延到队头未处理的 s2 时间戳
+        q.finish();
+        assert_eq!(q.pending_step_at(), 250);
+        // 弹出并完成 s2 后，仅剩 up，pending_step_at 归零
+        assert_eq!(q.pop(), Some(s2));
+        assert_eq!(q.pending_step_at(), 250);
+        q.finish();
+        assert_eq!(q.pending_step_at(), 0);
+        // 投递失败回滚队尾仅移除匹配元素
+        q.rollback_back(s1);
+        assert!(q.has_up(11));
+        q.rollback_back(up);
+        assert!(!q.has_up(11));
+        assert_eq!(q.pop(), None);
+        // 清空归零
+        assert!(q.push(s1));
+        q.clear();
+        assert_eq!(q.pending_step_at(), 0);
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn record_cancel_marks_hung_session_cancelled() {
+        let sid = 0xDEAD_BEEF_0001u64;
+        assert!(!is_session_cancelled(sid));
+        record_cancel(sid);
+        assert!(is_session_cancelled(sid));
     }
 
     #[test]

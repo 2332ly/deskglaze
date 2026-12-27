@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PeekMessageW, MSG, PM_NOREMOVE, PM_REMOVE};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// 当前开着的切换器窗口句柄，供 surf_proc 决定是否处理 WM_SYSKEYDOWN / WM_SYSKEYUP
 pub static HWND_NOW: AtomicIsize = AtomicIsize::new(0);
@@ -95,6 +95,21 @@ pub fn wheel_scroll_row(cur_scroll: f32, max_scroll: f32, row_step: f32, wheel_d
     let max_row = (max_scroll / row_step).ceil().max(0.0);
     let next_row = (cur_row - wheel_delta.signum() as f32).clamp(0.0, max_row);
     (next_row * row_step).clamp(0.0, max_scroll)
+}
+
+/// 比较前后卡片列表：若 (Entry, iconic) 结构发生变化返回 None；否则返回标题或应用名发生变化的下标列表
+pub fn diff_card_titles(old: &[Item], new: &[Item]) -> Option<Vec<usize>> {
+    if old.len() != new.len() { return None; }
+    let mut changed = Vec::new();
+    for (i, (a, b)) in old.iter().zip(new.iter()).enumerate() {
+        if a.entry != b.entry || a.iconic != b.iconic {
+            return None;
+        }
+        if a.title != b.title || a.app != b.app {
+            changed.push(i);
+        }
+    }
+    Some(changed)
 }
 
 /// 同步刷新时在保留当前选中项的前提下剔除已消失条目
@@ -390,25 +405,7 @@ impl App {
         }
     }
 
-    fn drain_alttab_cancels(&self) -> bool {
-        let mut any_zero = false;
-        let mut m = MSG::default();
-        unsafe {
-            while PeekMessageW(&mut m, Some(self.ctl), crate::WM_ALTTAB_CANCEL, crate::WM_ALTTAB_CANCEL, PM_REMOVE).as_bool() {
-                let sid = m.lParam.0 as u64;
-                if sid == 0 {
-                    any_zero = true;
-                } else {
-                    self.record_cancelled_session(sid);
-                }
-            }
-        }
-        any_zero
-    }
-
     pub(crate) fn switcher_session_cancelled(&self, sid: u64) -> bool {
-        let any_zero = self.drain_alttab_cancels();
-        if any_zero { return true; }
         sid != 0 && (self.switcher.cancelled_sessions.borrow().contains(&sid) || crate::winkey::is_session_cancelled(sid))
     }
 
@@ -417,12 +414,7 @@ impl App {
     }
 
     pub(crate) fn switcher_up_queued(&self, sid: u64) -> bool {
-        let mut m = MSG::default();
-        if !unsafe { PeekMessageW(&mut m, Some(self.ctl), crate::WM_ALTTAB_UP, crate::WM_ALTTAB_UP, PM_NOREMOVE) }.as_bool() {
-            return false;
-        }
-        let queued = m.lParam.0 as u64;
-        queued == 0 || queued == sid
+        crate::winkey::has_queued_up(sid)
     }
 
     fn switcher_queue_dirty(&self, cards: &[usize], footer: bool) {
@@ -684,7 +676,11 @@ impl App {
 
     fn switcher_cleanup_if_aborted(&mut self) {
         if self.switcher_open_view().is_none() && !self.switcher.pending_show && !self.switcher.items.is_empty() {
-            self.switcher_clear_state();
+            if cfg!(feature = "shot") {
+                self.switcher_clear_state();
+            } else {
+                self.switcher_handle_draw_failed();
+            }
         }
     }
 
@@ -739,7 +735,7 @@ impl App {
             }
             return;
         }
-        if self.switcher.session_id != 0 {
+        if self.switcher.session_id != 0 || crate::winkey::alt_still_down() {
             // 销毁不可信绘制资源后转入无界面累计提交路径，由统一终止逻辑记录完成状态并单次激活
             self.switcher.pending_show = true;
             self.switcher.hidden_commit = true;
@@ -749,10 +745,13 @@ impl App {
             self.timer(T_SWITCH, PENDING_POLL_MS);
             return;
         }
-        let alt_down = crate::winkey::alt_still_down();
-        let picked = (!alt_down)
-            .then(|| self.switcher.items.get(self.switcher.sel).map(|it| it.entry))
-            .flatten();
+        let prefs_alive = self.prefs.is_some();
+        let picked = self.switcher.items.get(self.switcher.sel)
+            .map(|it| it.entry)
+            .filter(|&e| match e {
+                Entry::Win(h) => tasks::is_window(h),
+                Entry::Prefs => prefs_alive,
+            });
         self.switcher_clear_state();
         if let Some(entry) = picked {
             wincard::activate(self, entry);
@@ -1009,10 +1008,18 @@ impl App {
     pub fn switcher_sync_live(&mut self) {
         if !matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { return; }
         let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let prev_entries: Vec<(Entry, bool)> = self.switcher.items.iter().map(|it| (it.entry, it.iconic)).collect();
         let (items, _, prev_fg) = self.switcher_collect();
-        let next_entries: Vec<(Entry, bool)> = items.iter().map(|it| (it.entry, it.iconic)).collect();
-        if prev_entries == next_entries { return; }
+        if let Some(title_changed) = diff_card_titles(&self.switcher.items, &items) {
+            if title_changed.is_empty() { return; }
+            for &i in &title_changed {
+                self.switcher.items[i].title = items[i].title.clone();
+                self.switcher.items[i].app = items[i].app.clone();
+            }
+            let footer_dirty = title_changed.contains(&self.switcher.sel);
+            self.switcher_queue_dirty(&title_changed, footer_dirty);
+            self.draw_pop();
+            return;
+        }
         if items.is_empty() {
             self.switcher_cancel();
             return;
@@ -1082,7 +1089,8 @@ impl App {
             let selected = i == self.switcher.sel;
             let hovered = self.switcher.hover_card == Some(i);
             let show_close = selected || hovered;
-            if paint_clip.is_some_and(|dr| !rects_overlap(r, dr)) {
+            let card_paint = R::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0);
+            if paint_clip.is_some_and(|dr| !rects_overlap(card_paint, dr)) {
                 if want_hits {
                     hits.push((r, Act::SwitchPick(i)));
                     if show_close { hits.push((wincard::card_close_rect(r), Act::SwitchClose(i))); }
@@ -1363,5 +1371,51 @@ mod tests {
         assert_eq!(pending_step_act(true, false), PendingStepAct::StepAndKeepHidden);
         assert_eq!(pending_step_act(false, false), PendingStepAct::StepAndKeepHidden);
         assert_eq!(pending_step_act(false, true), PendingStepAct::StepAndReveal);
+    }
+
+    #[test]
+    fn aligned_dirty_rect_covers_neighbor_card_border() {
+        let mut o = crate::config::Opts::default();
+        o.switcher_w = 211.0;
+        o.switcher_gap = 4.0;
+        let lay = Layout::from_opts(&o, 1920.0, 1080.0);
+        let grid = grid_metrics(2, 1920.0, 1080.0, &lay);
+        let r0 = R::new(M + OUT, M + OUT, lay.card_w, lay.card_h);
+        let r0_paint = R::new(r0.x - 1.0, r0.y - 1.0, r0.w + 2.0, r0.h + 2.0);
+        let d1 = card_rect(1, &grid, &lay, 0.0).unwrap();
+        let surf_w = (grid.w + 2.0 * M).round() as i32;
+        let surf_h = (grid.h + 2.0 * M).round() as i32;
+        let aligned = crate::gfx::align_dirty_rect(d1, surf_w, surf_h, 1.0).unwrap();
+        assert_eq!(d1.x, 238.0);
+        assert_eq!(aligned.x, 232.0);
+        assert!(!rects_overlap(r0_paint, d1));
+        assert!(rects_overlap(r0_paint, aligned));
+    }
+
+    #[test]
+    fn diff_card_titles_detects_title_only_vs_structure_changes() {
+        let mk = |entry: Entry, title: &str, app: &str, iconic: bool| Item {
+            entry,
+            hwnd: match entry { Entry::Win(h) => h, Entry::Prefs => 999 },
+            title: title.into(),
+            app: app.into(),
+            key: String::new(),
+            exe: String::new(),
+            aumid: String::new(),
+            iconic,
+        };
+        let a = vec![mk(Entry::Win(1), "old1", "app1", false), mk(Entry::Win(2), "old2", "app2", false)];
+        let same = vec![mk(Entry::Win(1), "old1", "app1", false), mk(Entry::Win(2), "old2", "app2", false)];
+        let title_upd = vec![mk(Entry::Win(1), "old1", "app1", false), mk(Entry::Win(2), "new2", "app2", false)];
+        let app_upd = vec![mk(Entry::Win(1), "old1", "newapp1", false), mk(Entry::Win(2), "old2", "app2", false)];
+        let iconic_chg = vec![mk(Entry::Win(1), "old1", "app1", true), mk(Entry::Win(2), "old2", "app2", false)];
+        let reordered = vec![mk(Entry::Win(2), "old2", "app2", false), mk(Entry::Win(1), "old1", "app1", false)];
+        let shortened = vec![mk(Entry::Win(1), "old1", "app1", false)];
+        assert_eq!(diff_card_titles(&a, &same), Some(vec![]));
+        assert_eq!(diff_card_titles(&a, &title_upd), Some(vec![1]));
+        assert_eq!(diff_card_titles(&a, &app_upd), Some(vec![0]));
+        assert_eq!(diff_card_titles(&a, &iconic_chg), None);
+        assert_eq!(diff_card_titles(&a, &reordered), None);
+        assert_eq!(diff_card_titles(&a, &shortened), None);
     }
 }
