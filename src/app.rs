@@ -2199,6 +2199,7 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
+                let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
                 let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
                 if had_sets { self.cfg_save_try = 0; }
@@ -2223,6 +2224,8 @@ impl App {
                         if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
                         else { self.command(&t, &a); }
                     }
+                } else if hints_dirty {
+                    self.draw_prefs();
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
