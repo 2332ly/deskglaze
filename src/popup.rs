@@ -595,6 +595,11 @@ impl App {
         self.open(k, at);
     }
 
+    /// 所有屏幕里是否还有预览弹窗开着：媒体监听需求以它为准，跨屏切换或横幅失败都不会误停
+    fn any_preview_open(&mut self) -> bool {
+        self.home(|a| matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) || a.rest.iter().any(|v| matches!(v.pop, Some(Popup { kind: Kind::Preview(_), .. }))))
+    }
+
     pub fn open(&mut self, kind: Kind, at: At) {
         self.pop_from.clear();
         self.pop_fx();
@@ -613,7 +618,7 @@ impl App {
             self.pop = None;
             self.sub = None;
         }
-        if matches!(&kind, Kind::Menu(v) if v.is_empty()) { crate::media::want_preview(false, self.ctl); return; }
+        if matches!(&kind, Kind::Menu(v) if v.is_empty()) { crate::media::want_preview(self.any_preview_open(), self.ctl); return; }
         let passive = matches!(kind, Kind::Preview(_) | Kind::Toast(_));
         if matches!(kind, Kind::Apps) {
             self.apps_as = self.apps_next.take();
@@ -622,7 +627,7 @@ impl App {
             self.used = crate::launcher::used();
         }
         let quiet = kind.quiet();
-        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { crate::media::want_preview(matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })), self.ctl); return };
+        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
         let h = surf.hwnd;
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
@@ -634,7 +639,7 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
-        crate::media::want_preview(matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })), self.ctl);
+        crate::media::want_preview(self.any_preview_open(), self.ctl);
         self.draw_pop();
         if quiet { crate::quiet::watch(true, self.ctl); }
         else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
@@ -650,7 +655,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
-        if matches!(p.kind, Kind::Preview(_)) { crate::media::want_preview(false, self.ctl); }
+        crate::media::want_preview(self.any_preview_open(), self.ctl);
         if p.kind.quiet() { crate::quiet::watch(false, self.ctl); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）

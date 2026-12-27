@@ -51,6 +51,8 @@ static LIST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 /// 媒体线程代次：每次停止或新建线程都递增，旧线程只能清理/写入自己这一代
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// 代次变更与缓存提交/退出清理共享的锁；耗时 COM 调用在锁外做。锁序只许 GEN_LOCK -> NOW/ACTIVE/LIST
+static GEN_LOCK: Mutex<()> = Mutex::new(());
 static UI: AtomicIsize = AtomicIsize::new(0);
 static LYRICS: AtomicBool = AtomicBool::new(false);
 static ONLINE: AtomicBool = AtomicBool::new(false);
@@ -80,10 +82,10 @@ fn sync(ui: HWND, more: bool) {
     let on = PLUG_ON.load(Relaxed) || PREVIEW_ON.load(Relaxed);
     let mut tx = TX.lock().unwrap();
     match (&*tx, on) {
-        (Some(t), false) => { GEN.fetch_add(1, Relaxed); let _ = t.send(Msg::Stop); *tx = None; *NOW.lock().unwrap() = None; *ACTIVE.lock().unwrap() = None; LIST.lock().unwrap().clear(); }
+        (Some(t), false) => { let _g = GEN_LOCK.lock().unwrap(); GEN.fetch_add(1, Relaxed); let _ = t.send(Msg::Stop); *tx = None; *NOW.lock().unwrap() = None; *ACTIVE.lock().unwrap() = None; LIST.lock().unwrap().clear(); }
         (Some(t), true) if more => { let _ = t.send(Msg::Session); }
         (None, true) => {
-            let gen = GEN.fetch_add(1, Relaxed) + 1;
+            let gen = { let _g = GEN_LOCK.lock().unwrap(); GEN.fetch_add(1, Relaxed) + 1 };
             let (t, r) = channel();
             let me = t.clone();
             if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || work(me, r, gen)).is_ok() { *tx = Some(t); }
@@ -230,6 +232,7 @@ fn refresh_list(m: &Manager, full: bool, gen: u64) -> bool {
         next.push(Entry { s, app, exe, playing, cover, skip });
     }
     let now = list_sig(&next);
+    let _g = GEN_LOCK.lock().unwrap();
     if GEN.load(Relaxed) != gen { return false; }
     *LIST.lock().unwrap() = next;
     was != now
@@ -273,14 +276,14 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Some((idx, s)) if again || watch_pos != Some(idx) => {
                     watch = Some(Watch::new(s.clone(), &tx));
                     watch_pos = Some(idx);
-                    if GEN.load(Relaxed) == gen { *ACTIVE.lock().unwrap() = Some(s); }
+                    { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *ACTIVE.lock().unwrap() = Some(s); } }
                     song.clear();
                     props = true;
                 }
                 None if watch.is_some() => {
                     watch = None;
                     watch_pos = None;
-                    if GEN.load(Relaxed) == gen { *ACTIVE.lock().unwrap() = None; }
+                    { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *ACTIVE.lock().unwrap() = None; } }
                     song.clear();
                     props = true;
                 }
@@ -291,14 +294,14 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
         let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video), n.app.clone(), n.dur, n.rev, n.position()));
         let was = face();
-        update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx);
+        update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx, gen);
         let now = face();
         let same = !props && !again && found.is_none() && match (&was, &now) {
             (Some(a), Some(b)) => (&a.0, &a.1, a.2, a.3, &a.4, a.5, a.6) == (&b.0, &b.1, b.2, b.3, &b.4, b.5, b.6) && (a.7 - b.7).abs() < 0.5,
             (None, None) => true,
             _ => false,
         };
-        if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } }
+        { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } } } }
         if !same || lchg { tell(); }
         msg = loop {
             // 网易云拖动进度时系统不会有任何通知，播放期间每秒看一眼它的日志有没有新记录
@@ -312,19 +315,16 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     }
     drop(watch);
     drop(list_watch);
-    if GEN.load(Relaxed) == gen {
-        *ACTIVE.lock().unwrap() = None;
-        LIST.lock().unwrap().clear();
-    }
+    { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *ACTIVE.lock().unwrap() = None; LIST.lock().unwrap().clear(); } }
     let _ = m.RemoveCurrentSessionChanged(token);
     let _ = m.RemoveSessionsChanged(token_sessions);
 }
 
-fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>) {
+fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>, gen: u64) {
     #[cfg(feature = "shot")]
     if FAKE.load(Relaxed) { return; }
-    let Some(s) = s else { *NOW.lock().unwrap() = None; return };
-    let mut n = NOW.lock().unwrap().take().unwrap_or_default();
+    let Some(s) = s else { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; } return };
+    let mut n = NOW.lock().unwrap().clone().unwrap_or_default();
     // 按上一次的状态推算到此刻的进度：播放器没有新的上报时接着用它
     let (here, mut moved) = (n.position(), false);
     let info = s.GetPlaybackInfo();
@@ -398,7 +398,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>)
     if crate::ncm::is(&n.app) {
         if let Some(s) = crate::ncm::now(&n.title) { (n.dur, n.pos, n.at) = (s.dur, s.pos, Some(Instant::now())); }
     }
-    *NOW.lock().unwrap() = (!n.title.is_empty()).then_some(n);
+    { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = (!n.title.is_empty()).then_some(n); } }
 }
 
 fn now_filetime() -> i64 {
