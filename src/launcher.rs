@@ -113,6 +113,8 @@ pub struct AppsGeo {
     /// 当前悬停触发提示气泡的候选：(锚点矩形, 完整文字, 去重键)
     pub tip: Option<(R, String, String)>,
     pub own_tab: bool,
+    /// 滚动条，没有可滚的时为空
+    pub rail: Option<Rail>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1365,7 +1367,7 @@ impl App {
             geo.groups.push(GroupSecGeo { group_idx: gi, name: fname.into(), header: R::default(), body: fvp, count: ids.len(), fold: false, sidebar: false, grid: false });
             self.draw_apps_drop_in_view(g, p, geo);
             g.clip(None);
-            scrollbar(g, card.x + card.w - 8.0, fvp.y, fvp.y + fvp.h, p.folder_scroll.clamp(0.0, fmax), fmax);
+            scrollbar(g, p, hits, geo, Rail { x: card.x + card.w - 8.0, top: fvp.y, bot: fvp.y + fvp.h, at: p.folder_scroll.clamp(0.0, fmax), max: fmax });
         }
         fmax
     }
@@ -1621,7 +1623,7 @@ impl App {
         }
         g.clip(None);
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -1791,7 +1793,7 @@ impl App {
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
         let max = (y + p.scroll - bot).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -1926,7 +1928,7 @@ impl App {
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
         let max = (y + p.scroll - bot).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -2073,21 +2075,63 @@ impl App {
                 hits.push((r, Act::AppsJump(at.min(max))));
             }
         }
-        scrollbar(g, M + w - 8.0, top, top + vh, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 8.0, top, bot: top + vh, at: p.scroll, max });
         (w, h, max)
     }
 }
 
-fn scrollbar(g: &Gfx, x: f32, top: f32, bot: f32, at: f32, max: f32) {
-    if max <= 0.0 { return; }
-    let vh = bot - top;
-    let k = vh / (vh + max);
-    g.fill(R::new(x, top + (vh * (1.0 - k)) * at / max, 4.0, vh * k - 6.0), 2.0, g.fg2());
+/// 滚动条的位置和现在滚到哪
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rail { pub x: f32, pub top: f32, pub bot: f32, pub at: f32, pub max: f32 }
+impl Rail {
+    /// 滑块：内容再多也留够按得住的长度
+    pub fn thumb(&self) -> R {
+        let vh = self.bot - self.top;
+        let h = (vh * vh / (vh + self.max) - 6.0).max(28.0).min(vh);
+        R::new(self.x, self.top + (vh - 6.0 - h).max(0.0) * (self.at / self.max).clamp(0.0, 1.0), 4.0, h)
+    }
+    /// 按得到的范围，比看见的宽
+    pub fn zone(&self) -> R { R::new(self.x - 5.0, self.top, 14.0, self.bot - self.top) }
+    /// 在 y 处按下：抓住滑块的哪里；按在滑块外面时抓正中，滑块会直接过来
+    pub fn grab(&self, y: f32) -> f32 { let t = self.thumb(); if y >= t.y && y <= t.y + t.h { y - t.y } else { t.h / 2.0 } }
+    /// 抓着 grab 处拖到 y 时滚到哪
+    pub fn to(&self, y: f32, grab: f32) -> f32 {
+        let room = self.bot - self.top - 6.0 - self.thumb().h;
+        if room <= 0.0 { return self.at; }
+        ((y - grab - self.top) / room).clamp(0.0, 1.0) * self.max
+    }
+}
+fn scrollbar(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: Rail) {
+    if r.max <= 0.0 { return; }
+    let (t, hot) = (r.thumb(), p.grip.is_some() || p.apps_drag.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
+    if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, g.fg2()); }
+    // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的应用
+    hits.push((r.zone(), Act::None));
+    geo.rail = Some(r);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrollbar_follows_the_mouse() {
+        let r = Rail { x: 700.0, top: 60.0, bot: 460.0, at: 300.0, max: 600.0 };
+        let t = r.thumb();
+        // 按住不动时不滚；拖过头停在两端
+        let k = r.grab(t.y + 10.0);
+        assert!((r.to(t.y + 10.0, k) - 300.0).abs() < 0.01);
+        assert_eq!((r.to(-500.0, k), r.to(5000.0, k)), (0.0, 600.0));
+        // 滑块跟着鼠标走同样的距离
+        let b = Rail { at: r.to(t.y + 60.0, k), ..r };
+        assert!((b.thumb().y - t.y - 50.0).abs() < 0.01);
+        // 按在滑块外面：滑块中间过来
+        let y = 100.0;
+        let b = Rail { at: r.to(y, r.grab(y)), ..r };
+        assert!((b.thumb().y + b.thumb().h / 2.0 - y).abs() < 0.01 || b.at == 0.0);
+        // 内容特别多时滑块仍按得住，两端都到得了
+        let l = Rail { at: 90000.0, max: 90000.0, ..r };
+        assert!(l.thumb().h == 28.0 && l.thumb().y + l.thumb().h <= l.bot);
+    }
     fn it(n: &str, id: &str, p: &str, a: &str) -> Item { Item::new(n, id, p, a) }
 
     #[test]
@@ -2276,7 +2320,7 @@ mod tests {
                 NavItem { x: 60.0, y_top: 126.0, y_bot: 216.0, act: Act::App(c.target.clone()) },
             ],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         let drag_a = AppsDragKind::Item { group: "G1".into(), item: a.clone(), rows: false, ic: 48.0, size: (100.0, 90.0) };
         // 落在自己原来位置两侧视为无变化
@@ -2307,7 +2351,7 @@ mod tests {
             cells: vec![],
             nav: vec![],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         let drag_g3 = AppsDragKind::Group { name: "G3".into() };
         assert!(matches!(compute_apps_drop(&drag_g3, (60.0, 106.0), &side_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: true, .. }));
@@ -2326,7 +2370,7 @@ mod tests {
             cells: vec![],
             nav: vec![],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         assert!(matches!(compute_apps_drop(&drag_g1, (320.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 2, sidebar: false, .. }));
         assert!(matches!(compute_apps_drop(&drag_g3, (40.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: false, .. }));

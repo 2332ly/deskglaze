@@ -68,6 +68,8 @@ pub struct Bar {
     pub sweep: tray::Sweep,
     /// 前台窗口最大化时的变色方式与颜色
     pub over: Option<(u8, u32)>,
+    /// 这块屏上最大化着的窗口，不管是不是在前台；0 没有，或者没开「后面有最大化的窗口时也算」
+    pub back: isize,
     /// 实际文字颜色：0 跟随主题 1 浅色 2 深色
     pub ink: u8,
     minute: u16,
@@ -97,7 +99,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, back: 0, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -600,7 +602,7 @@ impl App {
                             if list { continue; }
                             let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
                             if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
-                            else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true); }
+                            else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true, it.wins.len()); }
                         }
                         D::Win(i, hw) => {
                             let it = self.dock.items[*i].of(*hw);
@@ -616,7 +618,7 @@ impl App {
                             }
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
-                            else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
+                            else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true, 1); }
                         }
                         D::Ime => {
                             let n = c.bar_icon + 1.0;
@@ -985,7 +987,9 @@ impl App {
             } else if btn == 0 && !i.exe.is_empty() {
                 match self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(&i.exe)).map(|w| w.hwnd) {
                     Some(h) => self.win_show(h),
-                    None => tasks::launch(&if i.aumid.contains('!') { format!("shell:AppsFolder\\{}", i.aumid) } else { i.exe.clone() }, ""),
+                    None if i.aumid.contains('!') => tasks::launch(&format!("shell:AppsFolder\\{}", i.aumid), ""),
+                    // 有的托盘程序只管图标，界面是另一个程序，再启动它没有用，还可能被它的自我保护拒绝（火绒就是）
+                    None => tasks::open_tray_app(i.exe.clone()),
                 }
             }
             return;
@@ -1285,7 +1289,18 @@ fn gauge(g: &Gfx, q: R, t: &tray::Task, apart: Option<&mut Vec<R>>) {
     g.fill(R { x: b.x + b.w * at, w: b.w * k, ..b }, 1.3, match t.state { 4 => rgba(0xFF453A, 1.0), 8 => rgba(0xFFD60A, 1.0), _ => rgba(0x32D74B, 1.0) });
 }
 /// 运行指示。style：1 圆点 2 短线 3 长条 4 方块 5 无；wide 是长条的长度，side 为真时竖着画
-pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
+/// 几个点的中心相对正中的偏移：最多三个，只有圆点和方块才分开画
+fn spread(style: u8, wins: usize, many: bool) -> Vec<f32> {
+    let n = if many && matches!(style, 1 | 4) { wins.clamp(1, 3) } else { 1 };
+    (0..n).map(|i| (i as f32 - (n - 1) as f32 / 2.0) * 7.0).collect()
+}
+/// 运行指示。wins 是窗口个数
+#[allow(clippy::too_many_arguments)]
+pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool, wins: usize) {
+    for d in spread(style, wins, o.dot_many) { mark_one(g, o, style, if side { (x, y + d) } else { (x + d, y) }, wide, on, side, bar); }
+}
+#[allow(clippy::too_many_arguments)]
+fn mark_one(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
     let c = match (on, o.dot_accent || (bar && o.dot_style == 0)) { (true, true) => g.accent, (true, false) => g.fg(), _ => g.fg2() };
     let (w, h) = match style {
         1 => { let k = if on { 2.2 } else { 1.9 }; return g.circle(x, y, k, c); }
@@ -1324,6 +1339,14 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_dot_per_window() {
+        use super::spread;
+        assert_eq!((spread(1, 0, true), spread(1, 1, true), spread(1, 2, true)), (vec![0.0], vec![0.0], vec![-3.5, 3.5]));
+        // 最多三个；短线、长条和关掉时只有一个
+        assert_eq!((spread(4, 3, true), spread(1, 9, true)), (vec![-7.0, 0.0, 7.0], vec![-7.0, 0.0, 7.0]));
+        assert_eq!((spread(2, 5, true), spread(3, 5, true), spread(1, 5, false)), (vec![0.0], vec![0.0], vec![0.0]));
+    }
     use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]

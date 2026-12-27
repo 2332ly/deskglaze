@@ -490,6 +490,30 @@ pub(crate) fn members_in(z: &[u8], max: usize, count: usize, text: impl Fn(&[u8]
     }
     Some(v)
 }
+/// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
+fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
+    let (mut z, mut dir) = (vec![], vec![]);
+    for (n, how, size, crc, d) in v {
+        let mut h = vec![20, 0, 0, 8];
+        h.extend(how.to_le_bytes());
+        h.extend([0; 4]);
+        for x in [*crc, d.len() as u32, *size] { h.extend(x.to_le_bytes()); }
+        h.extend((n.len() as u32).to_le_bytes());
+        dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
+        dir.extend([0; 10]);
+        dir.extend((z.len() as u32).to_le_bytes());
+        dir.extend(n.bytes());
+        z.extend(b"PK\x03\x04".iter().chain(&h).copied().chain(n.bytes()).chain(d.iter().copied()));
+    }
+    let (at, n) = (z.len() as u32, v.len() as u16);
+    z.extend(&dir);
+    z.extend(b"PK\x05\x06\0\0\0\0");
+    for x in [n, n] { z.extend(x.to_le_bytes()); }
+    z.extend((dir.len() as u32).to_le_bytes().into_iter().chain(at.to_le_bytes()).chain([0, 0]));
+    z
+}
+/// 不压缩的压缩包
+pub(crate) fn stored(v: &[(&str, &[u8])]) -> Vec<u8> { zip(&v.iter().map(|(n, b)| (*n, 0, b.len() as u32, crc32(b), *b)).collect::<Vec<_>>()) }
 pub(crate) fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
 
 struct Bits<'a> { s: &'a [u8], i: usize, b: u32, n: u32 }
@@ -820,30 +844,6 @@ pub mod tests {
         assert!(origin(e).is_none() && origin(&side(e, "new")).is_none());
     }
 
-    /// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
-    fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
-        let (mut z, mut dir) = (vec![], vec![]);
-        for (n, how, size, crc, d) in v {
-            let mut h = vec![20, 0, 0, 8];
-            h.extend(how.to_le_bytes());
-            h.extend([0; 4]);
-            for x in [*crc, d.len() as u32, *size] { h.extend(x.to_le_bytes()); }
-            h.extend((n.len() as u32).to_le_bytes());
-            dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
-            dir.extend([0; 10]);
-            dir.extend((z.len() as u32).to_le_bytes());
-            dir.extend(n.bytes());
-            z.extend(b"PK\x03\x04".iter().chain(&h).copied().chain(n.bytes()).chain(d.iter().copied()));
-        }
-        let (at, n) = (z.len() as u32, v.len() as u16);
-        z.extend(&dir);
-        z.extend(b"PK\x05\x06\0\0\0\0");
-        for x in [n, n] { z.extend(x.to_le_bytes()); }
-        z.extend((dir.len() as u32).to_le_bytes().into_iter().chain(at.to_le_bytes()).chain([0, 0]));
-        z
-    }
-    /// 不压缩的压缩包
-    pub fn stored(v: &[(&str, &[u8])]) -> Vec<u8> { zip(&v.iter().map(|(n, b)| (*n, 0, b.len() as u32, crc32(b), *b)).collect::<Vec<_>>()) }
     fn pe() -> Vec<u8> { let mut b = b"MZ".to_vec(); b.resize(60, 0); b.extend(64u32.to_le_bytes()); b.extend(b"PE\0\0"); b.extend(ARCH.1); b.extend(b"rest"); b }
     #[test]
     fn package() {

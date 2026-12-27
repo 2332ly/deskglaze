@@ -491,7 +491,7 @@ mod tests {
     fn package_matches_the_list() {
         let f = vec![file("main.js", "1"), file("plugin.ini", "name=a")];
         let e = entry("1.0.0", &f);
-        let zip = |v: &Files| crate::update::tests::stored(&v.iter().map(|(n, b)| (n.as_str(), &b[..])).collect::<Vec<_>>());
+        let zip = |v: &Files| crate::update::stored(&v.iter().map(|(n, b)| (n.as_str(), &b[..])).collect::<Vec<_>>());
         assert_eq!(open(&zip(&f), &e.files).map(|v| v.len()), Some(2));
         for v in [vec![f[0].clone()], vec![f[0].clone(), f[1].clone(), file("x.js", "")], vec![f[0].clone(), f[0].clone()], vec![f[0].clone(), file("plugin.ini", "name=b")], vec![f[0].clone(), file("a/plugin.ini", "name=a")]] { assert!(open(&zip(&v), &e.files).is_none()); }
     }

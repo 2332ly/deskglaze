@@ -869,6 +869,7 @@ impl App {
             r.pick(t!("set.icon.look"), "icon_look", &[t!("set.icon.original"), t!("set.mono"), t!("set.icon.accent"), t!("set.icon.soft")]);
             r.pick(t!("set.dot"), "dot_style", &[t!("set.dot.default"), t!("set.dot.dot"), t!("set.dot.dash"), t!("set.dot.bar"), t!("set.dot.square"), t!("set.none")]);
             r.flip(t!("set.dot.accent"), "dot_accent");
+            r.switch(t!("set.dot.many"), t!("set.dot.many.sub"), self.cfg.dot_many, Act::Toggle("dot_many"));
             return;
         }
         r.head(t!("set.dock.material"));
@@ -1072,6 +1073,7 @@ impl App {
             if self.cfg.bar_style != 0 { r.slide(t!("set.tint"), "bar_alpha", pc); }
             r.pick(t!("set.ink"), "bar_ink", &[t!("set.auto"), t!("set.light"), t!("set.dark")]);
             r.pick(t!("set.bar.max"), "bar_max", &[t!("set.bar.max.same"), t!("set.bar.max.darker"), t!("set.bar.max.window"), t!("set.black")]);
+            if self.cfg.bar_max != 0 { r.switch(t!("set.bar.max.any"), t!("set.bar.max.any.sub"), self.cfg.bar_max_any, Act::Toggle("bar_max_any")); }
             r.note(t!("set.ink.note"));
             r.head(t!("set.shape"));
             r.flip(t!("set.bold"), "bar_bold");
@@ -1099,6 +1101,7 @@ impl App {
             r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
             r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
+            r.flip(t!("set.week_sun"), "week_sun");
             r.note(t!("set.time.pills"));
             r.note(t!("set.time.note"));
             return;
@@ -1411,6 +1414,11 @@ impl App {
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();
         r.btns(vec![(t!("set.config.edit"), fg, Act::Launch("notepad.exe".into(), format!("\"{ini}\""))), (t!("set.reload"), fg, Act::Reload)]);
+        r.btns(vec![(t!("set.backup.save"), fg, Act::Backup(true)), (t!("set.backup.load"), fg, Act::Backup(false))]);
+        r.note(t!("set.backup.note"));
+        r.note(t!("set.backup.care"));
+        let last = crate::backup::LAST.lock().unwrap().clone();
+        if !last.is_empty() { r.note(&last); }
         r.btns(vec![(t!("menu.quit"), red, Act::Quit)]);
         r.note(&t!("set.ram", crate::plugin::private_bytes() >> 20));
     }

@@ -58,7 +58,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -256,6 +256,8 @@ pub struct Popup {
     pub apps_drag: Option<crate::launcher::AppsDrag>,
     /// Esc 取消拖拽后，吞掉对应的一次左键抬起，避免误触发点击
     pub apps_drag_cancel: bool,
+    /// 正拖着应用面板的滚动条：抓在滑块的哪里
+    pub grip: Option<f32>,
     /// Win11 文件夹分组模式下当前展开的分组浮层及其滚动偏移与上限
     pub folder: Option<String>,
     pub folder_scroll: f32,
@@ -311,7 +313,7 @@ impl Popup {
             || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
     }
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     /// 打开、关闭动画还没走完（含级联子菜单）
     pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
@@ -1549,6 +1551,15 @@ impl App {
         let Some(p) = (if toast { self.toast.as_mut() } else if self.is_pop(h) { self.pop.as_mut() } else { None }) else { return };
         let m = p.surf.to_logical(x, y);
         if p.pull.is_some() { p.mouse = m; return self.pull_move(x, y); }
+        if let Some(k) = p.grip.filter(|_| !toast) {
+            let rail = self.apps_geo.borrow().rail;
+            // 鼠标偏到旁边也当作还在滚动条上，免得经过的应用亮起来
+            p.mouse = (rail.map_or(m.0, |r| r.x), m.1);
+            let to = rail.map(|r| r.to(m.1, k));
+            let folder = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
+            if let (Some(to), Some(p)) = (to, &mut self.pop) { if folder { p.folder_scroll = to.min(p.folder_max); } else { p.scroll = to.min(p.max); } }
+            return self.draw_pop();
+        }
         if !toast && matches!(p.kind, Kind::Apps) && p.apps_drag.is_some() {
             p.mouse = m;
             let mut active = false;
@@ -1647,7 +1658,7 @@ impl App {
             if let Some(p) = &mut self.toast { p.mouse = (-1.0, -1.0); }
             self.timer(T_TOAST, 2500);
         } else if self.is_pop(h) {
-            if self.pop.as_ref().is_some_and(|p| p.apps_drag.as_ref().is_some_and(|d| d.on)) { return; }
+            if self.pop.as_ref().is_some_and(|p| p.grip.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on)) { return; }
             crate::settings::edge(h, None);
             self.untimer(T_APPS_TIP);
             if self.menu_sub_hwnd == h { self.cancel_menu_sub(); }
@@ -1677,6 +1688,13 @@ impl App {
                 clear_tip = true;
                 p.tip_key.clear();
                 p.tip_ready = false;
+                let rail = self.apps_geo.borrow().rail.filter(|r| b == 0 && self.sub.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
+                if let Some(r) = rail {
+                    p.grip = Some(r.grab(p.mouse.1));
+                    unsafe { SetCapture(p.surf.hwnd); }
+                    self.untimer(T_APPS_TIP);
+                    return self.on_move(h, x, y);
+                }
             }
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
                 if b == 0 && self.cfg.tray_drag && self.at.is_none() && matches!(p.kind, Kind::Tray) && p.tab == 0 {
@@ -1760,6 +1778,10 @@ impl App {
         if let Some(q) = p.pull.take() {
             unsafe { let _ = ReleaseCapture(); }
             if q.on { return self.pull_drop(&q.key, x, y); }
+        }
+        if !toast && p.grip.is_some() {
+            if b == 0 { self.grip_drop(); }
+            return;
         }
         if !toast && b == 0 {
             if let Some(d) = p.apps_drag.take() {
@@ -2431,6 +2453,16 @@ impl App {
                 });
             }
             Act::ClearIcon(k) => self.set_icon(&k, String::new()),
+            Act::Backup(save) => {
+                let (ui, c) = (self.ctl.0 as isize, self.cfg.clone());
+                std::thread::spawn(move || {
+                    let key = if save { crate::backup::save(c).then_some(crate::backup::DONE) } else { crate::backup::load().map(|ok| if ok { crate::backup::LOADED } else { crate::backup::DONE }) };
+                    let Some(key) = key else { return };
+                    PICKED.lock().unwrap().push((key.into(), String::new()));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+                return;
+            }
             Act::Lock => sys::lock(),
             Act::Sleep => sys::sleep(),
             Act::Hibernate => sys::hibernate(),
@@ -2987,6 +3019,13 @@ impl App {
             }
         }
         self.draw_pop();
+    }
+    /// 放开滚动条；返回刚才是不是正拖着
+    pub fn grip_drop(&mut self) -> bool {
+        if self.pop.as_mut().and_then(|p| p.grip.take()).is_none() { return false; }
+        unsafe { let _ = ReleaseCapture(); }
+        self.draw_pop();
+        true
     }
     pub fn apps_drag_cancel(&mut self, suppress_up: bool) -> bool {
         let hit = self.pop.as_mut().is_some_and(|p| {

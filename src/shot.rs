@@ -103,6 +103,44 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            // 拖应用面板的滚动条，v 是面板样式；日志里是按下前、拖到底、拖回顶时滚到哪
+            "rail" => {
+                with(|a| { a.cfg.apps_view = v.parse().unwrap_or(0); a.cfg.apps_tab = 2; a.open_by_code(3); });
+                pump(2500);
+                if v == "3" { with(|a| a.run(popup::Act::Tab(1))); pump(300); }
+                let mut at = None;
+                with(|a| at = a.apps_geo.borrow().rail.zip(a.pop.as_ref().map(|p| (p.surf.hwnd.0 as isize, a.scale))));
+                let Some((r, (h, k))) = at else { say(format!("样式 {v}：没有滚动条")); with(|a| a.close_pop()); continue };
+                let now = || { let mut o = (0.0, 0.0, false); with(|a| if let Some(p) = &a.pop { o = (p.scroll, p.max, p.grip.is_some()) }); o };
+                let (x, t) = (((r.x + 2.0) * k) as i32, r.thumb());
+                let y = |y: f32| (y * k) as i32;
+                let was = now();
+                emit(Ev::Move(h, x, y(t.y + 8.0))); emit(Ev::Down(h, 0, x, y(t.y + 8.0))); pump(50);
+                let held = now();
+                emit(Ev::Move(h, x - 200, y((r.top + r.bot) / 2.0))); pump(50);
+                let mid = now();
+                save(&format!("rail{v}"));
+                emit(Ev::Move(h, x, y(r.bot + 300.0))); pump(50);
+                let end = now();
+                emit(Ev::Move(h, x, y(r.top - 300.0))); pump(50);
+                let top = now();
+                emit(Ev::Up(h, 0, x, y(r.top + 4.0))); pump(100);
+                emit(Ev::Move(h, x, y(r.bot))); pump(50);
+                say(format!("样式 {v}：按下前 {was:?} 按住 {held:?} 中间 {mid:?} 到底 {end:?} 到顶 {top:?} 松开后再动 {:?}", now()));
+                with(|a| a.close_pop());
+                pump(300);
+            }
+            // 给 Dock 上的应用安排 1、2、3、5 个窗口，看运行指示画几个点
+            "dots" => {
+                with(|a| {
+                    a.cfg.dot_style = v.parse().unwrap_or(0);
+                    let mut n = [1usize, 2, 3, 5].into_iter().cycle();
+                    for i in a.dock.items.iter_mut().filter(|i| i.k == dock::K::App) { i.wins = (0..n.next().unwrap_or(1)).map(|k| 900000 + k as isize).collect(); }
+                    a.dock.dirty = true;
+                });
+                with(|a| a.tick());
+                save(&format!("dots{v}"));
+            }
             // 应用列表：打开耗时、图标到达期间界面线程最长卡顿
             "apps" => for n in 1..=2 {
                 let t = Instant::now();

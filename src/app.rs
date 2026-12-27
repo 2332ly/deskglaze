@@ -1304,6 +1304,8 @@ impl App {
             let r = rect(self.fg);
             let n = (self.fg, unsafe { IsZoomed(tasks::hw(self.fg)) }.as_bool(), [r.left, r.top, r.right, r.bottom]);
             if n != self.fit { self.fit = n; self.over(); }
+            // 后面的窗口最大化、还原、最小化，前台窗口都没变，要单独看
+            if self.cfg.bar_max_any && self.back_max() != self.bar.back { self.over_one(); }
         }
         if self.cfg.bar_dodge() {
             let b = self.bar_area();
@@ -1341,12 +1343,22 @@ impl App {
         self.any_win(|h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
     }
 
+    /// 这块屏上最大化着的窗口，不管是不是在前台；0 没有
+    fn back_max(&self) -> isize {
+        self.wins.iter().map(|w| w.hwnd).find(|&h| {
+            let w = tasks::hw(h);
+            let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
+            big && view::mon_of(h) == self.mon && tasks::cloaked(w) == 0
+        }).unwrap_or(0)
+    }
+
     /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色
     fn over(&mut self) { self.each(|a| a.over_one()); }
     fn over_one(&mut self) {
         let k = self.cfg.bar_max;
         let mut n = None;
         let f = if k != 0 { self.front() } else { 0 };
+        self.bar.back = if k != 0 && self.cfg.bar_max_any { self.back_max() } else { 0 };
         // 点了桌面、打开了开始菜单：看它们后面的窗口，否则没有最大化的窗口顶栏也会变色
         let f = if f != 0 && view::is_shell(&tasks::class_of(tasks::hw(f))) { self.recent() } else { f };
         if self.cfg.bar_on() && !self.full && f != 0 {
@@ -1361,6 +1373,14 @@ impl App {
                 let c = if k == 2 { crate::wall::row(s.left, if low { r.bottom.min(edge) - 4 } else { r.top.max(edge) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
                 n = Some((k, c));
             }
+        }
+        // 前台是普通窗口，后面还有最大化的
+        if n.is_none() && self.bar.back != 0 && self.cfg.bar_on() && !self.full {
+            let (s, mut r) = (self.screen, RECT::default());
+            unsafe { let _ = GetWindowRect(tasks::hw(self.bar.back), &mut r); }
+            let bh = (self.cfg.bar_total() * self.scale).round() as i32;
+            let c = if k == 2 { crate::wall::row(s.left, if self.cfg.low() { r.bottom.min(s.bottom - bh) - 4 } else { r.top.max(s.top + bh) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
+            n = Some((k, c));
         }
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
     }
@@ -1812,7 +1832,7 @@ impl App {
                     return self.finish_prefs();
                 }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
-                else if self.is_pop(h) && self.apps_drag_cancel(false) {}
+                else if self.is_pop(h) && (self.grip_drop() || self.apps_drag_cancel(false)) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
@@ -2206,7 +2226,7 @@ impl App {
             NOTE_HELPER => { admin::keys_again(); fx::helper_back(); self.draw_prefs(); }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
-                for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
+                for (k, f) in v { if k == crate::backup::LOADED { self.reload(); self.draw_prefs(); } else if k == crate::backup::DONE { self.draw_prefs(); } else if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
             }
             _ => {}
         }
