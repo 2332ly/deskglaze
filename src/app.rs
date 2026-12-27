@@ -117,8 +117,8 @@ pub struct Icons {
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
-    /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
-    stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
+    stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
     apps_tile: std::cell::Cell<bool>,
 }
@@ -236,14 +236,16 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| s.1);
-        let t = known.unwrap_or_else(|| {
+        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
+        let (t, max_dim) = known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
+            let max_dim = png_max_dim(file);
             let mut s = self.stamp.borrow_mut();
             if s.len() > 256 { s.clear(); }
-            s.insert(file.into(), (Instant::now(), t));
-            t
+            s.insert(file.into(), (Instant::now(), t, max_dim));
+            (t, max_dim)
         });
+        let size = size.min(max_dim);
         self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
@@ -462,6 +464,19 @@ impl Drop for App {
         self.top.release();
         self.bot.release();
     }
+}
+
+/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048 桶里重复解码一份一模一样的 4MB 位图
+fn png_max_dim(file: &str) -> i32 {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(file) else { return 2048 };
+    let mut b = [0u8; 24];
+    if f.read_exact(&mut b).is_ok() && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 2048); }
+    }
+    2048
 }
 
 /// 把用不着的内存还给系统。打开一次应用面板要解开两百来个图标，关掉后这些内存已经释放，
@@ -2228,6 +2243,11 @@ impl App {
                     self.draw_prefs();
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
+                if dirty && !matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
+                    let live = self.live_pics();
+                    self.icons.drop_pics(self.prefs.is_some(), &live);
+                    self.timer(T_TRIM, 5000);
+                }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问

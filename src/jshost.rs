@@ -6,7 +6,7 @@ use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::context::EvalOptions;
 use rquickjs::{Array, CatchResultExt, Coerced, Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -63,6 +63,8 @@ const TIMERS: usize = 200;
 const SAYS: usize = 100;
 const SETS: usize = 64;
 const HINTS: usize = 32;
+const PEER_PUT: usize = 16 << 10;
+const PEERS: usize = 16;
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 const UI: usize = 3;
 
@@ -521,13 +523,34 @@ unsafe impl Allocator for Capped {
 // ---------- 一个插件 ----------
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
+#[derive(Clone, Debug, PartialEq)]
+struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool }
+type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
+type DirtyPeers = Rc<RefCell<Vec<String>>>;
+
+fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &str) -> String {
+    let mut keys: Vec<&String> = map.keys().filter(|k| k.as_str() != self_id && (filter_id.is_empty() || k.as_str() == filter_id)).collect();
+    keys.sort();
+    let mut items = Vec::new();
+    for pid in keys {
+        if let Some(list) = map.get(pid) {
+            for l in list.iter().filter(|l| l.w >= 1.0 && l.h >= 1.0) {
+                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit));
+            }
+        }
+    }
+    format!("[{}]", items.join(","))
+}
+
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
+    peer_layers: PeerMap, peers_dirty: DirtyPeers, want_peers: bool,
+    store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -729,11 +752,64 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
-    o.set("layer", Function::new(c.clone(), move |c: Ctx<'js>, name: String, v: String| -> rquickjs::Result<()> {
+    o.set("layer", Function::new(c.clone(), move |c: Ctx<'js>, name: String, v: String, meta: String| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
-        q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&cut(&name, 40))));
+        let short = cut(&name, 40);
+        q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&short)));
+        let mut moved = false;
+        {
+            let mut map = q.peer_layers.borrow_mut();
+            if meta.is_empty() {
+                if let Some(list) = map.get_mut(&q.id) {
+                    let before = list.len();
+                    list.retain(|l| l.name != short);
+                    moved = list.len() != before;
+                }
+            } else {
+                let mut it = meta.split(',');
+                let num = |s: Option<&str>, lo: f32, hi: f32| s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi));
+                let (nx, ny, nw, nh) = (num(it.next(), -20000.0, 20000.0), num(it.next(), -20000.0, 20000.0), num(it.next(), 0.0, 20000.0), num(it.next(), 0.0, 20000.0));
+                let nhit = it.next().and_then(|t| match t { "1" => Some(true), "0" => Some(false), _ => None });
+                let list = map.entry(q.id.clone()).or_default();
+                if let Some(item) = list.iter_mut().find(|l| l.name == short) {
+                    let prev = item.clone();
+                    if let Some(x) = nx { item.x = x; }
+                    if let Some(y) = ny { item.y = y; }
+                    if let Some(w) = nw { item.w = w; }
+                    if let Some(h) = nh { item.h = h; }
+                    if let Some(hit) = nhit { item.hit = hit; }
+                    moved = *item != prev;
+                } else if list.len() < 16 {
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true) });
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            let id = q.id.clone();
+            let mut dirty = q.peers_dirty.borrow_mut();
+            if !dirty.iter().any(|x| x == &id) { dirty.push(id); }
+        }
+        Ok(())
+    })?)?;
+    let q = s.clone();
+    o.set("peers", Function::new(c.clone(), move |c: Ctx<'js>, filter: String| -> rquickjs::Result<String> {
+        let q = q.borrow();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        let out = peers_json(&q.peer_layers.borrow(), &q.id, filter.trim());
+        Ok(out)
+    })?)?;
+    let q = s.clone();
+    o.set("wantPeers", Function::new(c.clone(), move || { q.borrow_mut().want_peers = true; })?)?;
+    let q = s.clone();
+    o.set("send", Function::new(c.clone(), move |c: Ctx<'js>, to: String, v: String| -> rquickjs::Result<()> {
+        let mut q = q.borrow_mut();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        if v.len() > PEER_PUT { return Err(oops(&c, &tr("消息内容超过 16 KB", "Message is larger than 16 KB"))); }
+        let target = cut(to.trim(), 40);
+        if !target.is_empty() && q.peers.len() < PEERS { q.peers.push((target, v)); }
         Ok(())
     })?)?;
     let q = s.clone();
@@ -884,13 +960,19 @@ const toBytes = x => x instanceof Uint8Array ? x : ArrayBuffer.isView(x) ? new U
 const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
-  layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
+  layer: (name, v) => {
+    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
+    n.layer(S(name), stringify(v ?? null), m);
+  },
+  peers: (id = '') => parse(n.peers(text(id))),
+  send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
   hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
+    if (name === 'peers') n.wantPeers();
     if (!on.has(name)) on.set(name, []);
     on.get(name).push(fn);
     return () => { on.set(name, on.get(name).filter(f => f !== fn)); };
@@ -985,7 +1067,7 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32 }
+struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1001,10 +1083,16 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0 }, rx))
+        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default() }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
-    fn unload(&mut self, id: &str) { self.list.retain(|p| p.s.borrow().id != id); }
+    fn unload(&mut self, id: &str) {
+        self.list.retain(|p| p.s.borrow().id != id);
+        if self.peer_layers.borrow_mut().remove(id).is_some() {
+            let mut d = self.peers_dirty.borrow_mut();
+            if !d.iter().any(|x| x == id) { d.push(id.into()); }
+        }
+    }
     fn line(&mut self, l: &str) {
         // (类型, 标识, 事件名, 事件内容或数据目录, 载入时的字段)
         let got = self.sort.with(|c| {
@@ -1023,7 +1111,7 @@ impl Host {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
-                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, ..Default::default() };
+                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
@@ -1044,10 +1132,40 @@ impl Host {
         }
         true
     }
-    /// 一轮的收尾：到期的定时器、联网、输出
+    /// 一轮的收尾：到期的定时器、同宿主图层插件联动消息、联网、输出
     fn settle(&mut self) {
         for p in &mut self.list {
             if p.due().is_some_and(|t| t <= Instant::now()) { p.tick(); }
+        }
+        for _ in 0..2 {
+            let mut batch: Vec<(String, String, String)> = Vec::new();
+            for p in &mut self.list {
+                let mut s = p.s.borrow_mut();
+                if p.strikes >= STRIKES || !s.may("layer") { s.peers.clear(); continue; }
+                let from = s.id.clone();
+                batch.extend(s.peers.drain(..).map(|(to, data)| (from.clone(), to, data)));
+            }
+            if batch.is_empty() { break; }
+            for (from, to, data) in batch {
+                let payload = format!("{{\"from\":{},\"data\":{data}}}", quote(&from));
+                for p in &mut self.list {
+                    if p.strikes >= STRIKES { continue; }
+                    let hit = { let s = p.s.borrow(); s.id != from && s.may("layer") && (to == "*" || to == s.id) };
+                    if hit { p.event("peer", &payload); }
+                }
+            }
+        }
+        let moved: Vec<String> = self.peers_dirty.borrow_mut().drain(..).collect();
+        if !moved.is_empty() {
+            let snap = self.peer_layers.borrow().clone();
+            for p in &mut self.list {
+                if p.strikes >= STRIKES { continue; }
+                let want = { let s = p.s.borrow(); (s.want_peers && s.may("layer") && moved.iter().any(|m| m != &s.id)).then(|| s.id.clone()) };
+                if let Some(id) = want { p.event("peers", &peers_json(&snap, &id, "")); }
+            }
+        }
+        for p in &mut self.list {
+            p.s.borrow_mut().peers.clear();
             if p.strikes >= STRIKES { p.s.borrow_mut().fail(&tr("连续超时，已停止这个插件", "Stopped after repeated timeouts")); }
             p.pump(&self.tx);
             p.flush(&mut self.out);
@@ -1526,5 +1644,30 @@ mod tests {
         th.join().unwrap();
         assert_eq!(got, "hello\r\n");
         assert_eq!(o, r#"{"t":"out","id":"a","sub":"5:true:true"}"#);
+    }
+    #[test]
+    fn peer_messages() {
+        let mut t = T::new("peer_messages");
+        t.load("a", "const log = []; desk.on('peer', ({ from, data }) => { log.push(from + ':' + data.t); desk.sub(log.join(',')); if (data.t === 'ping') desk.send(from, { t: 'pong' }); }); desk.on('act', e => { if (e.act === 'hi') desk.send('b', { t: 'hello' }); if (e.act === 'all') desk.send('*', { t: 'broadcast' }); if (e.act === 'loop') desk.send('b', { t: 'ping' }); });", "\"layer\"");
+        t.load("b", "const log = []; desk.on('peer', ({ from, data }) => { log.push(from + ':' + data.t); desk.sub(log.join(',')); if (data.t === 'hello') desk.send(from, { t: 'welcome' }); if (data.t === 'ping') desk.send(from, { t: 'ping' }); });", "\"layer\"");
+        t.load("c", "desk.on('peer', () => desk.sub('nope')); desk.on('act', () => desk.send('a', { t: 'bad' }));", "");
+        // 定向请求与同轮回复
+        let o = t.act("a", "hi");
+        assert!(o.contains(r#""id":"b","sub":"a:hello""#) && o.contains(r#""id":"a","sub":"b:welcome""#), "{o}");
+        // 广播只发给其他带 layer 权限的插件，不回显给自己也不发给无 layer 权限的 c
+        let o = t.act("a", "all");
+        assert!(o.contains(r#""id":"b","sub":"a:hello,a:broadcast""#) && !o.contains(r#""id":"a""#) && !o.contains(r#""id":"c""#), "{o}");
+        // 无 layer 权限调用 desk.send 被拒绝
+        assert!(t.act("c", "x").contains("permissions=layer"));
+        // 互相无限回显在 2 轮上限内安全收敛
+        let o = t.act("a", "loop");
+        assert!(o.contains(r#""id":"b""#) && o.contains(r#""id":"a""#) && !o.contains("\"error\""), "{o}");
+        // 同宿主图层快照：订阅 peers 的插件可实时感知其他插件图层位移与移除，未订阅者零唤醒
+        t.load("a", "desk.on('act', e => { if (e.act === 'put') desk.layer('pet0', { x: 100, y: 200, w: 80, h: 70, hit: true }); if (e.act === 'mv') desk.layer('pet0', { x: 145 }); if (e.act === 'del') desk.layer('pet0', null); });", "\"layer\"");
+        t.load("b", "desk.on('peers', list => desk.sub('p:' + list.map(l => `${l.id}/${l.name}@${l.x},${l.y},${l.w}`).join('|'))); desk.on('act', () => desk.sub('q:' + desk.peers('a').length));", "\"layer\"");
+        assert!(t.act("a", "put").contains(r#""id":"b","sub":"p:a/pet0@100,200,80""#));
+        assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
+        assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
+        assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
     }
 }
