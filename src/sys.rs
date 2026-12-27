@@ -409,6 +409,12 @@ pub struct Media { pub title: String, pub artist: String, pub playing: bool }
 fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
 }
+/// 系统当前媒体会话是否属于这个窗口的应用：发全局媒体键兜底前确认，避免误控别的播放器
+pub fn current_media_for(exe: &str, aumid: &str) -> bool {
+    let Some(s) = session() else { return false };
+    let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+    crate::popup::media_win_matches(&app, exe, aumid) || crate::tasks::aumid_exe(&app).is_some_and(|p| p.eq_ignore_ascii_case(exe))
+}
 pub fn media() -> Option<Media> {
     let s = crate::media::session().or_else(session)?;
     let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;

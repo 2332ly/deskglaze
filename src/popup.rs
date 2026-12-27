@@ -622,7 +622,7 @@ impl App {
             self.used = crate::launcher::used();
         }
         let quiet = kind.quiet();
-        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { crate::media::want_preview(false, self.ctl); return };
+        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { crate::media::want_preview(matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })), self.ctl); return };
         let h = surf.hwnd;
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
