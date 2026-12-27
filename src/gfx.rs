@@ -795,6 +795,43 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
+
+pub fn transient(class: &str) -> bool {
+    crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+}
+
+pub(crate) fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn intercepts(area: RECT, r: RECT, ex: u32) -> bool {
+    ex & WS_EX_TRANSPARENT.0 == 0 && overlaps(area, r)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coverage { Clear, Covered, SkipRaise }
+
+/// 无关窗口不占用遮挡判断的预算。窗口链在遍历中可能改变，另设硬上限。
+fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: impl Fn(T) -> Option<RECT>,
+    temporary: impl Fn(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
+    let mut checked = 0;
+    let mut covered = false;
+    for _ in 0..1024 {
+        let window = match windows.next() {
+            Some(Ok(h)) => h,
+            Some(Err(e)) if e.code() != S_OK => return Coverage::SkipRaise,
+            _ => return if covered { Coverage::Covered } else { Coverage::Clear },
+        };
+        let Some(r) = relevant(window) else { continue };
+        // 只有指定的遮挡能触发恢复，但所有相交的临时窗口都要避让。
+        if checked == 48 || temporary(window) { return Coverage::SkipRaise; }
+        covered |= counts(window, r);
+        checked += 1;
+    }
+    Coverage::SkipRaise
+}
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -829,11 +866,66 @@ impl Surface {
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
             if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
+    }
+    pub fn bounds(&self) -> RECT {
+        let POINT { x, y } = self.pos();
+        RECT { left: x, top: y, right: x + self.w, bottom: y + self.h }
+    }
+    /// 几何不变时不重画。只有首次显示才会改变 Z 序，调用方据此恢复弹层。
+    pub fn show_sensor(&mut self, g: &Gfx, q: (i32, i32, i32, i32)) -> bool {
+        let shown = self.shown.get();
+        if q.2 <= 0 || q.3 <= 0 {
+            if shown { self.show(false); }
+            return false;
+        }
+        if shown && (self.x, self.y, self.w, self.h) == q { return false; }
+        self.place(q.0, q.1, q.2, q.3);
+        let r = R::new(0.0, 0.0, q.2 as f32 / self.scale, q.3 as f32 / self.scale);
+        self.draw(g, |g| g.fill(r, 0.0, rgba(0, 0.02)));
+        !shown && self.shown.get()
+    }
+    pub(crate) fn coverage(&self, area: RECT, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        if !self.shown.get() { return Coverage::SkipRaise; }
+        if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Coverage::SkipRaise; }
+        let mut cur = self.hwnd;
+        let windows = std::iter::from_fn(|| unsafe {
+            // GetWindow 返回 NULL 时，只有错误码仍为零才是正常到顶。
+            SetLastError(WIN32_ERROR(0));
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(h) if !h.0.is_null() => { cur = h; Some(Ok(h)) }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        });
+        scan_above(windows, |p| unsafe {
+            let mut r = RECT::default();
+            (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
+                && intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
+                && crate::tasks::cloaked(p) == 0).then_some(r)
+        }, |p| transient(&crate::tasks::class_of(p)), counts)
+    }
+    /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
+    pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
+        self.coverage(area, |h, _| !ignore(h)) == Coverage::Covered
+    }
+    /// 目标当前范围上方存在临时系统界面或无法确认安全时，应避让本次提顶。
+    pub fn blocked_by_transient(&self) -> bool {
+        self.coverage(self.bounds(), |_, _| true) == Coverage::SkipRaise
+    }
+    /// 每个恢复目标独立避让系统菜单和输入法，按含动画偏移的实际窗口范围判断。
+    pub fn raise_unless_transient(&self) -> bool {
+        if self.blocked_by_transient() { return false; }
+        self.raise();
+        true
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
@@ -1162,7 +1254,15 @@ impl Surface {
             let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
             if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
             let _ = ShowWindow(self.hwnd, cmd);
-            if on { self.raise(); }
+            if on {
+                if !self.top.get() {
+                    self.raise();
+                } else if !self.raise_unless_transient() {
+                    if let Some(g) = self.under() {
+                        let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
         }
     }
 
@@ -1357,6 +1457,71 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan<T: Copy>(windows: impl Iterator<Item = T>, relevant: impl Fn(T) -> bool, temporary: impl Fn(T) -> bool) -> Coverage {
+        scan_above(windows.map(Ok), |h| relevant(h).then(RECT::default), temporary, |_, _| true)
+    }
+
+    #[test]
+    fn interrupted_walk_vetoes_even_an_already_covered_target() {
+        let walk = |code| {
+            let end = Err(windows::core::Error::from_hresult(code));
+            scan_above([Ok(1), end].into_iter(), |_| Some(RECT::default()), |_| false, |_, _| true)
+        };
+        assert_eq!(walk(S_OK), Coverage::Covered);
+        assert_eq!(walk(ERROR_INVALID_WINDOW_HANDLE.to_hresult()), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn only_selected_windows_count_but_any_transient_vetoes() {
+        let check = |source, menu| scan_above([Ok(1), Ok(2)].into_iter(), |_| Some(RECT::default()),
+            |h| h == menu, |h, _| h == source);
+        assert_eq!(check(3, 0), Coverage::Clear);
+        assert_eq!(check(1, 0), Coverage::Covered);
+        assert_eq!(check(1, 2), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn remote_overlay_and_adjacent_windows_do_not_block_sensor() {
+        let screen = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let edge = RECT { left: -1200, top: 992, right: -720, bottom: 1000 };
+        assert!(!intercepts(edge, screen, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0));
+        assert!(intercepts(edge, screen, WS_EX_TOPMOST.0));
+        assert!(!intercepts(edge, RECT { bottom: 992, ..screen }, 0));
+        assert!(!intercepts(edge, RECT { left: -720, ..screen }, 0));
+        assert!(intercepts(edge, RECT { bottom: 993, ..screen }, 0));
+    }
+
+    #[test]
+    fn unrelated_windows_do_not_use_the_coverage_budget() {
+        assert_eq!(scan(0..200, |_| false, |_| unreachable!()), Coverage::Clear);
+        assert_eq!(scan(0..200, |i| i == 150, |_| false), Coverage::Covered);
+        // 第 48 个真正相交的窗口是菜单，不能在看到普通遮挡后提前提顶。
+        assert_eq!(scan(0..192, |i| i % 4 == 3, |i| i == 191), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn transient_priority_is_checked_per_target() {
+        let left = RECT { left: -800, top: 0, right: 0, bottom: 6 };
+        let right = RECT { left: 0, top: 0, right: 800, bottom: 6 };
+        let toolbar = RECT { left: -100, top: 0, right: 100, bottom: 40 };
+        let menu = RECT { left: 60, top: 0, right: 350, bottom: 300 };
+        let above = [(toolbar, "RemoteToolbar"), (menu, "#32768")];
+        let check = |area| scan(above.into_iter(), |(r, _)| intercepts(area, r, 0), |(_, class)| transient(class));
+        assert_eq!(check(left), Coverage::Covered);
+        assert_eq!(check(right), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn coverage_walk_is_bounded_even_if_window_order_cycles() {
+        let mut raw = 0;
+        let windows = std::iter::repeat(()).inspect(|_| raw += 1);
+        assert_eq!(scan(windows, |_| false, |_| unreachable!()), Coverage::SkipRaise);
+        assert_eq!(raw, 1024);
+        let checked = std::cell::Cell::new(0);
+        assert_eq!(scan(0..100, |_| true, |_| { checked.set(checked.get() + 1); false }), Coverage::SkipRaise);
+        assert_eq!(checked.get(), 48);
+    }
 
     #[test]
     fn laying() {

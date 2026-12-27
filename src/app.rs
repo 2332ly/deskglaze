@@ -68,6 +68,8 @@ pub const T_ALERT: usize = 36;
 pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
 pub const T_SAVE: usize = 42;
+/// 收起滚轮调音量时的音量条，见 osd.rs
+pub const T_OSD: usize = 43;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -109,7 +111,7 @@ pub struct Icons {
     cache: RefCell<Option<Cache>>,
     /// 已向子进程要过的
     asked: RefCell<HashSet<String>>,
-    /// 确认没有图标的
+    /// 确认没有图标的：应用面板的目标，或输入法图标的键
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
@@ -210,7 +212,7 @@ impl Icons {
         if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
-        self.none.borrow_mut().clear();
+        self.none.borrow_mut().retain(|k| k.starts_with(TIP));
         self.warming.set(false);
     }
     /// 应用面板的图标：内存 → 磁盘缓存 → 向子进程要
@@ -273,6 +275,8 @@ impl Icons {
         let _ = self.tx.send((key.into(), target.into(), win, size, false));
         None
     }
+    /// 读过了，确实没有；还在读的不算
+    pub fn missing(&self, key: &str) -> bool { self.none.borrow().contains(key) }
     /// 重新读取，读到之前仍显示原来的
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
         if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
@@ -284,6 +288,7 @@ impl Icons {
         for (k, p) in LOADED.lock().unwrap().drain(..) {
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
+            if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
         }
@@ -330,6 +335,7 @@ pub struct App {
     pub dock: Dock,
     pub pop: Option<Popup>,
     pub toast: Option<Popup>,
+    pending_overlays: RefCell<PendingOverlays>,
     pub audio: Option<sys::Audio>,
     pub top: AppBar,
     pub bot: AppBar,
@@ -380,6 +386,7 @@ pub struct App {
     /// 设置页各分组卡片的高度
     pub tall: RefCell<Vec<f32>>,
     pub island: Option<crate::island::Island>,
+    pub osd: Option<crate::gfx::Surface>,
     pub isle: crate::island::Isle,
     /// 换布局之前的配置，可以退回
     pub undo: Option<Config>,
@@ -508,6 +515,74 @@ fn save_retry(tries: &mut u8) -> Option<u32> {
     Some(ms)
 }
 
+fn can_raise_panel(kind: &Kind, view_full: bool) -> bool {
+    !view_full && !matches!(kind, Kind::Settings)
+}
+
+/// 新提顶的窗口，或定时检查时确实遮住感应条的窗口（后者只影响该屏）。
+pub(crate) struct Obstruction {
+    hwnd: HWND,
+    bounds: RECT,
+    monitor: Option<isize>,
+}
+
+impl Obstruction {
+    pub(crate) fn new(s: &Surface) -> Self {
+        Self { hwnd: s.hwnd, bounds: s.bounds(), monitor: None }
+    }
+
+    fn affects(&self, mon: isize, area: RECT) -> bool {
+        self.monitor.is_none_or(|m| m == mon) && overlaps(self.bounds, area)
+    }
+}
+
+/// (显示器，根窗口) -> 本次需要避开的遮挡窗口。每轮只留下仍显示、非全屏的根。
+type PendingOverlays = HashMap<(isize, isize), Vec<HWND>>;
+
+struct OverlayPass {
+    previous: PendingOverlays,
+    pending: PendingOverlays,
+    retry: bool,
+}
+
+impl OverlayPass {
+    fn should_raise(&mut self, key: (isize, isize), sources: impl Iterator<Item = HWND>,
+        check: impl FnOnce(&[HWND]) -> Coverage) -> bool {
+        let mut waiting = self.previous.remove(&key).unwrap_or_default();
+        // 插件等首次显示只处理自己的遮挡。旧请求留给下一次定时检查。
+        let mut targets = if self.retry { std::mem::take(&mut waiting) } else { Vec::new() };
+        for h in sources {
+            if !targets.contains(&h) { targets.push(h); }
+        }
+        if !targets.is_empty() {
+            match check(&targets) {
+                Coverage::Covered => return true,
+                Coverage::Clear => {}
+                Coverage::SkipRaise => {
+                    for h in targets {
+                        if waiting.len() == 48 { break; }
+                        if !waiting.contains(&h) { waiting.push(h); }
+                    }
+                }
+            }
+        }
+        if !waiting.is_empty() { self.pending.insert(key, waiting); }
+        false
+    }
+}
+
+fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
+    let mut result = Coverage::Clear;
+    for node in nodes {
+        match node {
+            Coverage::SkipRaise => return Coverage::SkipRaise,
+            Coverage::Covered => result = Coverage::Covered,
+            Coverage::Clear => {}
+        }
+    }
+    result
+}
+
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         let mut cfg = Config::load();
@@ -528,9 +603,10 @@ impl App {
         let mut a = App {
             icons: Icons::new(ctl), tasks: Tasks::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
+            pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -584,10 +660,10 @@ impl App {
         let on = self.shows("ime");
         let fg = tasks::hw(self.fg);
         let tip = if !on { None } else if ask { self.st.tip_at = Some((self.fg, sys::last_input().0, Instant::now())); sys::tip() } else { self.st.tip };
-        if tip != self.st.tip { self.st.tip = tip; self.st.tip_file = tip.map(|t| sys::tip_icon(&t)).unwrap_or_default(); }
+        if tip != self.st.tip { self.st.tip = tip; self.st.tip_file = tip.map(|t| (sys::tip_icon(&t), sys::tip_name(&t))).unwrap_or_default(); }
         let s = if on { sys::ime(fg) } else { String::new() };
-        let pic = if tip.is_some_and(|t| sys::tip_fits(&t, fg)) { self.st.tip_file.clone() } else { String::new() };
-        if s != self.st.ime || pic != self.st.ime_pic { self.st.ime = s; self.st.ime_pic = pic; self.draw_bars(); }
+        let (pic, name) = if tip.is_some_and(|t| sys::tip_fits(&t, fg)) { self.st.tip_file.clone() } else { Default::default() };
+        if s != self.st.ime || pic != self.st.ime_pic || name != self.st.ime_name { (self.st.ime, self.st.ime_pic, self.st.ime_name) = (s, pic, name); self.draw_bars(); }
     }
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
@@ -756,7 +832,7 @@ impl App {
                     q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
                     let fx = |v: f32| v - v.floor();
                     q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol));
-                    if !was { q.raise(); }
+                    if !was { q.raise_unless_transient(); }
                 }
                 // 小图层已经画好，岛上那份擦掉
                 if !was { self.island_draw(); }
@@ -955,11 +1031,13 @@ impl App {
     fn refresh(&mut self) {
         self.pending = false;
         let w = self.scan();
+        let mut fg_changed = false;
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
             let id = f.0 as isize;
             if self.fg != id {
                 self.fg = id;
+                fg_changed = true;
                 // 换了应用（Alt+Tab、弹出了新窗口）：不抢焦点的面板不会自己知道，这里替它收起
                 if !crate::quiet::fresh() { self.quiet_close(); }
                 if self.plugins.wants_window() { self.plugins.window(&tasks::title_of(f), &tasks::exe_of(taskbar::pid_of(f)).unwrap_or_default()); }
@@ -970,6 +1048,7 @@ impl App {
             self.flash.remove(&id);
         }
         self.check_full();
+        if fg_changed { self.heal_z_order(); }
         let ids = |v: &[Win]| v.iter().map(|w| (w.hwnd, w.key.clone(), w.mon, w.away)).collect::<Vec<_>>();
         let badges = |v: &[Win]| v.iter().map(|w| crate::dock::unread(&w.title)).collect::<Vec<_>>();
         let changed = ids(&w) != ids(&self.wins);
@@ -1303,7 +1382,11 @@ impl App {
     }
 
     /// 开着的各个面板
-    fn fades(&self) -> impl Iterator<Item = &Popup> { [&self.pop, &self.sub, &self.prefs, &self.toast].into_iter().chain(self.rest.iter().flat_map(|v| [&v.pop, &v.sub])).flatten() }
+    fn fades(&self) -> impl Iterator<Item = &Popup> {
+        [&self.pop, &self.sub, &self.prefs].into_iter()
+            .chain(self.rest.iter().flat_map(|v| [&v.pop, &v.sub]))
+            .chain([&self.toast]).flatten()
+    }
     /// 面板的打开、关闭动画按现在的设置来；打开或关闭面板之前调用
     pub fn pop_fx(&self) {
         let mut on = windows::core::BOOL(1);
@@ -1343,7 +1426,7 @@ impl App {
                     a.draw_bar();
                     if was != a.bar.hidden() {
                         // 岛融在顶栏里时，顶栏收起后要换回自己的底色
-                        if !a.away() { a.eq = None; a.isle_top(); a.island_draw(); }
+                        if !a.away() { a.eq = None; a.island_draw(); }
                         a.plug_tick();
                     }
                 });
@@ -1465,11 +1548,19 @@ impl App {
             Ev::FullScreen => self.dirty(),
             Ev::TaskbarState => self.timer(T_RESERVE, 500),
             Ev::Timer(T_BUSY) => self.busy_draw(),
-            // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问
-            Ev::Timer(T_TIPS) => if self.shows("ime") && !self.all_full() && self.fg != 0 {
-                let (at, ago) = sys::last_input();
-                if self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000)) { self.ime_poll(true); }
-            },
+            // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问；
+            // 顺带复用该 250ms 节拍在有近期输入时补检边缘感应条（覆盖拖拽松手与远程绝对定位跳变）
+            Ev::Timer(T_TIPS) => {
+                if !self.all_full() {
+                    let (at, ago) = sys::last_input();
+                    if self.shows("ime") && self.fg != 0
+                        && self.st.tip_at.is_none_or(|t| t.1 != at && (ago >= 200 || t.2.elapsed().as_millis() >= 1000))
+                    {
+                        self.ime_poll(true);
+                    }
+                    self.edge_poll(ago);
+                }
+            }
             Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh(); }
             Ev::Timer(T_CLOCK) => {
@@ -1489,6 +1580,7 @@ impl App {
             }
             Ev::Timer(T_IME) => {
                 self.check_full();
+                self.heal_z_order();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
                 fx::tend(&if on { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });
@@ -1545,6 +1637,7 @@ impl App {
                 self.each(|a| a.leave_check());
             }
             Ev::Timer(T_STAY) => self.stay_check(),
+            Ev::Timer(T_OSD) => { self.untimer(T_OSD); self.osd = None; }
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
@@ -1634,7 +1727,7 @@ impl App {
                 if self.layer_wheel(h, d) { return; }
                 if h == self.bar.surf.hwnd.0 as isize {
                     match self.cfg.bar_wheel {
-                        0 => if let (Some(a), Some((v, _))) = (&self.audio, self.st.vol) { a.set(v + d as f32 / 120.0 * 0.02); },
+                        0 => self.wheel_volume(d),
                         // 触控板会连发很多小滚动，攒够一格再切
                         1 => { self.wheel += d; if self.wheel.abs() >= 120 { let to = if self.wheel > 0 { VK_LEFT } else { VK_RIGHT }; self.wheel = 0; tasks::keys(&[VK_LWIN, VK_CONTROL, to]); } }
                         _ => {}
@@ -1675,7 +1768,8 @@ impl App {
 
     /// 鼠标离开一会儿了：收回 Dock 的放大、顶栏和窗口预览
     fn leave_check(&mut self) {
-        let over_dock = self.dock.cursor_over() || self.dock.cursor_at().is_some();
+        let dock_pt = self.dock.cursor_on_dock();
+        let over_dock = dock_pt.is_some();
         let over_bar = self.bar.cursor_over();
         if !over_dock && !over_bar {
             self.dock.hover_mute = None;
@@ -1686,12 +1780,21 @@ impl App {
         if self.bar.mouse && !over_bar {
             self.bar.mouse = false;
             self.bar.dirty = true;
-        } else if self.bar.mouse && over_bar && self.cfg.bar_autohide && self.bar.hover.is_none() {
+        } else if self.bar.mouse && over_bar && self.cfg.bar_autohide {
             self.timer(T_LEAVE, 220);
         }
         if self.dock.mouse.is_some() && self.dock.drag.is_none() {
             // 底板和屏幕边缘之间的空隙是透明的，鼠标从那里离开时没有消息，要自己接着看
-            if !over_dock { self.dock_left(); } else if self.cfg.autohide { self.timer(T_LEAVE, 220); }
+            if let Some(now) = dock_pt {
+                // 光标停在原处等待 Dock 滑上来时，同步一次真实坐标以校准放大中心和图标命中
+                if self.dock.mouse != Some(now) {
+                    self.dock.mouse = Some(now);
+                    self.dock.dirty = true;
+                }
+                if self.cfg.autohide { self.timer(T_LEAVE, 220); }
+            } else {
+                self.dock_left();
+            }
         }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
         let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
@@ -1769,7 +1872,153 @@ impl App {
             self.dock.sensor = d.sensor;
         }
     }
-    pub fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }
+    /// at_view 换入副屏时主位保存在 rest[at]，横幅、岛和插件图层不随视图交换。
+    fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
+
+    pub fn isle_top(&self) {
+        if self.home_full() { return; }
+        let Some(i) = &self.island else { return };
+        if i.surf.raise_unless_transient() {
+            if let Some(q) = &self.eq2 { q.raise(); }
+        }
+    }
+
+    // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
+    // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
+    fn is_own_overlay(&self, h: HWND) -> bool {
+        self.is_isle(h.0 as isize) || self.fades().any(|p| p.has_hwnd(h.0 as isize))
+    }
+
+    fn sensors(&self) -> impl Iterator<Item = (isize, &Surface)> {
+        std::iter::once((self.mon, self.full, &self.dock, &self.bar))
+            .chain(self.rest.iter().map(|v| (v.mon, v.full, &v.dock, &v.bar)))
+            .filter(|(_, full, _, _)| !full)
+            .flat_map(|(mon, _, d, b)| [(mon, &d.sensor), (mon, &b.sensor)])
+            .filter(|(_, s)| s.shown.get())
+    }
+
+    /// 相交只用于筛选。必须在目标上方重新找到原遮挡，整条菜单都安全才从父到子提顶。
+    fn raise_overlays(&self, affected: &[Obstruction], retry: bool) {
+        if affected.is_empty() && (!retry || self.pending_overlays.borrow().is_empty()) { return; }
+        let mut pass = OverlayPass { previous: self.pending_overlays.take(), pending: HashMap::new(), retry };
+        let mut recover = |mon, chain: &[&Surface]| {
+            let key = (mon, chain[0].hwnd.0 as isize);
+            let sources = affected.iter().filter(|w| chain.iter().any(|s| w.affects(mon, s.bounds()))).map(|w| w.hwnd);
+            let raise = pass.should_raise(key, sources, |targets| {
+                chain_coverage(chain.iter().map(|s| s.coverage(s.bounds(), |h, _| targets.contains(&h))))
+            });
+            if raise { for s in chain { s.raise(); } }
+            raise
+        };
+        let home_full = self.home_full();
+        let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
+        if let Some(i) = self.island.as_ref().filter(|i| !home_full && i.surf.shown.get()) {
+            if recover(home, &[&i.surf]) {
+                if let Some(q) = &self.eq2 { q.raise(); }
+            }
+        }
+        let roots = std::iter::once((self.mon, self.full, [&self.pop, &self.sub]))
+            .chain(self.rest.iter().map(|v| (v.mon, v.full, [&v.pop, &v.sub])))
+            .chain(std::iter::once((home, home_full, [&self.toast, &self.prefs])))
+            .flat_map(|(mon, full, ps)| ps.into_iter().flatten().map(move |p| (mon, full, p)));
+        for (mon, full, root) in roots {
+            if !root.surf.shown.get() || !can_raise_panel(&root.kind, full) { continue; }
+            let chain: Vec<_> = std::iter::successors(Some(root), |p| p.child.as_deref())
+                .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, full)).map(|p| &p.surf).collect();
+            recover(mon, &chain);
+        }
+        self.pending_overlays.replace(pass.pending);
+    }
+
+    pub(crate) fn sensor_shown(&self, sensor: &Surface) {
+        self.raise_overlays(&[Obstruction::new(sensor)], false);
+    }
+
+    pub(crate) fn raise_sensors(&self, mut raised: Vec<Obstruction>) {
+        if raised.is_empty() { return; }
+        self.repair_sensors(&mut raised);
+        self.raise_overlays(&raised, false);
+    }
+
+    /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
+    pub(crate) fn raise_view_chrome(&self, chrome: &Surface) {
+        let mut raised = vec![Obstruction::new(chrome)];
+        if !self.home_full() { self.raise_top_layers(chrome, &mut raised); }
+        self.raise_sensors(raised);
+    }
+
+    /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
+    fn heal_z_order(&self) {
+        let mut affected = Vec::new();
+        self.repair_sensors(&mut affected);
+        self.raise_overlays(&affected, true);
+    }
+
+    /// 首次显示只修复被新窗口盖住的感应条。定时检查还记录同屏可能同时遮住弹层的工具条。
+    fn repair_sensors(&self, affected: &mut Vec<Obstruction>) {
+        if !crate::dock::live_cursor() { return; }
+        let sources = affected.len();
+        for (mon, s) in self.sensors() {
+            let area = s.bounds();
+            if sources != 0 && !affected[..sources].iter().any(|w| w.affects(mon, area)) { continue; }
+            let before = affected.len();
+            let coverage = s.coverage(area, |h, bounds| {
+                if sources != 0 { return affected[..sources].iter().any(|w| w.hwnd == h); }
+                if self.is_own_overlay(h) || self.sensors().any(|(_, q)| q.hwnd == h) { return false; }
+                if !affected.iter().any(|w| w.hwnd == h && w.monitor == Some(mon)) {
+                    affected.push(Obstruction { hwnd: h, bounds, monitor: Some(mon) });
+                }
+                true
+            });
+            if coverage != Coverage::Covered { affected.truncate(before); continue; }
+            s.raise();
+            affected.push(Obstruction::new(s));
+        }
+    }
+
+    /// 移动、触屏按下和轮询共用同一个入口。mouse 在首帧前就置位，迟到的消息不能重复提顶。
+    pub fn wake_dock_from_sensor(&mut self, x: i32, y: i32) {
+        if self.full || !self.cfg.dock_on() || !self.cfg.autohide || self.dock.duck
+            || !self.dock.sensor.shown.get() || self.dock.mouse.is_some() { return; }
+        let d = &mut self.dock;
+        d.mouse = Some(d.pt(d.sensor.x + x - d.surf.x, d.sensor.y + y - d.surf.y));
+        d.dirty = true;
+        if crate::dock::live_cursor() {
+            fx::warm();
+            if self.dock.surf.covered_by(self.dock_area(), |p| taskbar::pid_of(p) == std::process::id()) {
+                self.dock.surf.raise();
+                self.raise_view_chrome(&self.dock.surf);
+            }
+        }
+        self.timer(T_LEAVE, 450);
+    }
+
+    pub fn wake_bar_from_sensor(&mut self) {
+        if self.full || !self.cfg.bar_on() || !self.cfg.bar_autohide || !self.bar.sensor.shown.get() || self.bar.mouse { return; }
+        self.bar.mouse = true;
+        self.bar.dirty = true;
+        self.timer(T_LEAVE, 450);
+    }
+
+    /// 拖拽松手或远程绝对定位后可能没有移动消息。先命中可见感应条，再检查实际接收输入的窗口。
+    fn edge_poll(&mut self, ago: u32) {
+        if ago > 600 || !crate::dock::live_cursor() || self.sensors().next().is_none() { return; }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() { return; }
+        let Some(id) = self.sensors().find(|(_, s)| in_rect(pt, s.bounds())).map(|(_, s)| s.hwnd.0 as isize) else { return };
+        if crate::dock::button_down() { return; }
+        let h = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+        let own_non_overlay = taskbar::pid_of(h) == std::process::id() && !self.is_own_overlay(h);
+        if h.0 as isize != id && !own_non_overlay { return; }
+        let to = self.view_of(id);
+        self.at_view(to, |a| {
+            if id == a.dock.sensor.hwnd.0 as isize {
+                a.wake_dock_from_sensor(pt.x - a.dock.sensor.x, pt.y - a.dock.sensor.y);
+            } else if id == a.bar.sensor.hwnd.0 as isize {
+                a.wake_bar_from_sensor();
+            }
+        });
+    }
 
     pub fn note(&mut self, n: usize) {
         match n {
@@ -2017,6 +2266,71 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::{can_raise_panel, chain_coverage, transient, Kind, Obstruction, OverlayPass};
+    use crate::gfx::Coverage;
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn obstruction_scope_respects_monitor_and_overlap() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let scoped = Obstruction { hwnd: HWND(1 as _), bounds: r(0, 0, 200, 200), monitor: Some(1) };
+        let global = Obstruction { hwnd: HWND(2 as _), bounds: r(0, 0, 200, 200), monitor: None };
+        assert!(scoped.affects(1, r(100, 100, 300, 300)));
+        assert!(!scoped.affects(2, r(100, 100, 300, 300)));
+        assert!(!scoped.affects(1, r(200, 0, 400, 200)));
+        assert!(global.affects(2, r(100, 100, 300, 300)));
+        assert!(!global.affects(2, r(200, 0, 400, 200)));
+    }
+
+    #[test]
+    fn deferred_overlay_retries_until_transient_clears_or_target_vanishes() {
+        let (toolbar, sensor) = (HWND(10 as _), HWND(20 as _));
+        let key = (1, 100);
+        // 1. 定时恢复命中工具条，但级联子菜单上方有输入法，跳过并记住工具条。
+        let mut p1 = OverlayPass { previous: HashMap::new(), pending: HashMap::new(), retry: true };
+        assert!(!p1.should_raise(key, [toolbar].into_iter(), |_| chain_coverage([Coverage::Covered, Coverage::SkipRaise].into_iter())));
+        assert_eq!(p1.pending.get(&key), Some(&vec![toolbar]));
+        // 2. 另一屏新显示感应条（retry=false，且无交集源）：不提前检查也不丢弃待重试记录。
+        let mut p2 = OverlayPass { previous: p1.pending, pending: HashMap::new(), retry: false };
+        assert!(!p2.should_raise(key, std::iter::empty(), |_| unreachable!()));
+        assert_eq!(p2.pending.get(&key), Some(&vec![toolbar]));
+        // 3. 输入法关闭后定时重试：工具条仍在上方且全链安全，提顶并清除记录。
+        let mut p3 = OverlayPass { previous: p2.pending.clone(), pending: HashMap::new(), retry: true };
+        assert!(p3.should_raise(key, std::iter::empty(), |targets| {
+            assert_eq!(targets, &[toolbar]);
+            chain_coverage([Coverage::Covered, Coverage::Clear].into_iter())
+        }));
+        assert!(!p3.pending.contains_key(&key));
+        // 4. 若原遮挡已消失（Clear），定时重试不提顶并清除记录。
+        let mut p4 = OverlayPass { previous: p2.pending, pending: HashMap::new(), retry: true };
+        assert!(!p4.should_raise(key, std::iter::empty(), |_| Coverage::Clear));
+        assert!(p4.pending.is_empty());
+        // 5. 同屏新源与旧待重试均被瞬态拦截时去重保留。
+        let mut p5 = OverlayPass { previous: HashMap::from([(key, vec![toolbar])]), pending: HashMap::new(), retry: true };
+        assert!(!p5.should_raise(key, [toolbar, sensor].into_iter(), |_| Coverage::SkipRaise));
+        assert_eq!(p5.pending.get(&key), Some(&vec![toolbar, sensor]));
+    }
+
+    #[test]
+    fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
+        let toast = Kind::Toast(crate::notify::Note { id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
+        assert!(!can_raise_panel(&toast, true));
+        assert!(can_raise_panel(&toast, false));
+        assert!(can_raise_panel(&Kind::Menu(vec![]), false));
+        assert!(!can_raise_panel(&Kind::Menu(vec![]), true));
+        assert!(!can_raise_panel(&Kind::Settings, false));
+    }
+
+    #[test]
+    fn menus_and_ime_are_exempt_from_edge_repair() {
+        for class in ["#32768", "MSCTFIME UI", "IME", "Xaml_WindowedPopupClass", "Windows.UI.Core.CoreWindow"] {
+            assert!(transient(class));
+        }
+        assert!(!transient("tooltips_class32"));
+        assert!(!transient("RemoteToolbar"));
+    }
+
     #[test]
     fn save_retries_are_bounded() {
         let mut tries = 0;
