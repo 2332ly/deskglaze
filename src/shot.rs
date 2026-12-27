@@ -466,6 +466,16 @@ pub fn run() {
                 with(|a| { a.open_prefs(); say(format!("重新打开后在取: {}", store::SHOP.lock().unwrap().loading)); });
                 storewait(30);
             }
+            // 后台看一次插件目录：有更新时弹横幅，点了进商店
+            "plugnote" => {
+                with(|a| { a.cfg.update = true; a.cfg.own_toasts = true; a.update_tick(); });
+                pump(300);
+                storewait(30);
+                pump(400);
+                with(|a| { say(format!("插件提醒: 横幅={:?}", a.toast.as_ref().map(|p| format!("{:?}", p.kind)))); if let Some(p) = &a.toast { p.surf.save(&out.join("plugnote.bmp")); } });
+                with(|a| { a.update_open(update::NOTE_PLUGS); say(format!("点了之后: 页={:?}", a.prefs.as_ref().and_then(|p| p.page.clone()))); });
+                storewait(30);
+            }
             "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
             "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
             "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }

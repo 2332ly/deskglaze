@@ -37,8 +37,12 @@ pub const NOTE_GET: u32 = u32::MAX;
 pub const NOTE_SEE: u32 = u32::MAX - 1;
 /// 管理员助手是旧版本。MAX - 2 是插件的提醒（notify::PLUG）
 pub const NOTE_HELP: u32 = u32::MAX - 3;
+/// 装着的插件有更新
+pub const NOTE_PLUGS: u32 = u32::MAX - 4;
+/// 多久在后台看一次插件目录（秒）
+const PLUGS_EVERY: u64 = 6 * 3600;
 /// 是不是我们自己的横幅
-pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP) }
+pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS) }
 /// 助手的提醒：每天最多一次，同一个助手版本一共提醒几天
 const HELP_DAYS: u32 = 3;
 /// 这个版本自带的其他文件。磁盘上的与它一字不差（主人没改过）才会随更新替换
@@ -167,6 +171,11 @@ fn last() -> u64 { recall("last").and_then(|v| v.parse().ok()).unwrap_or(0) }
 fn mark(tag: &str, t: &SYSTEMTIME) -> String { format!("{tag} {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) }
 fn today(tag: &str) -> String { mark(tag, &unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }) }
 
+/// 有没有没提醒过的插件更新。old 是提醒过的，空格隔开；有新的才返回要记下的
+fn fresh<'a>(old: Option<&str>, now: impl Iterator<Item = &'a str>) -> Option<String> {
+    let (old, now): (Vec<&str>, Vec<&str>) = (old.unwrap_or("").split(' ').collect(), now.collect());
+    now.iter().any(|n| !old.contains(n)).then(|| now.join(" "))
+}
 /// 要不要提醒更新助手。old 是上次的记录「助手版本 已提醒天数 日期」，要提醒时返回新的记录
 fn nudge(old: Option<&str>, ver: &str, day: &str) -> Option<String> {
     let v: Vec<&str> = old.unwrap_or("").split(' ').collect();
@@ -626,6 +635,8 @@ impl App {
             u.err = t!("update.back", show(mine()));
             u.say = Some((u.err.clone(), t!("update.view").into()));
         } else if self.cfg.update { self.update_do(0, false); }
+        // 插件目录取回来后 NOTE_STORE 会再走一次 update_note
+        if self.cfg.update && dist::on(Role::Store) { self.store_list(false, PLUGS_EVERY); }
         self.update_note();
     }
     /// 0 检查 1 下载 2 安装；asked 是主人自己点的
@@ -654,7 +665,7 @@ impl App {
                 })
             }
         };
-        let Some(n) = found.or_else(|| self.helper_note()) else { return };
+        let Some(n) = found.or_else(|| self.helper_note()).or_else(|| self.plugs_note()) else { return };
         crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
         self.next_toast();
     }
@@ -664,6 +675,16 @@ impl App {
         keep("helper", &nudge(recall("helper").as_deref(), &crate::admin::ver(), today("").trim())?);
         Some((NOTE_HELP, t!("update.helper").into(), t!("update.helper.go").into()))
     }
+    /// 启用着的插件有更新：同一个更新只提醒一次。主人改过的不算
+    fn plugs_note(&self) -> Option<(u32, String, String)> {
+        if !self.cfg.update { return None; }
+        let s = store::SHOP.lock().unwrap();
+        if s.loading || s.look { return None; }
+        let new: Vec<(String, &str)> = s.list.iter().filter(|e| e.have == store::Have::Differs && !e.too_new() && self.plugins.list.iter().any(|p| p.on && p.id == e.id))
+            .filter_map(|e| Some((format!("{}:{}", e.id, e.pick.as_ref()?.pack.sha.get(..12)?), e.name.as_str()))).collect();
+        keep("plugs", &fresh(recall("plugs").as_deref(), new.iter().map(|n| n.0.as_str()))?);
+        Some((NOTE_PLUGS, t!("update.plugs", new.len()), t!("update.plugs.go", new.iter().map(|n| n.1).take(3).collect::<Vec<_>>().join(" · "))))
+    }
     /// 点了自己的横幅：打开设置里的「更新」，需要时开始下载；助手的直接去更新
     pub fn update_open(&mut self, id: u32) {
         self.close_pop();
@@ -672,6 +693,7 @@ impl App {
             return;
         }
         self.open_prefs();
+        if id == NOTE_PLUGS { return self.in_prefs(|a| a.setting(Act::PlugPage(store::PAGE.into()))); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }
@@ -701,6 +723,14 @@ pub mod tests {
         assert!(ver("0.10.0") > ver("0.9.9") && ver("1.0.0") > ver("0.99.99") && ver("0.1.0") == Some((0, 1, 0)));
         for s in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "1.2.3-beta", "+1.2.3", "1..3", "1.2.9999999"] { assert_eq!(ver(s), None, "{s}"); }
         assert!(mine() < (1000, 0, 0), "Cargo.toml 的版本号要能解析");
+    }
+    #[test]
+    fn plugin_updates_once() {
+        let f = |old, v: &[&str]| fresh(old, v.iter().copied());
+        assert_eq!((f(None, &[]), f(None, &["a:1"]), f(Some("a:1"), &["a:1"])), (None, Some("a:1".into()), None));
+        // 更新了其中一个，剩下的不再提醒；又有新版本才提醒
+        assert_eq!((f(Some("a:1 b:1"), &["b:1"]), f(Some("a:1 b:1"), &["a:2", "b:1"])), (None, Some("a:2 b:1".into())));
+        assert!(own_note(NOTE_PLUGS));
     }
     #[test]
     fn helper_nudge() {

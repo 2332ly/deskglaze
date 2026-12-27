@@ -355,6 +355,8 @@ pub struct Plugin {
     bar_icon_from_manifest: bool,
     /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
     pub wide: String,
+    /// 下载、上传最近有多长
+    nets: [Room; 2],
     menu: Vec<Line>,
     next: Option<Instant>,
     /// 含 {left:…} 的原文；没有倒计时就是空的。bar、ui 里放的是算好的
@@ -719,6 +721,20 @@ struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, ne
 /// 一块网卡上次的采样：(标识, 收到, 发出) 和算出的速度
 struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
+/// 网速留多宽：按最近实际的长短，不按最大的留，免得右边空一大截。变长立刻加宽，半分钟都用不到才收窄
+#[derive(Clone, Default)]
+struct Room { now: usize, next: usize, at: Option<Instant> }
+impl Room {
+    const KINDS: [&str; 5] = ["88K/s", "888K/s", "8.8M/s", "88.8M/s", "888M/s"];
+    fn fit(&mut self, b: f64, t: Instant) -> &'static str {
+        let k = match b { b if b >= 99.95e6 => 4, b if b >= 9.95e6 => 3, b if b >= 999.5e3 => 2, b if b >= 99.5e3 => 1, _ => 0 };
+        if k >= self.now { *self = Room { now: k, next: 0, at: Some(t) }; } else {
+            self.next = self.next.max(k);
+            if self.at.is_none_or(|a| t.duration_since(a) >= Duration::from_secs(30)) { *self = Room { now: self.next, next: 0, at: Some(t) }; }
+        }
+        Self::KINDS[self.now]
+    }
+}
 fn speed(b: f64) -> String {
     // 满 100M 不要小数，免得又变长
     match b { b if b >= 99.95e6 => format!("{:.0}M/s", b / 1e6), b if b >= 999.5e3 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
@@ -783,10 +799,10 @@ impl Sampler {
         })
     }
     /// 把会跳动的数字换成最长的样子；没有这样的数字就是空的
-    fn widest(t: &str, total: impl FnOnce() -> String) -> String {
-        const V: [(&str, &str); 5] = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", "88.8M/s"), ("{up}", "88.8M/s")];
-        if !t.contains("{mem_used}") && !V.iter().any(|v| t.contains(v.0)) { return String::new(); }
-        let o = V.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
+    fn widest(t: &str, net: [&str; 2], total: impl FnOnce() -> String) -> String {
+        let long = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", net[0]), ("{up}", net[1])];
+        if !t.contains("{mem_used}") && !long.iter().any(|v| t.contains(v.0)) { return String::new(); }
+        let o = long.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
         if o.contains("{mem_used}") { o.replace("{mem_used}", &total()) } else { o }
     }
     fn expand(&mut self, t: &str, nic: &str) -> String {
@@ -1197,8 +1213,12 @@ impl Host {
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
                     b = Line { text: self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
-                    let w = Sampler::widest(&p.text, || self.s.var("mem_total", "").unwrap_or_default());
-                    p.wide = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    let r = if p.text.contains("{down}") || p.text.contains("{up}") { self.s.net(nic) } else { (0.0, 0.0) };
+                    let t = Instant::now();
+                    let net = [p.nets[0].fit(r.0, t), p.nets[1].fit(r.1, t)];
+                    let w = Sampler::widest(&p.text, net, || self.s.var("mem_total", "").unwrap_or_default());
+                    let w = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    if w != p.wide { p.wide = w; changed[p.place as usize] = true; }
                     if !p.value.is_empty() { b.value = self.s.expand(&p.value, nic).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
                     sub = self.s.expand(&p.sub_t, nic);
                 }
@@ -1335,6 +1355,17 @@ pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
 mod tests {
     use super::*;
     #[test]
+    fn net_room_follows_recent_speed() {
+        let (mut r, t) = (Room::default(), Instant::now());
+        let s = |n| t + Duration::from_secs(n);
+        assert_eq!((r.fit(2e3, s(0)), r.fit(120e3, s(1)), r.fit(12e6, s(2))), ("88K/s", "888K/s", "88.8M/s"));
+        // 降下来先不收，半分钟内最大的才是新的宽度
+        assert_eq!((r.fit(3e3, s(3)), r.fit(2e6, s(20)), r.fit(3e3, s(31))), ("88.8M/s", "88.8M/s", "88.8M/s"));
+        assert_eq!((r.fit(3e3, s(32)), r.fit(3e3, s(61)), r.fit(3e3, s(62))), ("8.8M/s", "8.8M/s", "88K/s"));
+        // 显示的不会比留的长
+        for b in [0.0, 9e3, 99.4e3, 99.6e3, 999.4e3, 999.6e3, 9.94e6, 9.96e6, 99.94e6, 99.96e6, 999e6] { let w = Room::default().fit(b, t); assert!(speed(b).len() <= w.len(), "{} {w}", speed(b)); }
+    }
+    #[test]
     fn two_rows() {
         let src = "text={@show}\nstack={@two}\nset=show | 显示 | choice 都要:↓{down}  ↑{up}; 仅下载:↓{down}\nset=two | 两行 | switch 1";
         let p = |v: &str| Plugin::parse("a", PathBuf::new(), src.into(), &[("a".into(), "two".into(), v.into())]);
@@ -1345,7 +1376,7 @@ mod tests {
     }
     #[test]
     fn numbers_keep_their_width() {
-        let w = |t: &str| Sampler::widest(t, || "31.9".into());
+        let w = |t: &str| Sampler::widest(t, ["88.8M/s"; 2], || "31.9".into());
         assert_eq!(w("↓{down}  ↑{up}"), "↓88.8M/s  ↑88.8M/s");
         assert_eq!(w("CPU {cpu}% {mem_used}/{mem_total}G"), "CPU 100% 31.9/{mem_total}G");
         // 歌名、时间、固定文字不预留

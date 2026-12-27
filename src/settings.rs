@@ -2058,7 +2058,7 @@ impl App {
         r.note(t!("set.store.note1"));
         r.note(t!("set.store.note2"));
     }
-    fn store_list(&self, force: bool, gap: u64) { crate::store::refresh(self.ctl.0 as isize, force, gap, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
+    pub fn store_list(&self, force: bool, gap: u64) { crate::store::refresh(self.ctl.0 as isize, force, gap, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
     /// 设置窗口重新露面时，要是正停在商店页，也自动取一次新的
     pub fn store_seen(&mut self, gap: u64) {
         if self.prefs_mut().is_some_and(|p| !p.min && p.page.as_deref() == Some(crate::store::PAGE)) { self.store_list(false, gap); }

@@ -334,8 +334,9 @@ impl App {
         let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
         let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, false), |(a, b)| { let s = small(f, c.bar_h); g.width(a, s, false).max(g.width(b, s, false)) });
-        // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-        let tw = if p.bar.text.is_empty() { 0.0 } else { (wide(&p.bar.text).max(if p.wide.is_empty() { 0.0 } else { wide(&p.wide) }) / 8.0).ceil() * 8.0 };
+        // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
+        let (now, room) = (wide(&p.bar.text), if p.wide.is_empty() { 0.0 } else { wide(&p.wide) });
+        let tw = if p.bar.text.is_empty() { 0.0 } else if now <= room { room.ceil() } else { (now / 8.0).ceil() * 8.0 };
         Some(Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) })
     }
     /// 不跟着「插件」模块走的：单独放在顶栏某处，或者代替了某个内置模块

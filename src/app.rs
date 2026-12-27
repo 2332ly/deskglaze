@@ -1849,7 +1849,7 @@ impl App {
             NOTE_PICS => self.draw_prefs(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件
-            NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); }
+            NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); self.update_note(); }
             NOTE_HOT => {
                 self.plug_reload(false);
                 for id in std::mem::take(&mut *crate::hot::CHANGED.lock().unwrap()) {
