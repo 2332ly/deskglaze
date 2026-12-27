@@ -1587,7 +1587,33 @@ impl App {
         r.end();
         for t in &state { r.note(t); }
         r.btns(btns.iter().map(|b| (b.0.as_str(), if b.1 { hot } else { fg }, b.2.clone())).collect());
-        for t in news { r.note(&format!("· {t}")); }
+        let Some((tag, news)) = news else { return };
+        r.head(t!("update.news"));
+        if r.log.is_some() { return; }
+        // 说明可能很长，折好的行留着，宽度、字体变了才重新折
+        type Laid = (String, Vec<(crate::news::Kind, bool, String)>);
+        thread_local!(static LAID: std::cell::RefCell<Laid> = Default::default());
+        use crate::news::Kind::*;
+        let w = r.w - 52.0;
+        let key = format!("{tag} {} {w} {}", news.len(), r.g.width("更新 Notes 0", 12.5, false));
+        LAID.with_borrow_mut(|c| {
+            if c.0 != key {
+                let v = news.iter().flat_map(|(k, t)| {
+                    let (size, w) = match k { Head => (13.0, w * 0.94), Sub => (12.5, w * 0.94), Item => (12.5, w - 14.0), Text => (12.5, w) };
+                    crate::panel::wrap(r.g, t, size, w, usize::MAX).into_iter().enumerate().map(|(i, l)| (*k, i == 0, l)).collect::<Vec<_>>()
+                }).collect();
+                *c = (key, v);
+            }
+            let x = r.cx + 26.0;
+            for (i, (k, first, t)) in c.1.iter().enumerate() {
+                let (size, bold, dx, gap) = match k { Head => (13.0, true, 0.0, 12.0), Sub => (12.5, true, 0.0, 6.0), Item => (12.5, false, 14.0, 2.0), Text => (12.5, false, 0.0, 4.0) };
+                if *first && i > 0 { r.y += gap; }
+                if *first && *k == Item { r.g.text("·", R::new(x + 2.0, r.y, 10.0, 19.0), size, true, Al::L, r.g.fg2()); }
+                r.g.text(t, R::new(x + dx, r.y, w - dx, 19.0), size, bold, Al::L, if *k == Text { r.g.fg2() } else { fg });
+                r.y += 19.0;
+            }
+        });
+        r.y += 12.0;
     }
 
     /// 圆形头像；还没下载到时是名字的第一个字，底色按名字定

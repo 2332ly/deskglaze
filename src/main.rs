@@ -41,6 +41,7 @@ mod media;
 mod migrate;
 mod monitor;
 mod ncm;
+mod news;
 mod panel;
 mod people;
 mod notify;

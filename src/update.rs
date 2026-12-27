@@ -50,7 +50,7 @@ const KNOWN: [(&str, &[u8]); 2] = [("LICENSE", include_bytes!("../LICENSE")), ("
 
 type Ver = (u32, u32, u32);
 #[derive(Clone, Debug, PartialEq)]
-pub struct Rel { ver: Ver, tag: String, /** (大小, SHA-256)；没有可信的校验值时为空，不能自动安装 */ file: Option<(usize, String)>, news: Vec<String> }
+pub struct Rel { ver: Ver, tag: String, /** (大小, SHA-256)；没有可信的校验值时为空，不能自动安装 */ file: Option<(usize, String)>, news: Vec<crate::news::Line> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage { Idle, Check, Load, Ready, Swap }
 pub struct Up { rel: Option<Rel>, stage: Stage, err: String, /** 结果来自加速站，不一定准 */ far: bool, /** 现在这个版本有问题，已被撤下 */ bad: bool, /** 等着弹的横幅 (标题, 内容) */ say: Option<(String, String)> }
@@ -90,16 +90,14 @@ fn parse(s: &str, sure: bool) -> Option<Rel> {
         (1.0..=MAX_ZIP as f64).contains(&size).then_some((size as usize, sha))
     };
     let file = if sure { find() } else { None };
-    // 说明里的前几行，只在可信时显示
-    let news = if sure { text(&j, "body").unwrap_or_default() } else { String::new() };
-    let news = news.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '*').replace("**", "").replace('`', "")).filter(|l| !l.is_empty());
-    let news = news.take(5).map(|l| if l.chars().count() > 42 { l.chars().take(41).chain(['…']).collect() } else { l }).collect();
+    // 说明只在可信时显示
+    let news = if sure { crate::news::parse(&text(&j, "body").unwrap_or_default()) } else { vec![] };
     Some(Rel { ver, tag, file, news })
 }
 
 /// 签名清单的内层数据
 #[derive(Clone, Debug, serde::Deserialize)]
-pub struct AppDoc { version: String, tag: String, notes: Vec<String>, assets: Assets, revoked: Vec<String> }
+pub struct AppDoc { version: String, tag: String, notes: Vec<String>, /** 完整的发布说明；0.2.4 及以前的清单里没有 */ #[serde(default)] body: String, assets: Assets, revoked: Vec<String> }
 #[derive(Clone, Debug, serde::Deserialize)]
 struct Assets { x64: Asset, arm64: Asset }
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -116,7 +114,9 @@ impl AppDoc {
     /// 只有验过签的才走到这里。指着的版本被撤下时没有可装的
     fn rel(&self) -> Option<Rel> {
         let (ver, a) = (ver(&self.version)?, if ARCH.0 == "arm64" { &self.assets.arm64 } else { &self.assets.x64 });
-        (!self.bad(ver)).then(|| Rel { ver, tag: self.tag.clone(), file: Some((a.size, a.sha256.clone())), news: self.notes.iter().take(5).map(|n| n.chars().filter(|c| !c.is_control()).take(42).collect()).collect() })
+        // 没有完整说明时，用清单里那几行
+        let news = || if self.body.is_empty() { crate::news::parse(&self.notes.iter().map(|n| format!("- {n}\n")).collect::<String>()) } else { crate::news::parse(&self.body) };
+        (!self.bad(ver)).then(|| Rel { ver, tag: self.tag.clone(), file: Some((a.size, a.sha256.clone())), news: news() })
     }
 }
 
@@ -616,9 +616,11 @@ fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
 
 impl Up {
     /// 设置页里显示的 (状态, 按钮, 更新内容)；按钮为 (文字, 是否突出, 动作)
-    pub fn view(&self) -> (Vec<String>, Vec<(String, bool, Act)>, &[String]) {
+    pub fn view(&self) -> (Vec<String>, Vec<(String, bool, Act)>, Option<(&str, &[crate::news::Line])>) {
         let b = |t: &str, hot: bool, a: Act| (t.to_string(), hot, a);
         let web = |t: &str, hot: bool| b(t, hot, Act::Launch(page(self.rel.as_ref().map(|r| r.tag.as_str())), String::new()));
+        // 内容就显示在下面，按钮只用来打开网页
+        let more = || web(t!("update.page"), false);
         let src = b(t!("update.source"), false, Act::PlugPage(store::PAGE.into()));
         let me = t!("update.mine", show(mine()));
         let mut s = vec![];
@@ -631,15 +633,15 @@ impl Up {
                         s.push(if dist::on(Role::App) { t!("update.unsigned") } else { t!("update.nosha") }.into());
                         vec![web(t!("update.page"), true), b(t!("update.again"), false, Act::Update(0))]
                     }
-                    (_, Stage::Load) => vec![b(t!("update.loading"), false, Act::None), web(t!("update.news"), false)],
+                    (_, Stage::Load) => vec![b(t!("update.loading"), false, Act::None), more()],
                     (_, Stage::Ready) => {
                         s.push(t!("update.checked").into());
-                        let mut v = vec![b(t!("update.install"), true, Act::Update(2)), web(t!("update.news"), false)];
+                        let mut v = vec![b(t!("update.install"), true, Act::Update(2)), more()];
                         if !self.err.is_empty() { v.push(b(t!("update.reveal"), false, Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", zip_file().display())))); }
                         v
                     }
                     (_, Stage::Swap) => vec![b(t!("update.installing"), false, Act::None)],
-                    (Some(f), _) => vec![b(&t!("update.get", f.0.div_ceil(1024)), true, Act::Update(1)), web(t!("update.news"), false), src],
+                    (Some(f), _) => vec![b(&t!("update.get", f.0.div_ceil(1024)), true, Act::Update(1)), more(), src],
                 }
             }
             _ => {
@@ -654,7 +656,7 @@ impl Up {
         // 打不开 GitHub 时，国内也能手动下载
         let mut v: Vec<_> = v;
         if dist::on(Role::App) && !self.err.is_empty() { v.push(b(t!("update.page.cn"), false, Act::Launch(dist::page(Role::App), String::new()))); }
-        (s, v, self.rel.as_ref().map(|r| &r.news[..]).unwrap_or_default())
+        (s, v, self.rel.as_ref().filter(|r| !r.news.is_empty()).map(|r| (r.tag.as_str(), &r.news[..])))
     }
 }
 
@@ -760,7 +762,7 @@ impl App {
     pub fn update_state(&mut self, fake: Option<bool>) -> (bool, String) {
         if let Some(f) = fake {
             let mut u = UP.lock().unwrap();
-            u.rel = Some(Rel { ver: (9, 0, 0), tag: "v9.0.0".into(), file: f.then(|| (852768, "0".repeat(64))), news: vec!["灵动岛：显示更多内容".into()] });
+            u.rel = Some(Rel { ver: (9, 0, 0), tag: "v9.0.0".into(), file: f.then(|| (852768, "0".repeat(64))), news: crate::news::parse(&std::env::var("DESKGLAZE_NEWS").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or("- 灵动岛：显示更多内容".into())) });
         }
         let u = UP.lock().unwrap();
         (matches!(u.stage, Stage::Check | Stage::Load | Stage::Swap), format!("更新: {:?} {:?} 来自加速站={} 错误={:?} 横幅={:?}", u.stage, u.rel, u.far, u.err, self.toast.as_ref().map(|p| format!("{:?}", p.kind))))
@@ -816,7 +818,7 @@ pub mod tests {
     fn release() {
         let r = parse(&real("v0.2.0"), true).unwrap();
         assert_eq!((r.ver, r.tag.as_str(), r.file), ((0, 2, 0), "v0.2.0", Some((852768, SHA.to_string()))));
-        assert_eq!(r.news, ["灵动岛：更快", "\"digest\":\"sha256:x\""]);
+        assert_eq!(r.news.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["标题", "灵动岛：更快", "\"digest\":\"sha256:x\""]);
         // 不是直连取得的：只知道版本号
         let r = parse(&real("v0.2.0"), false).unwrap();
         assert!(r.file.is_none() && r.news.is_empty());
@@ -834,6 +836,8 @@ pub mod tests {
         let r = d.rel().unwrap();
         let want = if ARCH.0 == "x64" { &d.assets.x64 } else { &d.assets.arm64 };
         assert!(d.check() && r.tag == "v0.2.3" && r.file == Some((want.size, want.sha256.clone())) && r.news.len() == 2);
+        let r = doc(&|v| v["body"] = "## 新功能\n- 甲\n- 乙\n- 丙".into()).rel().unwrap();
+        assert_eq!((r.news.len(), r.news[0].1.as_str()), (4, "新功能"), "有完整说明时用它");
         // 撤下的不装；架构、标签、大小写错的整份不要
         assert!(doc(&|v| v["revoked"] = serde_json::json!(["0.2.3"])).rel().is_none());
         assert!(doc(&|v| v["revoked"] = serde_json::json!(["0.2.2"])).bad((0, 2, 2)));
