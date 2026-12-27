@@ -410,15 +410,23 @@ fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
 }
 pub fn media() -> Option<Media> {
-    let s = session()?;
+    let s = crate::media::session().or_else(session)?;
     let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     let m = Media { title: p.Title().unwrap_or_default().to_string(), artist: p.Artist().unwrap_or_default().to_string(), playing };
     (!m.title.is_empty()).then_some(m)
 }
+/// 发送系统媒体键：0 上一首 1 播放/暂停 2 下一首
+pub fn media_key(c: u8) {
+    let vk = match c { 0 => VK_MEDIA_PREV_TRACK, 1 => VK_MEDIA_PLAY_PAUSE, _ => VK_MEDIA_NEXT_TRACK };
+    let mk = |up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    unsafe { SendInput(&[mk(false), mk(true)], size_of::<INPUT>() as i32); }
+}
 pub fn media_cmd(c: u8) {
-    let Some(s) = session() else { return };
-    let _ = match c { 0 => s.TrySkipPreviousAsync(), 1 => s.TryTogglePlayPauseAsync(), _ => s.TrySkipNextAsync() }.and_then(|o| o.join());
+    // 部分播放器不响应 SMTC 的 Skip 接口，但系统媒体键（与键盘媒体键同通道）能正常切歌
+    if c != 1 { media_key(c); return; }
+    let Some(s) = crate::media::session().or_else(session) else { return };
+    let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
 }
 
 // ---------- 输入法 ----------

@@ -1,4 +1,4 @@
-//! 正在播放：订阅系统媒体会话事件，不轮询；没有插件用到时线程不启动。
+//! 正在播放：订阅系统媒体会话事件，不轮询；没有插件用到且窗口预览没打开时线程不启动。
 //! 歌词优先用播放器自己的：QQ 音乐读它本地的歌词缓存（qrc.rs），网易云按它日志里的歌曲编号取（ncm.rs，进度和时长也从那里来）；
 //! 其余的找本地 lyrics\歌手 - 歌名.lrc；插件写明 lyrics=online 时才联网查询（QQ 音乐、酷狗、lrclib.net）并缓存到本地。
 use crate::tasks::Pixels;
@@ -43,23 +43,41 @@ pub struct Now {
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
+static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
+/// 所有 SMTC 会话的快照，供窗口预览按应用各自匹配；只由后台媒体线程刷新
+struct Entry { s: Session, app: String, exe: Option<String>, playing: bool, cover: bool, skip: bool }
+static LIST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static UI: AtomicIsize = AtomicIsize::new(0);
 static LYRICS: AtomicBool = AtomicBool::new(false);
 static ONLINE: AtomicBool = AtomicBool::new(false);
+static PLUG_ON: AtomicBool = AtomicBool::new(false);
+static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
 enum Msg { Session, Props, State, /** 歌词查到了：(歌, 歌词) */ Lyric(String, Vec<(f64, String)>), Seek(f64), Stop }
 
-/// 按启用的插件决定是否工作
+/// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
-    UI.store(ui.0 as isize, Relaxed);
+    PLUG_ON.store(on, Relaxed);
     let more = (lyrics && !LYRICS.swap(lyrics, Relaxed)) | (online && !ONLINE.swap(online, Relaxed));
     LYRICS.store(lyrics, Relaxed);
     ONLINE.store(online, Relaxed);
+    sync(ui, more);
+}
+
+/// 窗口预览打开期间也要拿播放/暂停状态；和插件各自记需求，互不抢开关
+pub fn want_preview(on: bool, ui: HWND) {
+    PREVIEW_ON.store(on, Relaxed);
+    sync(ui, false);
+}
+
+fn sync(ui: HWND, more: bool) {
+    UI.store(ui.0 as isize, Relaxed);
+    let on = PLUG_ON.load(Relaxed) || PREVIEW_ON.load(Relaxed);
     let mut tx = TX.lock().unwrap();
     match (&*tx, on) {
-        (Some(t), false) => { let _ = t.send(Msg::Stop); *tx = None; *NOW.lock().unwrap() = None; }
+        (Some(t), false) => { let _ = t.send(Msg::Stop); *tx = None; *NOW.lock().unwrap() = None; *ACTIVE.lock().unwrap() = None; LIST.lock().unwrap().clear(); }
         (Some(t), true) if more => { let _ = t.send(Msg::Session); }
         (None, true) => {
             let (t, r) = channel();
@@ -85,6 +103,8 @@ pub fn fake(playing: bool) {
 }
 
 pub fn get<R>(f: impl FnOnce(&Now) -> R) -> Option<R> { NOW.lock().unwrap().as_ref().map(f) }
+/// 当前正在监听的媒体会话（可能是同应用里带封面的插件会话，而非系统默认会话）
+pub fn session() -> Option<Session> { ACTIVE.lock().unwrap().clone() }
 /// 跳到某处，k 为 0..1
 pub fn seek(k: f64) {
     // 先按新位置显示，播放器稍后上报的真实位置会再校正
@@ -132,12 +152,93 @@ impl Drop for Watch {
     }
 }
 
+/// 会话封面流非空；用于在同应用的多个 SMTC 会话之间挑带封面的那个
+fn has_cover(s: &Session) -> bool {
+    s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok())
+        .and_then(|p| p.Thumbnail().ok())
+        .and_then(|t| t.OpenReadAsync().ok()?.join().ok())
+        .and_then(|st| st.Size().ok())
+        .is_some_and(|n| n > 0)
+}
+
+/// 同一应用有多个 SMTC 会话时（例如播放器原生 + 插件各建一个），优先选有封面的；平分秋色才用系统当前会话
+pub fn pick_session(m: &Manager) -> Option<Session> {
+    let cur = m.GetCurrentSession().ok()?;
+    let cur_app = cur.SourceAppUserModelId().unwrap_or_default().to_string();
+    let score = |s: &Session| (if has_cover(s) { 2 } else { 0 }) + (if s.GetPlaybackInfo().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) { 1 } else { 0 });
+    let mut best = cur;
+    let mut best_sc = score(&best);
+    if let Ok(list) = m.GetSessions() {
+        for s in list {
+            let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+            if !cur_app.is_empty() && !app.eq_ignore_ascii_case(&cur_app) && !crate::island::same_app(&app, &cur_app, &cur_app) { continue; }
+            let sc = score(&s);
+            if sc > best_sc { best = s; best_sc = sc; }
+        }
+    }
+    Some(best)
+}
+
+fn entry_matches(e: &Entry, exe: &str, aumid: &str) -> bool {
+    crate::popup::media_win_matches(&e.app, exe, aumid) || e.exe.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(exe))
+}
+
+fn best_entry<'a>(list: &'a [Entry], exe: &str, aumid: &str) -> Option<&'a Entry> {
+    list.iter().filter(|e| entry_matches(e, exe, aumid)).max_by_key(|e| (if e.cover { 4 } else { 0 }) + (if e.playing { 2 } else { 0 }) + (if e.skip { 1 } else { 0 }))
+}
+
+/// 预览窗口所属应用是否有 SMTC 会话；有则返回其播放状态（不要求它是系统当前会话）
+pub fn for_win(exe: &str, aumid: &str) -> Option<bool> {
+    best_entry(&LIST.lock().unwrap(), exe, aumid).map(|e| e.playing)
+}
+
+/// 把命令发给这个窗口匹配到的最佳会话；该会话拒绝或不支持时再退回系统媒体键
+pub fn win_cmd(exe: &str, aumid: &str, c: u8) {
+    let s = best_entry(&LIST.lock().unwrap(), exe, aumid).map(|e| e.s.clone());
+    let Some(s) = s else { crate::sys::media_key(c); return };
+    let r = match c {
+        0 => s.TrySkipPreviousAsync(),
+        1 => s.TryTogglePlayPauseAsync(),
+        _ => s.TrySkipNextAsync(),
+    }.and_then(|o| o.join());
+    if r != Ok(true) { crate::sys::media_key(c); }
+}
+
+fn list_sig(v: &[Entry]) -> Vec<(String, bool, bool, bool)> { v.iter().map(|e| (e.app.clone(), e.playing, e.cover, e.skip)).collect() }
+
+/// full 时重读封面流；平时只刷播放状态和切歌支持标志（同步 COM 调用，不开封面流）
+fn refresh_list(m: &Manager, full: bool) -> bool {
+    let Ok(v) = m.GetSessions() else { return false };
+    let old = std::mem::take(&mut *LIST.lock().unwrap());
+    let was = list_sig(&old);
+    let mut next = Vec::with_capacity(v.Size().unwrap_or(0) as usize);
+    for i in 0..v.Size().unwrap_or(0) {
+        let Ok(s) = v.GetAt(i) else { continue };
+        let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+        let prev = old.get(i as usize).filter(|o| o.app == app);
+        let info = s.GetPlaybackInfo().ok();
+        let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        let skip = info.and_then(|i| i.Controls().ok()).is_some_and(|c| c.IsPreviousEnabled().unwrap_or(false) || c.IsNextEnabled().unwrap_or(false));
+        let cover = if full { has_cover(&s) } else { prev.map(|o| o.cover).unwrap_or_else(|| has_cover(&s)) };
+        let exe = prev.map(|o| o.exe.clone()).unwrap_or_else(|| {
+            if app.contains('\\') || app.to_lowercase().ends_with(".exe") { Some(app.clone()) } else { crate::tasks::aumid_exe(&app) }
+        });
+        next.push(Entry { s, app, exe, playing, cover, skip });
+    }
+    let now = list_sig(&next);
+    *LIST.lock().unwrap() = next;
+    was != now
+}
+
 fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let Some(m) = Manager::RequestAsync().ok().and_then(|o| o.join().ok()) else { return };
     let t = tx.clone();
     let token = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| { let _ = t.send(Msg::Session); Ok(()) })).unwrap_or(0);
+    let t2 = tx.clone();
+    let token_sessions = m.SessionsChanged(&TypedEventHandler::new(move |_, _| { let _ = t2.send(Msg::Session); Ok(()) })).unwrap_or(0);
     let mut watch: Option<Watch> = None;
+    let mut list_watch: Vec<Watch> = Vec::new();
     let mut song = String::new();
     let mut msg = Msg::Session;
     #[allow(unused_assignments)]
@@ -156,7 +257,17 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
             }
         }
         if stop { break; }
-        if again { watch = m.GetCurrentSession().ok().map(|s| Watch::new(s, &tx)); song.clear(); }
+        // 监听的会话还没有封面时，属性一变就再看看同应用有没有新出现的带封面会话
+        let retry_cover = !again && props && watch.as_ref().is_some_and(|w| !has_cover(&w.s));
+        if again || retry_cover {
+            watch = pick_session(&m).map(|s| Watch::new(s, &tx));
+            *ACTIVE.lock().unwrap() = watch.as_ref().map(|w| w.s.clone());
+            song.clear();
+            props = true;
+        }
+        if again {
+            list_watch = m.GetSessions().ok().map(|v| (0..v.Size().unwrap_or(0)).filter_map(|i| v.GetAt(i).ok()).map(|s| Watch::new(s, &tx)).collect()).unwrap_or_default();
+        }
         // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
         let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video), n.app.clone(), n.dur, n.rev, n.position()));
         let was = face();
@@ -168,7 +279,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
             _ => false,
         };
         if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } }
-        if !same { tell(); }
+        let lchg = refresh_list(&m, again || props);
+        if !same || lchg { tell(); }
         msg = loop {
             // 网易云拖动进度时系统不会有任何通知，播放期间每秒看一眼它的日志有没有新记录
             let ncm = get(|n| n.playing && crate::ncm::is(&n.app)).unwrap_or(false);
@@ -180,7 +292,11 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
         };
     }
     drop(watch);
+    drop(list_watch);
+    *ACTIVE.lock().unwrap() = None;
+    LIST.lock().unwrap().clear();
     let _ = m.RemoveCurrentSessionChanged(token);
+    let _ = m.RemoveSessionsChanged(token_sessions);
 }
 
 fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>) {

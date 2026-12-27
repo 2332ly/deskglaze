@@ -255,7 +255,7 @@ fn using_scan(cap: &str) -> Option<String> {
 }
 
 /// 媒体会话或名单里的 app 是不是这个程序：打包应用报 AUMID，桌面应用多半报 exe 名
-fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
+pub(crate) fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
     let base = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || base(app) == base(exe))
 }
