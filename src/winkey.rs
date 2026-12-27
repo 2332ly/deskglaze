@@ -48,15 +48,25 @@ pub enum AltTabEv {
     Cancel(u64),
 }
 
+impl AltTabEv {
+    fn sid(self) -> u64 {
+        match self {
+            AltTabEv::Step { sid, .. } | AltTabEv::Up(sid) | AltTabEv::Cancel(sid) => sid,
+        }
+    }
+}
+
 struct AltQueue {
     events: std::collections::VecDeque<AltTabEv>,
     /// UI 线程当前正在处理的 Step 的入队时间戳（0 表示无正在处理的 Step）
     active_step_at: u64,
+    /// UI 线程当前正在处理的事件所属会话 ID（0 表示无正在处理的事件）
+    active_sid: u64,
 }
 
 impl AltQueue {
     const fn new() -> Self {
-        Self { events: std::collections::VecDeque::new(), active_step_at: 0 }
+        Self { events: std::collections::VecDeque::new(), active_step_at: 0, active_sid: 0 }
     }
     fn pending_step_at(&self) -> u64 {
         if self.active_step_at != 0 {
@@ -79,6 +89,7 @@ impl AltQueue {
     }
     fn pop(&mut self) -> Option<AltTabEv> {
         let ev = self.events.pop_front()?;
+        self.active_sid = ev.sid();
         self.active_step_at = match ev {
             AltTabEv::Step { at, .. } => at,
             _ => 0,
@@ -87,10 +98,28 @@ impl AltQueue {
     }
     fn finish(&mut self) {
         self.active_step_at = 0;
+        self.active_sid = 0;
     }
     fn clear(&mut self) {
         self.events.clear();
         self.active_step_at = 0;
+        self.active_sid = 0;
+    }
+    fn drain_pending_sids(&mut self) -> Vec<u64> {
+        let mut sids = Vec::new();
+        if self.active_sid != 0 {
+            sids.push(self.active_sid);
+        }
+        for ev in &self.events {
+            let sid = ev.sid();
+            if sid != 0 && !sids.contains(&sid) {
+                sids.push(sid);
+            }
+        }
+        self.events.clear();
+        self.active_step_at = 0;
+        self.active_sid = 0;
+        sids
     }
     fn has_up(&self, sid: u64) -> bool {
         self.events.iter().any(|ev| matches!(*ev, AltTabEv::Up(s) if s == 0 || s == sid))
@@ -136,6 +165,18 @@ fn clear_alttab_queue() {
     let mut q = ALT_QUEUE.lock().unwrap();
     q.clear();
     PENDING_STEP_AT.store(0, SeqCst);
+}
+
+fn cancel_pending_queue() {
+    let sids = {
+        let mut q = ALT_QUEUE.lock().unwrap();
+        let sids = q.drain_pending_sids();
+        PENDING_STEP_AT.store(0, SeqCst);
+        sids
+    };
+    for sid in sids {
+        record_cancel(sid);
+    }
 }
 
 fn is_ui_unresponsive(now: u64, alive_ms: u64, pending_step_at: u64, hung_api: bool) -> bool {
@@ -410,14 +451,11 @@ fn record_cancel(sid: u64) {
 fn push_alttab_ev(ev: AltTabEv) -> bool {
     let t = TARGET.load(SeqCst);
     if t == 0 { return false; }
-    {
-        let mut q = ALT_QUEUE.lock().unwrap();
-        if !q.push(ev) { return false; }
-        PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
-    }
+    let mut q = ALT_QUEUE.lock().unwrap();
+    if !q.push(ev) { return false; }
+    PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
     let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(0), LPARAM(0)).is_ok() };
     if !ok {
-        let mut q = ALT_QUEUE.lock().unwrap();
         q.rollback_back(ev);
         PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
     }
@@ -521,6 +559,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let fresh_alt_tab = alt_on && vk == VK_TAB && down && alt_down && !ctrl_or_win && prev_tab == TabKey::Idle;
                 let ui_hung = fresh_alt_tab && is_ui_hung_now();
                 if ui_hung {
+                    cancel_pending_queue();
                     let old = CUR_SESSION.replace(0);
                     if old != 0 {
                         ENDED_SESSION.set(old);
@@ -1015,6 +1054,21 @@ mod tests {
         assert!(!is_session_cancelled(sid));
         record_cancel(sid);
         assert!(is_session_cancelled(sid));
+    }
+
+    #[test]
+    fn drain_pending_sids_collects_active_and_queued_sessions_and_clears() {
+        let mut q = AltQueue::new();
+        let sid1 = 101u64;
+        let sid2 = 202u64;
+        assert!(q.push(AltTabEv::Step { delta: 1, sid: sid1, is_new: true, at: 10 }));
+        assert!(q.push(AltTabEv::Up(sid1)));
+        assert!(q.push(AltTabEv::Step { delta: 1, sid: sid2, is_new: true, at: 20 }));
+        assert_eq!(q.pop(), Some(AltTabEv::Step { delta: 1, sid: sid1, is_new: true, at: 10 }));
+        let sids = q.drain_pending_sids();
+        assert_eq!(sids, vec![sid1, sid2]);
+        assert_eq!(q.pending_step_at(), 0);
+        assert_eq!(q.pop(), None);
     }
 
     #[test]

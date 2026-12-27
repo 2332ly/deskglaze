@@ -112,6 +112,20 @@ pub fn resolve_fg_candidate(chain: &[isize], prefs_hwnd: Option<isize>, candidat
     0
 }
 
+/// 当真实前台无效或被忽略时，确定兜底的前台候选句柄：
+/// 1. 会话内已锁定的 preferred_fg 优先；
+/// 2. 否则若 MRU 首位是未最小化的设置窗口，优先保留它，避免过期外部 app_fg 将其挤到第 2 位；
+/// 3. 否则回退到外部 app_fg。
+pub fn choose_fallback_fg(preferred_fg: isize, mru: &[isize], live_prefs_hwnd: Option<isize>, app_fg: isize) -> isize {
+    if preferred_fg != 0 {
+        preferred_fg
+    } else if let Some(ph) = live_prefs_hwnd {
+        if mru.first().copied() == Some(ph) { ph } else { app_fg }
+    } else {
+        app_fg
+    }
+}
+
 pub fn fg_owner_chain(live_raw: HWND) -> Vec<isize> {
     let mut chain = Vec::with_capacity(6);
     if live_raw.0.is_null() { return chain; }
@@ -418,7 +432,7 @@ pub fn close(app: &mut App, entry: Entry) -> bool {
 
 impl App {
     /// 按给定显示器范围收集并排序当前所有候选窗口卡片
-    pub fn collect_win_cards(&self, only_this_mon: bool, ignore_fg: isize, exclude: &[isize]) -> (Vec<Card>, bool, isize) {
+    pub fn collect_win_cards(&self, only_this_mon: bool, ignore_fg: isize, preferred_fg: isize, exclude: &[isize]) -> (Vec<Card>, bool, isize) {
         let prefs = self.prefs.as_ref().map(|p| {
             let mon = if p.surf.shown.get() && !p.min {
                 unsafe { MonitorFromWindow(p.surf.hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
@@ -438,6 +452,8 @@ impl App {
         });
         let live_raw = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         let scope = Scope { view_mon: self.mon, only_this_mon, exclude };
+        let live_prefs_hwnd = prefs.as_ref().filter(|p| !p.iconic).map(|p| p.hwnd);
+        let fallback_fg = choose_fallback_fg(preferred_fg, &self.mru, live_prefs_hwnd, self.fg);
         collect_cards(
             &self.wins,
             |w| {
@@ -452,7 +468,7 @@ impl App {
             &self.mru,
             &self.tasks.z_order,
             live_raw,
-            self.fg,
+            fallback_fg,
             ignore_fg,
         )
     }
@@ -517,5 +533,53 @@ mod tests {
         // 设置窗口关闭后也被清理
         prune_mru(&mut mru, &wins_after, None);
         assert_eq!(mru, vec![10, 30, 40]);
+    }
+
+    #[test]
+    fn choose_fallback_fg_prefers_session_or_mru_prefs_over_stale_app_fg() {
+        let prefs = 99isize;
+        let w1 = 10isize;
+        assert_eq!(choose_fallback_fg(200, &[prefs, w1], Some(prefs), w1), 200);
+        assert_eq!(choose_fallback_fg(0, &[prefs, w1], Some(prefs), w1), prefs);
+        assert_eq!(choose_fallback_fg(0, &[prefs, w1], None, w1), w1);
+        assert_eq!(choose_fallback_fg(0, &[w1, prefs], Some(prefs), w1), w1);
+    }
+
+    #[test]
+    fn collect_cards_keeps_prefs_first_when_switcher_takes_foreground() {
+        let prefs_hwnd = 99isize;
+        let w1 = 10isize;
+        let switcher_hwnd = 0x9999isize;
+        let wins = vec![tasks::Win { hwnd: w1, mon: 1, title: "W1".into(), ..Default::default() }];
+        let prefs = PrefsWin { hwnd: prefs_hwnd, mon: 1, iconic: false, title: "Settings".into() };
+        let mru = [prefs_hwnd, w1];
+        let z_order = [w1, prefs_hwnd];
+        let scope = Scope { view_mon: 1, only_this_mon: false, exclude: &[] };
+
+        let (cards_session, _, _) = collect_cards(
+            &wins,
+            |_| "App".into(),
+            Some(prefs.clone()),
+            scope,
+            &mru,
+            &z_order,
+            HWND(switcher_hwnd as _),
+            choose_fallback_fg(prefs_hwnd, &mru, Some(prefs_hwnd), w1),
+            switcher_hwnd,
+        );
+        assert_eq!(cards_session.first().map(|c| c.entry), Some(Entry::Prefs));
+
+        let (cards_mru, _, _) = collect_cards(
+            &wins,
+            |_| "App".into(),
+            Some(prefs),
+            scope,
+            &mru,
+            &z_order,
+            HWND(switcher_hwnd as _),
+            choose_fallback_fg(0, &mru, Some(prefs_hwnd), w1),
+            switcher_hwnd,
+        );
+        assert_eq!(cards_mru.first().map(|c| c.entry), Some(Entry::Prefs));
     }
 }

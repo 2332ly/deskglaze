@@ -112,6 +112,22 @@ pub fn diff_card_titles(old: &[Item], new: &[Item]) -> Option<Vec<usize>> {
     Some(changed)
 }
 
+/// 会话进行中合并刷新后的候选列表：保留既有存活卡片的相对顺序并原地同步最新属性，新窗口追加到末尾
+pub fn merge_live_cards(old: &[Item], fresh: &[Item]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(fresh.len());
+    for prev in old {
+        if let Some(cur) = fresh.iter().find(|it| it.entry == prev.entry) {
+            out.push(cur.clone());
+        }
+    }
+    for cur in fresh {
+        if !out.iter().any(|it| it.entry == cur.entry) {
+            out.push(cur.clone());
+        }
+    }
+    out
+}
+
 /// 同步刷新时在保留当前选中项的前提下剔除已消失条目
 pub fn sync_selection(items: &[Entry], prev_sel: Option<Entry>) -> usize {
     if items.is_empty() { return 0; }
@@ -383,8 +399,8 @@ impl App {
         })
     }
 
-    fn switcher_collect(&self) -> (Vec<Item>, bool, isize) {
-        self.collect_win_cards(self.cfg.switcher_here, HWND_NOW.load(SeqCst), &self.switcher.dismissed)
+    fn switcher_collect(&self, preferred_fg: isize) -> (Vec<Item>, bool, isize) {
+        self.collect_win_cards(self.cfg.switcher_here, HWND_NOW.load(SeqCst), preferred_fg, &self.switcher.dismissed)
     }
 
     fn record_cancelled_session(&self, sid: u64) {
@@ -524,7 +540,7 @@ impl App {
             self.mouse_view()
         };
         self.at_view(to, |a| {
-            let (items, first_is_fg, prev_fg) = a.switcher_collect();
+            let (items, first_is_fg, prev_fg) = a.switcher_collect(0);
             let len = items.len();
             let (sw, sh) = (
                 (a.screen.right - a.screen.left) as f32 / a.scale,
@@ -654,8 +670,9 @@ impl App {
         let rest_len = self.home(|a| a.rest.len());
         let to = self.switcher.pending_view.filter(|&i| i < rest_len);
         let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let (items, cols) = self.at_view(to, |a| {
-            let (items, _, _) = a.switcher_collect();
+        let prev_fg = self.switcher.prev_fg;
+        let (fresh, cols) = self.at_view(to, |a| {
+            let (items, _, _) = a.switcher_collect(prev_fg);
             let (sw, sh) = (
                 (a.screen.right - a.screen.left) as f32 / a.scale,
                 (a.screen.bottom - a.screen.top) as f32 / a.scale,
@@ -664,6 +681,7 @@ impl App {
             let cols = grid_metrics(items.len(), sw, sh, &lay).cols;
             (items, cols)
         });
+        let items = merge_live_cards(&self.switcher.items, &fresh);
         if items.is_empty() {
             self.switcher_clear_state();
             return;
@@ -697,7 +715,8 @@ impl App {
         }
         self.switcher.pending_show = false;
         let rest_len = self.home(|a| a.rest.len());
-        let to = self.switcher.pending_view.take().filter(|&i| i < rest_len);
+        let to = self.switcher.pending_view.filter(|&i| i < rest_len);
+        self.switcher.pending_view = to;
         self.at_view(to, |a| {
             a.open(Kind::Switcher, At::Center);
         });
@@ -739,7 +758,7 @@ impl App {
             // 销毁不可信绘制资源后转入无界面累计提交路径，由统一终止逻辑记录完成状态并单次激活
             self.switcher.pending_show = true;
             self.switcher.hidden_commit = true;
-            self.switcher.pending_view = self.at;
+            self.switcher.pending_view = self.switcher.pending_view.or(self.at);
             self.switcher.draw_failed.set(false);
             self.switcher.open_outcome.set(OpenOutcome::Shown);
             self.timer(T_SWITCH, PENDING_POLL_MS);
@@ -1008,7 +1027,8 @@ impl App {
     pub fn switcher_sync_live(&mut self) {
         if !matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { return; }
         let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let (items, _, prev_fg) = self.switcher_collect();
+        let (fresh, _, prev_fg) = self.switcher_collect(self.switcher.prev_fg);
+        let items = merge_live_cards(&self.switcher.items, &fresh);
         if let Some(title_changed) = diff_card_titles(&self.switcher.items, &items) {
             if title_changed.is_empty() { return; }
             for &i in &title_changed {
@@ -1017,7 +1037,9 @@ impl App {
             }
             let footer_dirty = title_changed.contains(&self.switcher.sel);
             self.switcher_queue_dirty(&title_changed, footer_dirty);
-            self.draw_pop();
+            if self.switcher.dirty_rects.borrow().is_some() {
+                self.draw_pop();
+            }
             return;
         }
         if items.is_empty() {
@@ -1417,5 +1439,49 @@ mod tests {
         assert_eq!(diff_card_titles(&a, &iconic_chg), None);
         assert_eq!(diff_card_titles(&a, &reordered), None);
         assert_eq!(diff_card_titles(&a, &shortened), None);
+    }
+
+    #[test]
+    fn merge_live_cards_keeps_existing_order_updates_fields_and_appends_new() {
+        let mk = |entry: Entry, title: &str, app: &str, iconic: bool| Item {
+            entry,
+            hwnd: match entry { Entry::Win(h) => h, Entry::Prefs => 999 },
+            title: title.into(),
+            app: app.into(),
+            key: String::new(),
+            exe: String::new(),
+            aumid: String::new(),
+            iconic,
+        };
+        let old = vec![
+            mk(Entry::Prefs, "Settings", "DeskGlaze", false),
+            mk(Entry::Win(1), "old1", "app1", false),
+            mk(Entry::Win(2), "old2", "app2", false),
+        ];
+        let fresh_reordered = vec![
+            mk(Entry::Win(1), "new1", "app1", false),
+            mk(Entry::Prefs, "Settings", "DeskGlaze", false),
+            mk(Entry::Win(3), "new3", "app3", false),
+        ];
+        let merged = merge_live_cards(&old, &fresh_reordered);
+        assert_eq!(merged.iter().map(|it| it.entry).collect::<Vec<_>>(), vec![Entry::Prefs, Entry::Win(1), Entry::Win(3)]);
+        assert_eq!(merged[1].title, "new1");
+
+        let fresh_title_only = vec![
+            mk(Entry::Win(1), "new1", "app1", false),
+            mk(Entry::Prefs, "Settings", "DeskGlaze", false),
+            mk(Entry::Win(2), "old2", "app2", false),
+        ];
+        let merged_title = merge_live_cards(&old, &fresh_title_only);
+        assert_eq!(diff_card_titles(&old, &merged_title), Some(vec![1]));
+    }
+
+    #[test]
+    fn offscreen_card_rect_returns_none_so_dirty_is_empty() {
+        let lay = Layout::from_opts(&crate::config::Opts::default(), 1920.0, 1080.0);
+        let grid = grid_metrics(30, 1920.0, 1080.0, &lay);
+        assert!(grid.max_scroll > 0.0);
+        assert!(card_rect(0, &grid, &lay, 0.0).is_some());
+        assert!(card_rect(29, &grid, &lay, 0.0).is_none());
     }
 }
