@@ -294,9 +294,7 @@ fn hash_bytes(b: &[u8]) -> u64 {
 
 fn dir() -> PathBuf { crate::config::dir().join("lyrics") }
 
-fn curl(url: &str) -> Option<String> {
-    crate::plugin::exec(&format!("curl.exe -sf --max-time 8 -e https://y.qq.com/ \"{url}\""), &crate::config::dir(), 10, 64).ok()
-}
+fn text(url: &str) -> Option<String> { crate::net::text(url, 4 << 20, 8, &[("Referer", "https://y.qq.com/")]) }
 /// 比较歌名用：去掉空格和括号里的说明，不分大小写
 fn plain(s: &str) -> String {
     let mut deep = 0;
@@ -317,16 +315,16 @@ fn best(s: &str, artist: &str, title: &str, dur: f64) -> Option<String> {
 }
 /// QQ 音乐的公开歌词，中文歌最全
 fn from_qq(artist: &str, title: &str, dur: f64) -> Option<String> {
-    let s = curl(&format!("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&n=8&p=1&cr=1&w={}", enc(&format!("{title} {artist}"))))?;
+    let s = text(&format!("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&n=8&p=1&cr=1&w={}", enc(&format!("{title} {artist}"))))?;
     let mid = best(&s, artist, title, dur)?;
-    let l = json_str(&curl(&format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", enc(&mid)))?, "lyric")?;
+    let l = json_str(&text(&format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", enc(&mid)))?, "lyric")?;
     let l = crate::qrc::unxml(&l);
     (parse_lrc(&l).len() > 2).then_some(l)
 }
 
 /// 网易云按歌曲编号取，不会拿错版本
 fn from_ncm(id: &str) -> Option<String> {
-    let l = json_str(&curl(&format!("https://music.163.com/api/song/lyric?id={}&lv=1&tv=-1", enc(id)))?, "lyric")?;
+    let l = json_str(&text(&format!("https://music.163.com/api/song/lyric?id={}&lv=1&tv=-1", enc(id)))?, "lyric")?;
     (parse_lrc(&l).len() > 2).then_some(l)
 }
 /// 播放器自己的歌词。刚切歌时它们还没准备好（QQ 音乐还没存下歌词，网易云的日志还没写到），等一会儿再看
@@ -361,9 +359,9 @@ fn native(app: &str, artist: &str, title: &str, dur: f64) -> Option<Vec<(f64, St
 
 /// 酷狗的公开歌词：同一首歌的各个版本都带时长，挑时长对得上的
 fn from_kugou(artist: &str, title: &str, dur: f64) -> Option<String> {
-    let s = curl(&format!("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}", enc(&format!("{title} {artist}"))))?;
+    let s = text(&format!("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}", enc(&format!("{title} {artist}"))))?;
     let (id, key) = kugou_best(&s, artist, title, dur)?;
-    let b = json_str(&curl(&format!("https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8", enc(&id), enc(&key)))?, "content")?;
+    let b = json_str(&text(&format!("https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8", enc(&id), enc(&key)))?, "content")?;
     let l = String::from_utf8(unbase64(&b)?).ok()?;
     (parse_lrc(&l).len() > 2).then_some(l)
 }
@@ -405,8 +403,8 @@ fn find(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
     let f = dir().join(format!("{name}.lrc"));
     if let Ok(s) = std::fs::read_to_string(&f) { return parse_lrc(&s); }
     if !ONLINE.load(Relaxed) || artist.is_empty() { return vec![]; }
-    // 参数全部百分号编码，歌名里的引号等字符不会影响命令行
-    let l = from_qq(artist, title, dur).or_else(|| from_kugou(artist, title, dur)).or_else(|| json_str(&curl(&format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title)))?, "syncedLyrics"));
+    // 参数全部百分号编码，歌名里的引号等字符不会改变 URL 结构
+    let l = from_qq(artist, title, dur).or_else(|| from_kugou(artist, title, dur)).or_else(|| json_str(&text(&format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title)))?, "syncedLyrics"));
     let Some(l) = l else { return vec![] };
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(f, &l);

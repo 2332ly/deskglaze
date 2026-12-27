@@ -100,9 +100,10 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 
 // ---------- 联网和命令 ----------
 
+struct FetchReq { url: String, method: String, headers: Vec<(String, String)>, body: Option<String> }
 enum Work {
     Run { cmd: String, secs: u32 },
-    Fetch { cfg: String, body: Option<String>, head: bool },
+    Fetch { req: FetchReq },
     CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
     Pipe { name: String, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool },
     ListPipes { prefix: String },
@@ -453,42 +454,29 @@ fn url_ok(u: &str) -> bool {
         _ => false,
     }
 }
-/// 请求写成 curl 的配置文件，命令行里没有任何来自脚本的内容；值里的引号、反斜杠转义，换行直接拒绝，多不出别的选项
-fn request(url: &str, method: &str, headers: &[String], body: Option<&str>) -> Result<String, String> {
+/// 校验并整理 JS 请求参数，交给进程内 WinHTTP 直接发，不经过 curl 配置文件和子进程
+fn request(url: &str, method: &str, headers: &[String], body: Option<&str>) -> Result<FetchReq, String> {
     if !url_ok(url) { return Err(tr("只能访问 https 地址和本机的 http 地址", "Only https URLs and http://localhost are allowed")); }
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") { return Err(tr("不支持的请求方法", "Unsupported request method")); }
     if body.is_some_and(|b| b.len() > BODY) { return Err(tr("请求内容超过 256 KB", "Request body is larger than 256 KB")); }
-    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
-    let mut o = format!("silent\nshow-error\nlocation\ngloboff\nmax-redirs = 5\nproto = \"=http,https\"\nproto-redir = \"=https\"\nconnect-timeout = 5\nmax-time = 15\nmax-filesize = {NET}\noutput = \"out\"\nwrite-out = \"%{{http_code}}\"\nurl = {}\n", q(url));
-    o += &if method == "HEAD" { "head\n".to_string() } else { format!("request = \"{method}\"\n") };
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut typed = false;
-    for h in headers.chunks(2) {
-        let [k, v] = h else { break };
-        // 名称只能是字母数字和连字符，所以也不会以 @ 开头（curl 会当成文件去读）
+    for pair in headers.chunks_exact(2) {
+        let (k, v) = (&pair[0], &pair[1]);
         if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || v.chars().any(char::is_control) || v.len() > 8192 { return Err(tr("请求头不合法：", "Invalid header: ") + &cut(k, 40)); }
         typed |= k.eq_ignore_ascii_case("content-type");
-        o += &format!("header = {}\n", q(&if v.trim().is_empty() { format!("{k};") } else { format!("{k}: {v}") }));
+        out.push((k.clone(), v.clone()));
     }
-    if body.is_some() { if !typed { o += "header = \"Content-Type: text/plain;charset=UTF-8\"\n"; } o += "header = \"Expect:\"\ndata-binary = \"@body\"\n"; }
-    Ok(o)
+    if body.is_some() && !typed { out.push(("Content-Type".into(), "text/plain;charset=UTF-8".into())); }
+    Ok(FetchReq { url: url.into(), method: method.into(), headers: out, body: body.map(str::to_string) })
 }
-fn fetch(cfg: &str, body: Option<&str>, head: bool, name: &str) -> Answer {
-    let d = std::env::temp_dir().join(name);
-    let io = |e: std::io::Error| e.to_string();
-    std::fs::create_dir_all(&d).map_err(io)?;
-    let r = (|| {
-        std::fs::write(d.join("cfg"), cfg).map_err(io)?;
-        if let Some(b) = body { std::fs::write(d.join("body"), b).map_err(io)?; }
-        let s = crate::plugin::exec("curl.exe -q -K cfg", &d, 20, 64)?;
-        let code = s.trim().parse().map_err(|_| cut(s.trim(), 200))?;
-        // 没有内容时 curl 不建文件
-        let b = std::fs::read(d.join("out")).unwrap_or_default();
-        if b.len() as u64 > NET { return Err(tr("返回的内容超过 1 MB", "Response is larger than 1 MB")); }
-        Ok((code, if head { String::new() } else { String::from_utf8_lossy(&b).into_owned() }))
-    })();
-    let _ = std::fs::remove_dir_all(&d);
-    r
+fn fetch(r: &FetchReq) -> Answer {
+    let pairs: Vec<(&str, &str)> = r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let body = if r.method == "HEAD" { None } else { r.body.as_deref().map(str::as_bytes) };
+    // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
+    let rep = crate::net::send(&crate::net::Req { method: &r.method, url: &r.url, headers: &pairs, body, max: NET as usize, connect_ms: 5000, secs: 15, redirects: 5 }, &|u| crate::net::is_https(u) && url_ok(u))
+        .map_err(|e| if e == "返回内容过大" { tr("返回的内容超过 1 MB", "Response is larger than 1 MB") } else { e })?;
+    Ok((rep.status, if r.method == "HEAD" { String::new() } else { String::from_utf8_lossy(&rep.body).into_owned() }))
 }
 
 // ---------- 内存 ----------
@@ -681,7 +669,7 @@ impl Plug {
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
                     Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
-                    Work::Fetch { cfg, body, head } => fetch(cfg, body.as_deref(), *head, &format!("DeskGlaze-{}-{gen}-{call}", std::process::id())),
+                    Work::Fetch { req } => fetch(req),
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
                     }
@@ -858,7 +846,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q = s.clone();
     o.set("fetch", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, url: String, method: String, h: Array<'js>, body: Option<String>| -> rquickjs::Result<()> {
         let h: Vec<String> = h.iter::<String>().collect::<rquickjs::Result<_>>()?;
-        add(&q, "net", call, || Ok(Work::Fetch { cfg: request(&url, &method, &h, body.as_deref())?, head: method == "HEAD", body })).map_err(|e| oops(&c, &e))
+        add(&q, "net", call, || Ok(Work::Fetch { req: request(&url, &method, &h, body.as_deref())? })).map_err(|e| oops(&c, &e))
     })?)?;
     let q = s.clone();
     o.set("copyData", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cfg: Object<'js>| -> rquickjs::Result<()> {
@@ -1397,7 +1385,7 @@ mod tests {
         for u in ["https://a.com/x?y=1&z={1}[2]", "HTTPS://a.com", "http://localhost:11434/api", "http://127.0.0.1/"] { assert!(url_ok(u), "{u}"); }
         let h = |k: &str, v: &str| request("https://a.com", "GET", &[k.into(), v.into()], None);
         for (k, v) in [("@file", "x"), ("a\nurl", "x"), ("a", "x\r\nurl = y"), ("", "x"), ("a: b", "x")] { assert!(h(k, v).is_err(), "{k:?}"); }
-        assert!(h("X-A", "a\\\"b").unwrap().contains("header = \"X-A: a\\\\\\\"b\"\n"));
+        assert_eq!(h("X-A", "a\\\"b").unwrap().headers, vec![("X-A".to_string(), "a\\\"b".to_string())]);
         assert!(request("https://a.com", "GET\n-o x", &[], None).is_err() && request("https://a.com", "POST", &[], Some(&"x".repeat(BODY + 1))).is_err());
     }
     /// 真的发一次：引号、@、换行都原样到达
