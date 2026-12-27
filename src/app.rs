@@ -68,6 +68,8 @@ pub const T_ALERT: usize = 36;
 pub const T_LAYER: usize = 39;
 pub const T_UPDATE: usize = 40;
 pub const T_SAVE: usize = 42;
+/// 收起滚轮调音量时的音量条，见 osd.rs
+pub const T_OSD: usize = 43;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -109,7 +111,7 @@ pub struct Icons {
     cache: RefCell<Option<Cache>>,
     /// 已向子进程要过的
     asked: RefCell<HashSet<String>>,
-    /// 确认没有图标的
+    /// 确认没有图标的：应用面板的目标，或输入法图标的键
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
@@ -210,7 +212,7 @@ impl Icons {
         if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
-        self.none.borrow_mut().clear();
+        self.none.borrow_mut().retain(|k| k.starts_with(TIP));
         self.warming.set(false);
     }
     /// 应用面板的图标：内存 → 磁盘缓存 → 向子进程要
@@ -273,6 +275,8 @@ impl Icons {
         let _ = self.tx.send((key.into(), target.into(), win, size, false));
         None
     }
+    /// 读过了，确实没有；还在读的不算
+    pub fn missing(&self, key: &str) -> bool { self.none.borrow().contains(key) }
     /// 重新读取，读到之前仍显示原来的
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
         if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
@@ -284,6 +288,7 @@ impl Icons {
         for (k, p) in LOADED.lock().unwrap().drain(..) {
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
+            if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
         }
@@ -380,6 +385,7 @@ pub struct App {
     /// 设置页各分组卡片的高度
     pub tall: RefCell<Vec<f32>>,
     pub island: Option<crate::island::Island>,
+    pub osd: Option<crate::gfx::Surface>,
     pub isle: crate::island::Isle,
     /// 换布局之前的配置，可以退回
     pub undo: Option<Config>,
@@ -530,7 +536,7 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -584,10 +590,10 @@ impl App {
         let on = self.shows("ime");
         let fg = tasks::hw(self.fg);
         let tip = if !on { None } else if ask { self.st.tip_at = Some((self.fg, sys::last_input().0, Instant::now())); sys::tip() } else { self.st.tip };
-        if tip != self.st.tip { self.st.tip = tip; self.st.tip_file = tip.map(|t| sys::tip_icon(&t)).unwrap_or_default(); }
+        if tip != self.st.tip { self.st.tip = tip; self.st.tip_file = tip.map(|t| (sys::tip_icon(&t), sys::tip_name(&t))).unwrap_or_default(); }
         let s = if on { sys::ime(fg) } else { String::new() };
-        let pic = if tip.is_some_and(|t| sys::tip_fits(&t, fg)) { self.st.tip_file.clone() } else { String::new() };
-        if s != self.st.ime || pic != self.st.ime_pic { self.st.ime = s; self.st.ime_pic = pic; self.draw_bars(); }
+        let (pic, name) = if tip.is_some_and(|t| sys::tip_fits(&t, fg)) { self.st.tip_file.clone() } else { Default::default() };
+        if s != self.st.ime || pic != self.st.ime_pic || name != self.st.ime_name { (self.st.ime, self.st.ime_pic, self.st.ime_name) = (s, pic, name); self.draw_bars(); }
     }
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
@@ -1545,6 +1551,7 @@ impl App {
                 self.each(|a| a.leave_check());
             }
             Ev::Timer(T_STAY) => self.stay_check(),
+            Ev::Timer(T_OSD) => { self.untimer(T_OSD); self.osd = None; }
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
@@ -1634,7 +1641,7 @@ impl App {
                 if self.layer_wheel(h, d) { return; }
                 if h == self.bar.surf.hwnd.0 as isize {
                     match self.cfg.bar_wheel {
-                        0 => if let (Some(a), Some((v, _))) = (&self.audio, self.st.vol) { a.set(v + d as f32 / 120.0 * 0.02); },
+                        0 => self.wheel_volume(d),
                         // 触控板会连发很多小滚动，攒够一格再切
                         1 => { self.wheel += d; if self.wheel.abs() >= 120 { let to = if self.wheel > 0 { VK_LEFT } else { VK_RIGHT }; self.wheel = 0; tasks::keys(&[VK_LWIN, VK_CONTROL, to]); } }
                         _ => {}

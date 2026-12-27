@@ -41,6 +41,7 @@ mod monitor;
 mod ncm;
 mod panel;
 mod notify;
+mod osd;
 mod pinyin;
 mod live;
 mod plog;

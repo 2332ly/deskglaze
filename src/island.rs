@@ -523,6 +523,8 @@ impl App {
         if !i.moving() { self.island_draw(); }
         if self.island_gap() != was { self.draw_bar(); }
     }
+    /// 现在调音量，岛会不会显示；条件和 island_flash 里的一致，只在主位上调用
+    pub fn isle_volume(&self) -> bool { !self.full && self.feat("volume") && self.island.as_ref().is_some_and(|i| !i.open) }
     pub fn island_flash(&mut self, f: Flash) {
         if self.away() { return self.home(|a| a.island_flash(f)); }
         let on = match &f { Flash::Volume(..) => self.feat("volume"), Flash::Power(..) => self.feat("power"), _ => true };
