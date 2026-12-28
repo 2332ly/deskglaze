@@ -148,6 +148,11 @@ pub fn look_under() -> bool {
     new
 }
 
+/// h 是不是被我们藏起来的系统任务栏。要在托盘线程里用，所以看窗口上的标记，不看 HIDDEN
+pub fn tucked(h: HWND) -> bool {
+    !h.0.is_null() && bars().contains(&h) && unsafe { !GetPropW(h, VEIL).0.is_null() || !IsWindowVisible(h).as_bool() }
+}
+
 pub fn keep_hidden() {
     if !HIDDEN.get() { return; }
     if let Some(main) = explorer_tray() { hide_windows(main); }

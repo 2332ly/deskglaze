@@ -1,6 +1,7 @@
 //! 有些自绘标题栏的程序（如 125% 缩放下的 PyCharm）最大化后内容往下错了一像素，
 //! 顶上露出一行系统标题栏的浅色底，紧贴着顶栏像一条白线。
-//! 在这一行上盖一条自己的小窗口，里面用系统缩略图实时映出内容的第一行：不截屏，也不动别人的窗口。
+//! VS Code、Chrome 最大化后则是底下空一像素，紧贴着 Dock 上方像一条细线。
+//! 在这一行上盖一条自己的小窗口，里面用系统缩略图实时映出紧挨着的那行内容：不截屏，也不动别人的窗口。
 use crate::tasks::hw;
 use std::cell::{Cell, RefCell};
 use windows::core::{Result, PCWSTR};
@@ -13,12 +14,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 露出来的最多几像素。真正的系统标题栏至少有二十多像素，不会误伤
 const MOST: i32 = 2;
 
-/// 要盖住的那一行，屏幕坐标。frame 是窗口看得见的范围，inner 是内容区
-fn strip(frame: RECT, inner: RECT) -> Option<RECT> {
-    let r = RECT { left: inner.left.max(frame.left), top: frame.top, right: inner.right.min(frame.right), bottom: inner.top };
+/// 要盖住的那一行，屏幕坐标。frame 是窗口看得见的范围，inner 是内容区；low：底边的，否则顶边的
+fn strip(frame: RECT, inner: RECT, low: bool) -> Option<RECT> {
+    let (top, bottom) = if low { (inner.bottom, frame.bottom) } else { (frame.top, inner.top) };
+    let r = RECT { left: inner.left.max(frame.left), top, right: inner.right.min(frame.right), bottom };
     ((1..=MOST).contains(&(r.bottom - r.top)) && r.right > r.left && inner.bottom > inner.top).then_some(r)
 }
-fn gap_of(h: HWND) -> Option<RECT> {
+/// (盖在屏幕哪里, 映出内容区的哪几行)
+fn gap_of(h: HWND, low: bool) -> Option<(RECT, RECT)> {
     let (mut f, mut c, mut p) = (RECT::default(), RECT::default(), POINT::default());
     unsafe {
         if !IsZoomed(h).as_bool() || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() { return None; }
@@ -26,7 +29,26 @@ fn gap_of(h: HWND) -> Option<RECT> {
         GetClientRect(h, &mut c).ok()?;
         if !ClientToScreen(h, &mut p).as_bool() { return None; }
     }
-    strip(f, RECT { left: p.x, top: p.y, right: p.x + c.right, bottom: p.y + c.bottom })
+    let r = strip(f, RECT { left: p.x, top: p.y, right: p.x + c.right, bottom: p.y + c.bottom }, low)?;
+    let n = r.bottom - r.top;
+    let top = if low { c.bottom - n } else { 0 };
+    Some((r, RECT { left: r.left - p.x, top, right: r.right - p.x, bottom: top + n }))
+}
+/// win 上面有没有普通窗口挡着 r 这一条；mine 是我们自己盖的，不算
+fn hidden(win: HWND, r: RECT, mine: &[HWND]) -> bool {
+    let mut h = unsafe { GetWindow(win, GW_HWNDPREV) }.ok();
+    // 遍历途中层级可能变化，限制次数以免兜圈
+    for _ in 0..1000 {
+        let Some(w) = h.filter(|w| !topmost(*w)) else { return false };
+        if !mine.contains(&w) && meets(w, r) && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && crate::tasks::cloaked(w) == 0 { return true; }
+        h = unsafe { GetWindow(w, GW_HWNDPREV) }.ok();
+    }
+    true
+}
+/// 窗口 w 碰到 r。一两像素高的不算：那也是用来盖缝的
+fn meets(w: HWND, r: RECT) -> bool {
+    let mut q = RECT::default();
+    unsafe { GetWindowRect(w, &mut q) }.is_ok() && q.bottom - q.top > MOST && q.left < r.right && q.right > r.left && q.top < r.bottom && q.bottom > r.top
 }
 fn topmost(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 
@@ -41,16 +63,16 @@ fn front(mon: isize) -> Option<HWND> {
     None
 }
 
-struct Seam { mon: isize, win: isize, hwnd: HWND, thumb: isize, at: RECT }
+struct Seam { mon: isize, low: bool, win: isize, hwnd: HWND, thumb: isize, at: RECT, from: RECT }
 impl Drop for Seam {
     fn drop(&mut self) { unsafe { if self.thumb != 0 { let _ = DwmUnregisterThumbnail(self.thumb); } let _ = DestroyWindow(self.hwnd); } }
 }
 impl Seam {
-    fn new(mon: isize, win: HWND) -> Result<Seam> {
+    fn new(mon: isize, low: bool, win: HWND) -> Result<Seam> {
         unsafe {
             let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, None, None)?;
-            let mut s = Seam { mon, win: win.0 as isize, hwnd, thumb: 0, at: RECT::default() };
+            let mut s = Seam { mon, low, win: win.0 as isize, hwnd, thumb: 0, at: RECT::default(), from: RECT::default() };
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             let on: i32 = 1;
             for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] { let _ = DwmSetWindowAttribute(hwnd, k, &on as *const _ as _, 4); }
@@ -58,49 +80,79 @@ impl Seam {
             Ok(s)
         }
     }
-    /// 盖到 r 上，紧贴在目标窗口上方：挡在它前面的窗口也照样挡住这一条
-    fn place(&mut self, r: RECT) -> Result<()> {
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+    /// 盖到 r 上，映出内容区的 from。
+    /// 没有别的窗口挡着时放进置顶窗口的最底下（仍在 Dock、顶栏下面）：点一下目标窗口，它会再提到最前，
+    /// 只贴在它上方的话就被压住，等我们收到通知再盖回去，中间已经闪了一下。
+    /// 有窗口挡着时才紧贴在目标上方，让那个窗口照样挡住这一条
+    fn place(&mut self, r: RECT, from: RECT, mine: &[HWND]) -> Result<()> {
+        let (w, h, win) = (r.right - r.left, r.bottom - r.top, hw(self.win));
         unsafe {
-            if self.at != r {
+            let same = self.at == r && self.from == from;
+            if !same {
                 let row = RECT { left: 0, top: 0, right: w, bottom: h };
                 DwmUpdateThumbnailProperties(self.thumb, &DWM_THUMBNAIL_PROPERTIES {
                     dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                    rcDestination: row, rcSource: row, opacity: 255, fVisible: true.into(), fSourceClientAreaOnly: true.into(),
+                    rcDestination: row, rcSource: from, opacity: 255, fVisible: true.into(), fSourceClientAreaOnly: true.into(),
                 })?;
             }
-            let prev = GetWindow(hw(self.win), GW_HWNDPREV).ok();
-            if self.at == r && prev == Some(self.hwnd) { return Ok(()); }
-            // 前一个是置顶窗口时不能跟在它后面，那样自己也会变成置顶
-            let above = prev.filter(|p| *p != self.hwnd && !topmost(*p)).unwrap_or(HWND_TOP);
-            SetWindowPos(self.hwnd, Some(above), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            let put = |z| SetWindowPos(self.hwnd, Some(z), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if !hidden(win, r, mine) {
+                if !same || !topmost(self.hwnd) {
+                    // 普通窗口直接插到最后一个置顶窗口后面，仍然是普通窗口：先置顶，再放下去
+                    if !topmost(self.hwnd) { put(HWND_TOPMOST)?; }
+                    put(crate::fx::shield_after(self.hwnd, self.win))?;
+                }
+            } else {
+                // 上下两条都贴着同一个窗口，隔着另一条也算紧挨着
+                let mut prev = GetWindow(win, GW_HWNDPREV).ok();
+                while let Some(p) = prev.filter(|p| *p != self.hwnd && mine.contains(p) && !topmost(*p)) { prev = GetWindow(p, GW_HWNDPREV).ok(); }
+                if !same || topmost(self.hwnd) || prev != Some(self.hwnd) {
+                    // 跟在普通窗口后面，自己也就不再置顶
+                    let prev = GetWindow(win, GW_HWNDPREV).ok().filter(|p| *p != self.hwnd && !topmost(*p));
+                    if prev.is_none() { put(HWND_NOTOPMOST)?; }
+                    put(prev.unwrap_or(HWND_TOP))?;
+                }
+            }
         }
-        self.at = r;
+        (self.at, self.from) = (r, from);
         Ok(())
     }
 }
 
 thread_local! {
-    static MONS: RefCell<Vec<isize>> = const { RefCell::new(vec![]) };
+    /// (哪块屏, 顶边要不要管)；底边都管
+    static MONS: RefCell<Vec<(isize, bool)>> = const { RefCell::new(vec![]) };
     static SEAMS: RefCell<Vec<Seam>> = const { RefCell::new(vec![]) };
     /// 一直听着的：切换前台、最小化和还原
     static HOOKS: Cell<[isize; 2]> = const { Cell::new([0; 2]) };
-    /// 只听前台窗口那个线程的位置变化：(线程, 钩子)
-    static NEAR: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
+    /// 只听前台窗口那个线程的位置、前后次序变化：(线程, 两个钩子)
+    static NEAR: Cell<(u32, [isize; 2])> = const { Cell::new((0, [0; 2])) };
 }
 
 fn unhook(k: isize) { if k != 0 { unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(k as _)); } } }
-fn hook(a: u32, b: u32, pid: u32, tid: u32) -> isize { unsafe { SetWinEventHook(a, b, None, Some(on_event), pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) }.0 as isize }
+fn hook(a: u32, b: u32, pid: u32, tid: u32) -> isize {
+    // 测试里的窗口是自己的，也要听
+    let skip = if cfg!(test) { 0 } else { WINEVENT_SKIPOWNPROCESS };
+    unsafe { SetWinEventHook(a, b, None, Some(on_event), pid, tid, WINEVENT_OUTOFCONTEXT | skip) }.0 as isize
+}
+fn near(pid: u32, tid: u32) {
+    let one = |ev| if tid == 0 { 0 } else { hook(ev, ev, pid, tid) };
+    for k in NEAR.replace((tid, [one(EVENT_OBJECT_LOCATIONCHANGE), one(EVENT_OBJECT_REORDER)])).1 { unhook(k); }
+}
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    // 点一下已经在前台的窗口，它会再提到最前，压住我们这一条。没有别的通知，只有桌面说「次序变了」
+    if ev == EVENT_OBJECT_REORDER { if h == unsafe { GetDesktopWindow() } { refresh(); } return; }
     if h.0.is_null() || obj != 0 || child != 0 { return; }
-    // 拖动窗口、移动控件时一秒来上百次，只管最大化着的和正盖着的
-    if ev == EVENT_OBJECT_LOCATIONCHANGE && !unsafe { IsZoomed(h) }.as_bool() && !SEAMS.with(|s| s.try_borrow().is_ok_and(|s| s.iter().any(|s| s.win == h.0 as isize))) { return; }
+    // 拖动窗口、移动控件时一秒来上百次，只管最大化着的、正盖着的，和刚拖到置顶的那一条上的
+    if ev == EVENT_OBJECT_LOCATIONCHANGE && !unsafe { IsZoomed(h) }.as_bool() && !SEAMS.with(|s| s.try_borrow().is_ok_and(|s| s.iter().any(|s| {
+        s.win == h.0 as isize || s.hwnd != h && topmost(s.hwnd) && !topmost(h) && meets(h, s.at) && unsafe { GetAncestor(h, GA_ROOT) } == h
+    }))) { return; }
     refresh();
 }
 
-/// 哪些屏需要：顶栏开着、在上面、没有全屏程序。都不需要时什么也不监听
-pub fn sync(mons: Vec<isize>) {
+/// 哪些屏需要：顶栏或 Dock 开着、没有全屏程序；第二项是顶栏在上面。都不需要时什么也不监听
+pub fn sync(mons: Vec<(isize, bool)>) {
     if cfg!(feature = "shot") { return; }
     let (on, k) = (!mons.is_empty(), HOOKS.get());
     MONS.set(mons);
@@ -109,10 +161,12 @@ pub fn sync(mons: Vec<isize>) {
     } else if !on && k != [0; 2] {
         for h in k { unhook(h); }
         HOOKS.set([0; 2]);
-        unhook(NEAR.replace((0, 0)).1);
+        near(0, 0);
     }
     refresh();
 }
+/// 每秒核对一次：别的程序（包括我们自己）替它调整次序时，上面的通知听不到
+pub fn check() { if HOOKS.get() != [0; 2] { refresh(); } }
 
 /// 最大化没有专门的通知，靠前台窗口的位置变化发现
 fn follow() {
@@ -120,7 +174,7 @@ fn follow() {
     let mut pid = 0;
     let tid = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     if tid == 0 || pid == std::process::id() || tid == NEAR.get().0 { return; }
-    unhook(NEAR.replace((tid, hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, pid, tid))).1);
+    near(pid, tid);
 }
 
 fn refresh() {
@@ -129,16 +183,20 @@ fn refresh() {
     // 建、挪窗口时系统可能又送来事件，正忙着就算了
     SEAMS.with(|s| {
         let Ok(mut v) = s.try_borrow_mut() else { return };
-        v.retain(|s| mons.contains(&s.mon));
-        for m in mons {
-            let want = front(m).filter(|h| !topmost(*h)).and_then(|h| gap_of(h).map(|r| (h, r)));
-            v.retain(|s| s.mon != m || want.is_some_and(|w| w.0 == hw(s.win)));
-            let Some((h, r)) = want else { continue };
-            let i = match v.iter().position(|s| s.mon == m) {
-                Some(i) => i,
-                None => { let Ok(s) = Seam::new(m, h) else { continue }; v.push(s); v.len() - 1 }
-            };
-            if v[i].place(r).is_err() { v.remove(i); }
+        v.retain(|s| mons.iter().any(|m| m.0 == s.mon && (m.1 || s.low)));
+        for (m, top) in mons {
+            let win = front(m).filter(|h| !topmost(*h));
+            for low in [false, true] {
+                let want = win.filter(|_| low || top).and_then(|h| gap_of(h, low).map(|g| (h, g)));
+                v.retain(|s| s.mon != m || s.low != low || want.is_some_and(|w| w.0 == hw(s.win)));
+                let Some((h, (r, from))) = want else { continue };
+                let i = match v.iter().position(|s| s.mon == m && s.low == low) {
+                    Some(i) => i,
+                    None => { let Ok(s) = Seam::new(m, low, h) else { continue }; v.push(s); v.len() - 1 }
+                };
+                let mine: Vec<HWND> = v.iter().map(|s| s.hwnd).collect();
+                if v[i].place(r, from, &mine).is_err() { v.remove(i); }
+            }
         }
     });
 }
@@ -151,6 +209,12 @@ mod tests {
     #[test]
     fn only_thin_strips() {
         let f = rc(0, 38, 2560, 1529);
+        // Chrome、VS Code 底下空一像素；PyCharm 底下没有
+        let low = |f, i| super::strip(f, i, true);
+        assert_eq!(low(f, rc(0, 38, 2560, 1528)), Some(rc(0, 1528, 2560, 1529)));
+        assert_eq!(low(f, rc(0, 39, 2560, 1529)), None);
+        assert_eq!(low(f, rc(0, 38, 2560, 1500)), None);
+        let strip = |f, i| super::strip(f, i, false);
         // PyCharm 125% 缩放的实测值
         assert_eq!(strip(f, rc(0, 39, 2560, 1529)), Some(rc(0, 38, 2560, 39)));
         // 内容顶到头的、有正常标题栏的都不用管
@@ -179,6 +243,8 @@ mod tests {
                         let r = DefWindowProcW(h, m, w, l);
                         let pad = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                         p.rgrc[0].top = top + if IsZoomed(h).as_bool() { pad + 1 } else { 0 };
+                        // 再照着 VS Code：底下也空一像素
+                        if IsZoomed(h).as_bool() { p.rgrc[0].bottom -= 1; }
                         return r;
                     }
                     if m == WM_PAINT {
@@ -203,23 +269,45 @@ mod tests {
             let _ = ShowWindow(src, SW_SHOWMAXIMIZED);
             let _ = SetWindowPos(src, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
             pump(700);
-            let r = gap_of(src).expect("没有露出一行");
+            let r = gap_of(src, false).expect("顶上没有露出一行").0;
+            let d = gap_of(src, true).expect("底下没有露出一行").0;
             let mon = crate::view::mon_of(src.0 as isize);
             let px = |x, y| { let dc = GetDC(None); let c = GetPixel(dc, x, y).0; ReleaseDC(None, dc); c };
             let (a, b) = (r.left + (r.right - r.left) / 4, r.left + (r.right - r.left) * 3 / 4);
             println!("露出 {r:?}，盖之前 {:06X} {:06X}，内容 {:06X} {:06X}", px(a, r.top), px(b, r.top), px(a, r.bottom), px(b, r.bottom));
-            sync(vec![mon]);
+            let bare = (px(a, d.top), px(b, d.top));
+            sync(vec![(mon, true)]);
             pump(300);
+            println!("底边 {d:?} 盖之前 {:06X} {:06X}，之后 {:06X} {:06X}", bare.0, bare.1, px(a, d.top), px(b, d.top));
+            assert_eq!((px(a, d.top), px(b, d.top)), (0x2020C0, 0x20A020));
             println!("盖之后 {:06X} {:06X}", px(a, r.top), px(b, r.top));
             assert_eq!((px(a, r.top), px(b, r.top)), (0x2020C0, 0x20A020));
             let own = SEAMS.with(|s| s.borrow()[0].hwnd);
-            assert!(!topmost(own) && GetWindow(src, GW_HWNDPREV).ok() == Some(own));
+            let low = SEAMS.with(|s| s.borrow()[1].hwnd);
+            let order = |x: HWND| { let (mut n, mut h) = (0, GetTopWindow(None).ok()); while let Some(w) = h { if w == x { return n; } n += 1; h = GetWindow(w, GW_HWNDNEXT).ok(); } -1 };
+            // 点已经在前台的窗口，它会再提到最前。不处理任何消息就看：一刻也不能被压住，否则会闪一下
+            for _ in 0..5 {
+                let _ = SetWindowPos(src, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let v = (order(own), order(low), order(src));
+                assert!(v.0 < v.2 && v.1 < v.2, "{v:?}");
+            }
+            println!("提到最前五次，一直盖着");
+            // 别的窗口挡到这两条上：退回它下面，不在它身上画线；它走了再回去
+            let mk = |y| CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DGSeamSrc"), w!("over"), WS_POPUP | WS_VISIBLE, r.left + 100, y, 200, 60, None, None, None, None).unwrap();
+            let over = [mk(r.top), mk(d.bottom - 60)];
+            refresh();
+            let v = (over.map(order), order(own), order(low), order(src));
+            println!("（挡着的两个, 顶, 底, 窗口）{v:?}");
+            assert!(!topmost(own) && !topmost(low) && v.0.iter().all(|o| *o < v.1 && *o < v.2) && v.1 < v.3 && v.2 < v.3);
+            for o in over { let _ = DestroyWindow(o); }
+            refresh();
+            assert!(topmost(own) && topmost(low));
             // 鼠标穿过去，还是点到原来的窗口
             assert_eq!(WindowFromPoint(POINT { x: a, y: r.top }), src);
             // 还原后撤掉，不留在原处
             let _ = ShowWindow(src, SW_RESTORE);
             refresh();
-            assert!(!IsWindow(Some(own)).as_bool());
+            assert!(!IsWindow(Some(own)).as_bool() && !IsWindow(Some(low)).as_bool());
             sync(vec![]);
             let _ = DestroyWindow(src);
         }

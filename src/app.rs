@@ -1590,7 +1590,7 @@ impl App {
         let mut mons = vec![];
         self.each(|a| {
             a.over_one();
-            if a.cfg.bar_on() && !a.cfg.low() && !a.full { mons.push(a.mon); }
+            if (a.cfg.bar_on() || a.cfg.dock_on()) && !a.full { mons.push((a.mon, a.cfg.bar_on() && !a.cfg.low())); }
         });
         crate::seam::sync(mons);
     }
@@ -1949,6 +1949,7 @@ impl App {
                 crate::winkey::ui_heartbeat();
                 self.check_full();
                 self.heal_z_order();
+                crate::seam::check();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
                 fx::tend(&if on { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });

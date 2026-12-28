@@ -1356,6 +1356,12 @@ unsafe fn place_bar(b: &[u8]) {
     let _ = windows::Win32::UI::Shell::SHUnlockShared(p as _);
 }
 
+/// 是不是在问哪条边上有自动隐藏的任务栏（b 是 AppBar 消息，40 处是消息号）
+fn asks_autohide(b: &[u8]) -> bool {
+    use windows::Win32::UI::Shell::{ABM_GETAUTOHIDEBAR, ABM_GETAUTOHIDEBAREX};
+    matches!(u32::from_le_bytes([b[40], b[41], b[42], b[43]]), ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX)
+}
+
 unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_COPYDATA if l.0 != 0 => {
@@ -1386,7 +1392,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let r = forward(crate::taskbar::explorer_tray(), m, w, l);
             // 转发时任务栏可能弹了出来，而等它回话期间听不到事件。应用收到回复就会接着发下一条，先回到第一位再答复
             if noted { raise(); }
-            if c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null() { place_bar(std::slice::from_raw_parts(c.lpData as *const u8, 64)); }
+            if c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null() {
+                let b = std::slice::from_raw_parts(c.lpData as *const u8, 64);
+                place_bar(b);
+                // 藏起来的任务栏在 Explorer 那里是「自动隐藏」。VS Code、Chrome 这类程序最大化时会在那条边
+                // 空出几像素好让鼠标把它叫出来，露出窗口的浅色底，像一条白线。它已经叫不出来了，就答没有
+                if asks_autohide(b) && crate::taskbar::tucked(HWND(r.0 as _)) { return LRESULT(0); }
+            }
             // Explorer 没回应时我们已经收下图标，报告成功，免得应用反复重试
             if noted && r.0 == 0 && (fine || GATE.lock().unwrap().until.is_some()) { LRESULT(1) } else { r }
         }
@@ -1940,6 +1952,29 @@ mod tests {
         assert_eq!(msgs(1, Phase::Up, 4), [WM_RBUTTONUP, WM_CONTEXTMENU]);
         assert_eq!(msgs(0, Phase::Up, 4), [WM_LBUTTONUP, NIN_SELECT]);
         assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
+    }
+    #[test]
+    fn spots_autohide_questions() {
+        let ask = |m: u32| { let mut b = [0u8; 64]; b[40..44].copy_from_slice(&m.to_le_bytes()); asks_autohide(&b) };
+        assert!(ask(7) && ask(11));
+        // 登记占位、问状态、问位置的都原样放行
+        assert!(![0, 1, 2, 3, 4, 5, 6, 8, 9, 10].into_iter().any(ask));
+    }
+    /// 拿真的 Explorer 问一遍，只查询不改动；要在 DeskGlaze 藏着任务栏时运行：cargo test live_autohide -- --ignored --nocapture
+    #[test] #[ignore]
+    fn live_autohide() {
+        let mut b = [0u8; 64];
+        b[0..4].copy_from_slice(&40u32.to_le_bytes());
+        b[12..16].copy_from_slice(&3u32.to_le_bytes());
+        b[40..44].copy_from_slice(&7u32.to_le_bytes());
+        b[56..60].copy_from_slice(&std::process::id().to_le_bytes());
+        let c = COPYDATASTRUCT { dwData: 0, cbData: 64, lpData: b.as_ptr() as _ };
+        let l = LPARAM(&c as *const _ as isize);
+        let bar = crate::taskbar::explorer_tray().unwrap();
+        let (raw, ours) = unsafe { (forward(Some(bar), WM_COPYDATA, WPARAM(0), l), tray_proc(HWND::default(), WM_COPYDATA, WPARAM(0), l)) };
+        println!("任务栏 {bar:?}，Explorer 答 {:X}，我们答 {:X}", raw.0, ours.0);
+        assert_eq!((HWND(raw.0 as _), ours.0), (bar, 0));
+        assert!(crate::taskbar::tucked(bar) && !crate::taskbar::tucked(HWND::default()));
     }
     #[test]
     fn answers_where_the_icon_is() {

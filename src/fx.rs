@@ -527,6 +527,29 @@ struct ShieldGuard(isize, bool);
 impl Drop for ShieldGuard {
     fn drop(&mut self) { if self.1 { shield_down(self.0, true); } }
 }
+/// 窗口外面多留一圈（左右、上、下）给阴影，但不伸出工作区：外面是顶栏和 Dock，拍进去会叠出两层
+fn pad(r: RECT, (x, t, b): (i32, i32, i32), work: RECT) -> RECT {
+    RECT {
+        left: r.left.min((r.left - x).max(work.left)),
+        top: r.top.min((r.top - t).max(work.top)),
+        right: r.right.max((r.right + x).min(work.right)),
+        bottom: r.bottom.max((r.bottom + b).min(work.bottom)),
+    }
+}
+/// 遮罩放在谁后面：所有置顶窗口的最下面。压得住普通窗口，又不盖住 Dock、顶栏。盖住的话，
+/// 动画期间它们是一张不动的截图，撤掉时会闪一下。目标自己就是置顶窗口时只能放到最上面
+pub fn shield_after(sh: HWND, target: isize) -> HWND {
+    let top = |h: HWND| style(h) as u32 & WS_EX_TOPMOST.0 != 0;
+    if target == 0 || top(hw(target)) { return HWND_TOPMOST; }
+    let (mut at, mut h) = (HWND_TOPMOST, unsafe { GetTopWindow(None) }.ok());
+    // 遍历途中层级可能变化，限制次数以免兜圈
+    for _ in 0..1000 {
+        let Some(w) = h.filter(|w| top(*w)) else { break };
+        if w != sh { at = w; }
+        h = unsafe { GetWindow(w, GW_HWNDNEXT) }.ok();
+    }
+    at
+}
 fn expected_rect(h: HWND) -> Option<RECT> {
     unsafe {
         let mut r = RECT::default();
@@ -559,12 +582,8 @@ fn expected_rect(h: HWND) -> Option<RECT> {
         let s = dpi.max(96) as f32 / 96.0;
         let (px, pt, pb) = ((28.0 * s) as i32, (18.0 * s) as i32, (36.0 * s) as i32);
         let sc = screen();
-        let out = RECT {
-            left: (r.left - px).max(sc.left),
-            top: (r.top - pt).max(sc.top),
-            right: (r.right + px).min(sc.right),
-            bottom: (r.bottom + pb).min(sc.bottom),
-        };
+        let p = pad(r, (px, pt, pb), if has_mi { mi.rcWork } else { sc });
+        let out = RECT { left: p.left.max(sc.left), top: p.top.max(sc.top), right: p.right.min(sc.right), bottom: p.bottom.min(sc.bottom) };
         (out.right > out.left && out.bottom > out.top).then_some(out)
     }
 }
@@ -684,7 +703,10 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let ulw = UpdateLayeredWindow(sh, Some(sdc), Some(&pt_dst), Some(&sz), Some(mdc), Some(&pt_src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
                     SelectObject(mdc, old);
                     if ulw {
-                        ok = SetWindowPos(sh, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok();
+                        let target = SHIELD.lock().unwrap().target;
+                        let put = |z| SetWindowPos(sh, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok();
+                        // 找到的那个窗口可能刚好关了，或者刚取消置顶
+                        ok = put(shield_after(sh, target)) && style(sh) as u32 & WS_EX_TOPMOST.0 != 0 || put(HWND_TOPMOST);
                     }
                 }
                 if !mdc.0.is_null() { let _ = DeleteDC(mdc); }
@@ -2860,6 +2882,49 @@ mod tests {
         // 辅助窗口排在前面还是后面，都归主窗口
         assert_eq!((lead_of(&[(1, 700_000), (2, 40_000)]), lead_of(&[(2, 40_000), (1, 700_000)])), (Some(1), Some(1)));
         assert_eq!((lead_of(&[(3, 5), (4, 5)]), lead_of(&[])), (Some(3), None));
+    }
+    #[test]
+    fn shield_stays_off_the_dock() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let (work, m) = (r(0, 38, 2560, 1529), (35, 22, 45));
+        // 最大化（PyCharm 125% 缩放的实测值）：正好是工作区，不碰顶栏和 Dock
+        assert_eq!(pad(work, m, work), work);
+        // 中间的窗口四边照样留
+        assert_eq!(pad(r(300, 200, 900, 800), m, work), r(265, 178, 935, 845));
+        // 窗口自己伸出工作区时，至少盖得住它
+        assert_eq!(pad(r(-9, 29, 2569, 1538), m, work), r(-9, 29, 2569, 1538));
+        // 副屏在左边
+        assert_eq!(pad(r(-1900, 40, -100, 1000), (28, 18, 36), r(-1920, 30, 0, 1023)), r(-1920, 30, -72, 1023));
+    }
+    /// 只动自己建的小窗口：cargo test live_under_dock -- --ignored --nocapture
+    #[test] #[ignore]
+    fn live_under_dock() {
+        unsafe {
+            unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: w!("DGUnder"), ..Default::default() });
+            eye(HWND(1 as _));
+            std::thread::sleep(Duration::from_millis(500));
+            let mk = |ex, y, h| CreateWindowExW(ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DGUnder"), w!("t"), WS_POPUP | WS_VISIBLE, 500, y, 400, h, None, None, None, None).unwrap();
+            let (win, dock) = (mk(Default::default(), 300, 300), mk(WS_EX_TOPMOST, 560, 60));
+            let order = |x: HWND| { let (mut n, mut h) = (0, GetTopWindow(None).ok()); while let Some(w) = h { if w == x { return n; } n += 1; h = GetWindow(w, GW_HWNDNEXT).ok(); } -1 };
+            // 连着两次：第二次遮罩自己已经在置顶窗口里了
+            for _ in 0..2 {
+                assert!(shield_up(win.0 as isize));
+                let sh = hw(SHIELD.lock().unwrap().hwnd);
+                let v = (order(dock), order(sh), order(win));
+                println!("层级 Dock {} 遮罩 {} 窗口 {}", v.0, v.1, v.2);
+                assert!(IsWindowVisible(sh).as_bool() && v.0 < v.1 && v.1 < v.2);
+                shield_down(win.0 as isize, true);
+                assert!(!IsWindowVisible(sh).as_bool());
+            }
+            // 置顶的窗口：遮罩要在它上面
+            let _ = SetWindowPos(win, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            assert!(shield_up(win.0 as isize));
+            assert!(order(hw(SHIELD.lock().unwrap().hwnd)) < order(win));
+            shield_down(win.0 as isize, true);
+            let _ = DestroyWindow(win);
+            let _ = DestroyWindow(dock);
+        }
     }
     /// 真的建两个窗口，结构和微信一样：cargo test live_shield -- --ignored
     #[test] #[ignore]
