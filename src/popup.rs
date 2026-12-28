@@ -60,7 +60,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -2799,6 +2799,17 @@ impl App {
                     unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
                 });
                 return;
+            }
+            Act::Dav(k @ (1 | 3)) => { crate::dav::ask(k == 1); return self.draw_prefs(); }
+            Act::Dav(k) => {
+                let Some(acc) = crate::dav::begin(k == 0) else { return };
+                let (ui, c) = (self.ctl.0 as isize, (k == 0).then(|| self.cfg.clone()));
+                std::thread::spawn(move || {
+                    let key = if crate::dav::run(acc, c) { crate::backup::LOADED } else { crate::backup::DONE };
+                    PICKED.lock().unwrap().push((key.into(), String::new()));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+                return self.draw_prefs();
             }
             Act::Lock => sys::lock(),
             Act::Sleep => sys::sleep(),

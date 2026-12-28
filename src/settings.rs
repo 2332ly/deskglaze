@@ -1657,10 +1657,33 @@ impl App {
         r.btns(vec![(t!("set.backup.save"), fg, Act::Backup(true)), (t!("set.backup.load"), fg, Act::Backup(false))]);
         r.note(t!("set.backup.note"));
         r.note(t!("set.backup.care"));
+        self.dav_rows(r);
         let last = crate::backup::LAST.lock().unwrap().clone();
         if !last.is_empty() { r.note(&last); }
         r.btns(vec![(t!("menu.quit"), red, Act::Quit)]);
         r.note(&t!("set.ram", crate::plugin::private_bytes() >> 20));
+    }
+
+    /// 备份到 WebDAV
+    fn dav_rows(&self, r: &mut Rows) {
+        use crate::dav;
+        r.head("WebDAV");
+        let (s, fg, red) = (dav::state(), r.g.fg(), rgba(0xFF3B30, 1.0));
+        let mask = "•".repeat(s.acc.pass.chars().count());
+        for (t, k, v) in [(t!("set.dav.url"), dav::URL, &s.acc.url), (t!("set.dav.user"), dav::USER, &s.acc.user), (t!("set.dav.pass"), dav::PASS, &mask)] {
+            let on = r.focus == Some(k);
+            r.field(t, v, on, Act::PlugFocus(k.into()));
+        }
+        if !s.busy.is_empty() { r.note(tr(s.busy)); }
+        else if s.ask {
+            r.note(t!("set.dav.sure"));
+            r.note(t!("set.dav.sure2"));
+            r.btns(vec![(t!("set.dav.yes"), red, Act::Dav(2)), (t!("set.dav.no"), fg, Act::Dav(3))]);
+        } else if !s.acc.url.trim().is_empty() {
+            r.btns(vec![(t!("set.dav.up"), fg, Act::Dav(0)), (t!("set.dav.down"), fg, Act::Dav(1))]);
+        }
+        r.note(t!("set.dav.note"));
+        r.note(t!("set.dav.note2"));
     }
 
     fn sec_anim(&self, r: &mut Rows) {
@@ -2792,6 +2815,7 @@ impl App {
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
         // 搜索不改设置，只收起光标
         if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
+        if crate::dav::mine(&k) { crate::dav::save(); return self.draw_prefs_now(); }
         if let (Some(id), Some(v)) = (p.page.clone(), p.draft.take()) {
             self.cfg.put(&id, &k, v);
         }
@@ -2815,6 +2839,10 @@ impl App {
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
             d.said = "";
             drop(d);
+            return self.draw_pop();
+        }
+        if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
+            crate::dav::edit(k, f);
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };

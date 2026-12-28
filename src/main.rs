@@ -14,6 +14,7 @@ mod canvas;
 mod catalog;
 mod center;
 mod config;
+mod dav;
 mod desk;
 mod dist;
 mod dock;

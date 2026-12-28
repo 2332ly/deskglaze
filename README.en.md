@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | | |
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe under 4 MB, no installer |
-| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 23 built-in styles and 12 layouts |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 23 built-in styles and 13 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone (when it takes over notification banners it changes each app's banner switch, and restores it on exit). The system taskbar comes back automatically after a crash |

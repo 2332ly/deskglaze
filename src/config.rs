@@ -114,9 +114,9 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool }
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false, under: 0.0 } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -239,7 +239,8 @@ impl Opts {
     pub fn low(&self) -> bool { self.bar_on() && self.bar_pos == 1 }
     /// 屏幕顶边 / 底边被顶栏占用的高度
     pub fn bar_top(&self) -> f32 { if self.low() { 0.0 } else { self.bar_total() } }
-    pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { 0.0 } }
+    /// 没隐藏系统任务栏时，Dock 和面板都叠在它上面
+    pub fn bar_bot(&self) -> f32 { if self.low() { self.bar_total() } else { self.under } }
     /// 顶部占位是否随最大化或全屏状态变化。
     pub fn dynamic_top(&self) -> bool { self.bar_on() && !self.low() && self.bar_autohide && self.bar_hide_when == 1 }
     /// 最大化时才收起的顶栏，平时给桌面图标留位。临时唤出不挤压最大化窗口。

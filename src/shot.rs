@@ -1474,6 +1474,25 @@ pub fn run() {
             }
             // 改设置：set:apps_view=2
             "set" => { let (k, v) = v.split_once('=').unwrap_or((v, "1")); with(|a| { let old = a.cfg.clone(); if let Some(x) = a.cfg.pick(k) { *x.0 = v.parse().unwrap_or(0); } if let Some(x) = a.cfg.num(k) { *x.0 = v.parse().unwrap_or(0.0); } if let Some(x) = a.cfg.flag(k) { *x = v == "1"; } a.apply(&old); }); pump(200); }
+            // WebDAV 走一遍：填好、上传、改掉设置、恢复。v 是本机测试服务器的地址
+            "dav" => {
+                let idle = || { let t = Instant::now(); while !dav::state().busy.is_empty() && t.elapsed().as_secs() < 30 { pump(50); } pump(300); };
+                with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(10))); });
+                for (k, t) in [(dav::URL, v), (dav::USER, "u"), (dav::PASS, "p")] {
+                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(|s| *s = t.into()); a.commit(); }));
+                }
+                say(format!("存下来的: {}", std::fs::read_to_string(out.join("webdav.ini")).unwrap_or_default().replace("\r", "").replace('\n', " ")));
+                with(|a| { a.cfg.icon = 61.0; a.run(popup::Act::Dav(0)); });
+                idle();
+                say(format!("上传: {}", backup::LAST.lock().unwrap()));
+                with(|a| { let old = a.cfg.clone(); a.cfg.icon = 33.0; a.apply(&old); a.run(popup::Act::Dav(1)); });
+                pump(100);
+                save("dav-ask");
+                with(|a| a.run(popup::Act::Dav(2)));
+                idle();
+                with(|a| say(format!("恢复: {}；图标大小 33 → {}", backup::LAST.lock().unwrap(), a.cfg.icon)));
+                save("dav-done");
+            }
             // 激活面板后键盘焦点应在面板上，输入应进入搜索框
             "type" => {
                 let mut h = 0;

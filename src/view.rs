@@ -251,6 +251,7 @@ impl App {
     pub fn mask(&mut self) {
         let (b, d) = self.cfg.on_screen(&self.id);
         (self.cfg.no_bar, self.cfg.no_dock) = (!b, !d);
+        self.cfg.under = crate::taskbar::under(self.mon) as f32 / self.scale;
         crate::wall::pick(self.mon);
     }
     /// 在某块屏上执行；None 是主位。可以嵌套，结束后回到原来那块

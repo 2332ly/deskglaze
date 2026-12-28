@@ -696,6 +696,7 @@ impl App {
         }
         // 卡死后要靠它重启；窗口动画预先关掉的系统过渡，异常退出后也由它还原
         else if !cfg!(feature = "shot") { taskbar::spawn_watchdog(); }
+        a.look_under();
         tray::badges(a.cfg.badges);
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
@@ -1035,6 +1036,7 @@ impl App {
             crate::desk::before_change();
             self.timer(T_DESK, 3000);
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
+            self.look_under();
             self.timer(T_RESERVE, 1200);
         }
         if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab {
@@ -1112,7 +1114,7 @@ impl App {
     fn stack(&self, dock: bool, hide: bool) -> f32 {
         let c = &self.cfg;
         // 自动隐藏的顶栏不占地方；上面还有一直显示的 Dock 时，Dock 的位置没变，仍要一起算
-        let bar = if hide && c.bar_autohide && !dock { 0.0 } else { c.bar_bot() };
+        let bar = if hide && c.bar_autohide && c.low() && !dock { 0.0 } else { c.bar_bot() };
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
     /// 各边要占的物理像素：左 上 右 下
@@ -1123,7 +1125,16 @@ impl App {
         // 收起后给屏幕边缘留的一条缝，默认不留
         let thin = if c.bar_on() && c.bar_autohide && c.bar_sliver { 2 } else { 0 };
         let (top, low) = if c.low() { (0, thin) } else { (thin, 0) };
-        [side(1), px(c.top_reserve(self.bar.blocked)).max(top), side(2), px(self.stack(c.dock_room() && c.dock_pos == 0, true)).max(low)]
+        let dock = c.dock_room() && c.dock_pos == 0;
+        // 系统任务栏自己占的那一条不归我们预留；上面叠着 Dock 时才从屏幕底边一起算
+        let bot = if dock || c.low() { self.stack(dock, true) } else { 0.0 };
+        [side(1), px(c.top_reserve(self.bar.blocked)).max(top), side(2), px(bot).max(low)]
+    }
+    /// 看一眼系统任务栏还在不在底边、有多高；返回有没有变
+    pub fn look_under(&mut self) -> bool {
+        let new = taskbar::look_under();
+        if new { self.mask(); }
+        new
     }
     /// 占位、定位、重绘全部
     pub fn arrange(&mut self) { self.arrange_views(crate::desk::Change::Layout); }
@@ -1861,7 +1872,7 @@ impl App {
             Ev::Timer(T_SWITCH_SHOW) => self.switcher_show_due(),
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
-            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
+            Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); if self.look_under() { self.arrange(); } self.each(|a| a.check_reserve()); }
             Ev::Timer(T_TRIM) => {
                 // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
                 self.untimer(T_TRIM);

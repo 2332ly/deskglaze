@@ -16,6 +16,9 @@ pub struct Req<'a> {
     pub redirects: u32,
 }
 
+/// 超过这么大的请求内容分块发送
+const CHUNK: usize = 64 << 10;
+
 pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
@@ -178,7 +181,7 @@ fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String
 
         let no_redir = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
         WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&no_redir)).map_err(|e| werr_at("set redirect", e))?;
-        WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(12000, left)).map_err(|e| werr_at("set timeout", e))?;
+        WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(if body.is_some_and(|b| b.len() > CHUNK) { 120_000 } else { 12000 }, left)).map_err(|e| werr_at("set timeout", e))?;
 
         let mut hstr = String::new();
         for (k, v) in headers {
@@ -186,9 +189,21 @@ fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String
         }
         let hw: Vec<u16> = hstr.encode_utf16().collect();
         let body = if method == "HEAD" { None } else { body.filter(|b| !b.is_empty()) };
-        let (optr, olen) = body.map_or((None, 0), |b| (Some(b.as_ptr() as *const core::ffi::c_void), b.len() as u32));
+        // 大的内容分块发：发送超时按每次调用算，一次全交出去的话，网慢时传不完就被掐断
+        let (first, rest) = body.map_or((None, &[][..]), |b| if b.len() > CHUNK { (None, b) } else { (Some(b), &[][..]) });
+        let (optr, olen) = first.map_or((None, 0), |b| (Some(b.as_ptr() as *const core::ffi::c_void), b.len() as u32));
         let total = body.map_or(0, |b| b.len() as u32);
         WinHttpSendRequest(shared.get(), if hw.is_empty() { None } else { Some(&hw) }, optr, olen, total, 0).map_err(|e| werr_at("send", e))?;
+        for part in rest.chunks(CHUNK) {
+            let mut at = 0;
+            while at < part.len() {
+                left_ms(deadline)?;
+                let mut n = 0u32;
+                WinHttpWriteData(shared.get(), Some(part[at..].as_ptr() as *const _), (part.len() - at) as u32, &mut n).map_err(|e| werr_at("write", e))?;
+                if n == 0 { return Err("发送中断".into()); }
+                at += n as usize;
+            }
+        }
         left_ms(deadline)?;
         WinHttpReceiveResponse(shared.get(), std::ptr::null_mut()).map_err(|e| werr_at("recv", e))?;
 

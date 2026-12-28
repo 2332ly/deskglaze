@@ -116,6 +116,38 @@ fn hide_windows(main: HWND) {
     watch(main);
 }
 
+/// 没被我们隐藏、停在底边的系统任务栏：(显示器, 占了多少物理像素)
+static UNDER: std::sync::Mutex<Vec<(isize, i32)>> = std::sync::Mutex::new(Vec::new());
+pub fn under(mon: isize) -> i32 { UNDER.lock().unwrap().iter().find(|x| x.0 == mon).map_or(0, |x| x.1) }
+/// 任务栏在屏幕底边占多高；停在别的边、缩到屏幕外的都不算
+#[cfg_attr(feature = "shot", allow(dead_code))]
+fn low_strip(s: RECT, r: RECT) -> i32 {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= h || r.top <= (s.top + s.bottom) / 2 || r.bottom < s.bottom - 2 { return 0; }
+    let n = s.bottom - r.top;
+    if n > 8 { n } else { 0 }
+}
+/// 重新量一遍，返回有没有变
+pub fn look_under() -> bool {
+    #[cfg(feature = "shot")]
+    let v: Vec<(isize, i32)> = std::env::var("DESKGLAZE_UNDER").ok().and_then(|n| n.parse().ok()).map(|n| crate::view::displays().iter().map(|i| (i.mon, n)).collect()).unwrap_or_default();
+    #[cfg(not(feature = "shot"))]
+    let v: Vec<(isize, i32)> = if HIDDEN.get() { vec![] } else {
+        use windows::Win32::Graphics::Gdi::*;
+        let v: Vec<_> = bars().into_iter().filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()).filter_map(|h| unsafe {
+            let (mut r, m) = (RECT::default(), MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            (GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(m, &mut i).as_bool()).then(|| (m.0 as isize, low_strip(i.rcMonitor, r))).filter(|x| x.1 > 0)
+        }).collect();
+        // 自动隐藏的任务栏弹出来时也很高，但它不占地方
+        if !v.is_empty() && explorer_tray().is_some_and(|h| abm(ABM_GETSTATE, h, 0) as isize & AUTOHIDE != 0) { vec![] } else { v }
+    };
+    let mut u = UNDER.lock().unwrap();
+    let new = *u != v;
+    *u = v;
+    new
+}
+
 pub fn keep_hidden() {
     if !HIDDEN.get() { return; }
     if let Some(main) = explorer_tray() { hide_windows(main); }
@@ -370,6 +402,18 @@ mod tests {
             assert!(!bottom(screen, bar));
             assert!(!bottom(work, RECT { left: bar.left + 1, ..bar }));
         }
+    }
+    #[test]
+    fn dock_sits_on_the_system_taskbar() {
+        let s = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let bar = |l, t, r, b| low_strip(s, RECT { left: l, top: t, right: r, bottom: b });
+        assert_eq!((bar(0, 1392, 2560, 1440), bar(0, 1438, 2560, 1486)), (48, 0));
+        // 停在上、左、右边
+        assert_eq!((bar(0, 0, 2560, 48), bar(0, 0, 62, 1440), bar(2498, 0, 2560, 1440)), (0, 0, 0));
+        let c = crate::config::Opts { bar: false, under: 48.0, ..Default::default() };
+        assert_eq!((c.bar_bot(), c.bar_top()), (48.0, 0.0));
+        // 自己的栏放在底边时照旧按自己的算
+        assert_eq!(crate::config::Opts { bar: true, bar_pos: 1, bar_h: 40.0, bar_gap: 0.0, ..c }.bar_bot(), 40.0);
     }
     #[test]
     fn strip_on_every_edge() {
