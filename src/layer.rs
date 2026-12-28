@@ -24,6 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 一个插件最多几块
 const MOST: usize = 16;
+/// 图层一共能铺满几块屏：单个插件的、所有插件加起来的。每个像素要占 4 字节，铺满一次 4K 屏就是 32 MB
+const SHEETS: f32 = 4.0;
+const SHEETS_ALL: f32 = 8.0;
+/// 藏起来这么久（秒）就把画面占的内存还回去，要画什么还记着
+const REST: u64 = 30;
 /// 多久看一次周围的布局（毫秒）
 const LOOK: u32 = 120;
 /// 左键已经松开、却一直没收到松开消息，等这么久再补（毫秒）
@@ -96,6 +101,26 @@ pub struct Layer {
     off: (f32, f32), place: Option<(f32, f32)>,
     /// 选中等着对齐，过一阵没动静就取消
     pick: Option<Instant>,
+    /// 从什么时候开始看不见
+    hid: Option<Instant>,
+}
+/// 要占多少像素：没有内容、没有大小的不显示，不占
+fn cost((w, h): (f32, f32), blank: bool) -> f32 { if blank || w < 1.0 || h < 1.0 { 0.0 } else { w * h } }
+/// 从 old 变成 new 还放不放得下；变小总是可以。mine、all 是这个插件、所有插件现在占的，都算上了 old
+fn fits(old: f32, new: f32, mine: f32, all: f32, screen: f32) -> bool { new <= old || mine - old + new <= screen * SHEETS && all - old + new <= screen * SHEETS_ALL }
+/// 看不见的够久了没有；at 记着从何时开始
+fn rested(at: &mut Option<Instant>, shown: bool, now: Instant) -> bool {
+    if shown { *at = None; return false; }
+    now.saturating_duration_since(*at.get_or_insert(now)).as_secs() >= REST
+}
+/// 告诉插件的作者放不下了；一秒可能来几十次，隔一阵才记一条
+fn full(plug: &str, name: &str) {
+    static SAID: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let mut v = SAID.lock().unwrap();
+    v.retain(|x| x.1.elapsed().as_secs() < 30);
+    if v.iter().any(|x| x.0 == plug) { return; }
+    v.push((plug.into(), Instant::now()));
+    crate::plog::add(plug, "warn", &t!("layer.full", name));
 }
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
@@ -107,6 +132,16 @@ impl Layer {
     }
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
+    fn cost(&self) -> f32 { cost(self.size, self.draw.is_empty() && self.glass.is_none()) }
+    /// 看不见又放了很久：位图换成一个点的，下次显示时按记着的内容重画
+    fn rest(&mut self) {
+        if self.surf.w.saturating_mul(self.surf.h) <= 1 { return; }
+        let (x, y) = (self.surf.x, self.surf.y);
+        self.surf.place(x, y, 1, 1);
+        // 系统手里也留着一份，一起换掉；这样不会让窗口露出来
+        self.surf.patch(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |px, _| px.fill(0));
+        (self.dirty, self.reel) = (true, Reel::default());
+    }
     fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
     /// 换到缩放不同的屏
     fn fit(&mut self, g: &Gfx, scale: f32) {
@@ -126,7 +161,7 @@ impl Layer {
     }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
+        Some(Layer { screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
     }
 }
 
@@ -220,6 +255,7 @@ impl App {
             let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else {
                 if l.surf.shown.get() { l.surf.show(false); }
                 l.dirty = true;
+                if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(); }
                 continue;
             };
             // 换了缩放：窗口按新的比例来
@@ -227,6 +263,7 @@ impl App {
             l.surf.follow();
             // 开关了插槽插件、顶栏换了高度，或者显示器挪了地方
             if l.surf.shown.get() && (l.surf.h != l.high(p.scale, self.layer_tall(&p)) || (l.surf.x, l.surf.y) != p.pos(l.at)) { l.dirty = true; }
+            if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(); }
         }
         self.layers = v;
         // 老插件收到的和以前一样；要名字的另写一份
@@ -358,7 +395,9 @@ impl App {
     pub fn layer_put(&mut self) {
         if self.away() { return self.home(|a| a.layer_put()); }
         self.layer_clean();
-        for (plug, p) in std::mem::take(&mut self.plugins.puts) {
+        // 按最大的那块屏算，挪到小屏上不会因此放不下
+        let most = self.spots().map(|(_, p)| { let (w, h) = p.size(); w * h }).fold(0.0, f32::max);
+        for (plug, mut p) in std::mem::take(&mut self.plugins.puts) {
             let k = self.layers.iter().position(|l| l.plug == plug && l.name == p.name);
             if p.gone { if let Some(k) = k { self.layers.remove(k); } continue; }
             let was = k.map(|k| self.layers[k].screen.clone()).unwrap_or_default();
@@ -366,6 +405,19 @@ impl App {
             let (to, open) = (self.spot_or(&tag), self.layer_spot(&tag).is_some_and(|p| !p.full));
             let old = self.spot_or(&was);
             let (sw, sh) = to.size();
+            // 放不下：新的不放，原来有的保持原来的大小
+            let had = k.map(|k| &self.layers[k]);
+            let size = had.map_or((0.0, 0.0), |l| l.size);
+            let blank = p.draw.as_ref().map_or(had.is_none_or(|l| l.draw.is_empty()), |d| d.is_empty()) && p.glass.map_or(had.is_none_or(|l| l.glass.is_none()), |r| r < 0.0);
+            let (before, after) = (had.map_or(0.0, Layer::cost), cost((p.w.unwrap_or(size.0).clamp(0.0, sw), p.h.unwrap_or(size.1).clamp(0.0, sh)), blank));
+            let sum = |own: bool| self.layers.iter().filter(|l| !own || l.plug == plug).map(Layer::cost).sum::<f32>();
+            if after > before && !fits(before, after, sum(true), sum(false), most) {
+                full(&plug, &p.name);
+                if k.is_none() { continue; }
+                (p.w, p.h) = (None, None);
+                // 原来没显示的，也不能靠着加内容显示出来
+                if before == 0.0 { (p.draw, p.glass) = (None, None); }
+            }
             let k = match k {
                 Some(k) => k,
                 None => {
@@ -757,6 +809,43 @@ mod tests {
         assert_eq!(r.0.len(), Reel::MOST);
         r.put(&pic(1.0), vec![8], (1, 1), vec![4; 4]);
         assert_eq!(r.0.len(), 1);
+    }
+    #[test]
+    fn room_for_layers() {
+        let one = 3840.0 * 2160.0;
+        assert_eq!((cost((10.0, 5.0), false), cost((10.0, 5.0), true), cost((0.0, 5.0), false)), (50.0, 0.0, 0.0));
+        // 铺满整块屏的几层没问题，十几层不行
+        let most = (0..MOST).take_while(|n| fits(0.0, one, *n as f32 * one, *n as f32 * one, one)).count();
+        assert_eq!(most, 4);
+        // 所有插件加起来也有上限；缩小、不变总是可以
+        assert!(fits(0.0, one, 0.0, one * 7.0, one) && !fits(0.0, one, 0.0, one * 8.0, one));
+        assert!(fits(one, one, one * 9.0, one * 9.0, one) && fits(one, 1.0, one * 9.0, one * 9.0, one) && !fits(1.0, one, one * 4.0, one * 4.0, one));
+    }
+    #[test]
+    fn rests_after_a_while() {
+        let (t, mut at) = (Instant::now(), None);
+        let s = |n| t + std::time::Duration::from_secs(n);
+        assert!(!rested(&mut at, false, s(0)) && !rested(&mut at, false, s(REST - 1)) && rested(&mut at, false, s(REST)));
+        // 露过面就重新算
+        assert!(!rested(&mut at, true, s(REST)) && !rested(&mut at, false, s(REST + 1)) && !rested(&mut at, false, s(REST * 2)));
+        assert!(rested(&mut at, false, s(REST * 2 + 1)));
+    }
+    /// 释放后窗口不会露出来，要画的还在
+    #[test]
+    fn resting_keeps_the_content() {
+        let mut l = Layer {
+            screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
+            draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),
+            grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None,
+        };
+        l.surf.place(-9000, -9000, 300, 200);
+        assert_eq!(l.surf.pixels().unwrap().len(), 300 * 200 * 4);
+        l.rest();
+        assert_eq!((l.surf.pixels().unwrap().len(), l.dirty, l.size, l.draw.len(), l.surf.shown.get()), (4, true, (300.0, 200.0), 1, false));
+        // 再来一次什么也不做
+        l.dirty = false;
+        l.rest();
+        assert!(!l.dirty);
     }
     #[test]
     fn snaps_to_neighbours() {

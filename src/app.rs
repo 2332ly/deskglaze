@@ -40,6 +40,8 @@ pub const T_FLASH: usize = 13;
 pub const T_ANIM: usize = 14;
 pub const T_STATUS: usize = 15;
 pub const T_WARM: usize = 16;
+/// 刚关掉的应用面板留着的缓存到期
+pub const T_SPARE: usize = 97;
 pub const T_BEAT: usize = 17;
 pub const T_FIT: usize = 18;
 pub const T_CORNER: usize = 19;
@@ -87,6 +89,11 @@ pub const T_SWITCH: usize = 45;
 pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
+/// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
+pub const T_SLIM: usize = 95;
+const SLIM_MS: u32 = 30_000;
+/// 藏着备用的 Alt+Tab 窗口放久了就不留了
+pub const T_SWITCH_OLD: usize = 96;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
@@ -111,6 +118,31 @@ pub static PICKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 pub static APPS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 /// 列表与缓存不同，关闭时需要写盘
 static APPS_NEW: AtomicBool = AtomicBool::new(false);
+/// 哪一次打开的列表已经到了、哪一次的子进程已经断了，对应 APPS_GEN
+static APPS_LISTED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static APPS_DEAD: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// 关掉应用面板后缓存再留多久，马上又打开时不用重读几 MB
+const SPARE_MS: u32 = 30_000;
+/// 后台准备时这么久没有新图标到，就不等了
+const WARM_MS: u32 = 60_000;
+/// 插件、面板、商店的图片解开后一共占多少，超了就清掉最久没用的
+const PICS: usize = 48 << 20;
+/// 一张解好的图片：文件、是不是文件现在的内容、占多少、多久没画过（毫秒）
+struct Pic<'a> { file: &'a str, now: bool, bytes: usize, idle: u128 }
+/// 超过 max 时该清掉哪些，先清旧版本，再清同一文件不再用的大小，最后是最久没画的。
+/// 刚画过的不动，live（岛和图层正显示着）的留着最近用的大小，否则下次重画又要重新读；open 是有面板开着，不动的画面上也可能有
+fn pics_over(v: &[Pic], max: usize, live: impl Fn(&str) -> bool, open: bool) -> Vec<usize> {
+    let mut sum: usize = v.iter().map(|p| p.bytes).sum();
+    if sum <= max { return vec![]; }
+    let mut last: HashMap<&str, u128> = HashMap::new();
+    for p in v.iter().filter(|p| p.now) { let l = last.entry(p.file).or_insert(p.idle); *l = p.idle.min(*l); }
+    let mut o: Vec<(u8, std::cmp::Reverse<u128>, usize)> = v.iter().enumerate().filter(|(_, p)| p.idle >= 10_000).filter_map(|(i, p)| {
+        let at = if !p.now { 0 } else if p.idle > last[p.file] + 2000 { 1 } else if live(p.file) || open && p.idle < 120_000 { return None } else { 2 };
+        Some((at, std::cmp::Reverse(p.idle), i))
+    }).collect();
+    o.sort();
+    o.into_iter().map(|x| x.2).take_while(|i| { let go = sum > max; sum -= v[*i].bytes; go }).collect()
+}
 /// 这次新取到的图标，关闭时并入缓存
 static FRESH: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
 /// 应用面板的图标在 Icons::map 里的键前缀，与 Dock 的图标互不影响
@@ -133,6 +165,7 @@ pub const TIP: &str = "tip:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
+    ctl: HWND,
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
     tx: Sender<(String, String, isize, i32, bool)>,
     helper: RefCell<Option<crate::helper::Helper>>,
@@ -143,6 +176,13 @@ pub struct Icons {
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
+    /// 后台准备时：上次看到取了几个；列表到了、该要的都要了
+    warm_seen: std::cell::Cell<usize>,
+    filled: std::cell::Cell<bool>,
+    /// 刚关掉的面板用的 (底板开关, 缓存)，和磁盘上的一样，到期释放
+    spare: RefCell<Option<(bool, Cache)>>,
+    /// 图片（PIC）上次画的时间
+    drawn: RefCell<HashMap<String, Instant>>,
     /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
@@ -176,22 +216,31 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
+        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
     pub fn apps_open(&self, ctl: HWND, warm: bool) {
         // 后台准备到一半时打开面板：接着用同一个子进程
-        if self.helper.borrow().is_some() { if !warm { self.warming.set(false); } return; }
+        if self.helper.borrow().is_some() {
+            if !self.apps_dead() { if !warm { self.warming.set(false); } return; }
+            // 那个已经断了：收好取到的，重新来
+            self.warm_fail();
+        }
+        let tile = crate::tile::ON.load(SeqCst);
+        if warm && Cache::fresh(tile) { return; }
         APPS_GEN.fetch_add(1, SeqCst);
         FRESH.lock().unwrap().clear();
-        let tile = crate::tile::ON.load(SeqCst);
-        let cached = Cache::load(tile);
-        if warm && cached.as_ref().is_some_and(|c| !c.1.old) { return; }
+        let spare = self.spare.borrow_mut().take().filter(|s| s.0 == tile && s.1.same()).map(|s| s.1);
+        unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); }
+        // 留着的那份和 APPS 里的列表是一起的
+        let cached = match spare { Some(c) => Some((None, c)), None => Cache::load(tile).map(|(v, c)| (Some(v), c)) };
         self.apps_tile.set(tile);
         APPS_NEW.store(cached.is_none(), SeqCst);
-        if let Some((v, c)) = cached { *APPS.lock().unwrap() = v; *self.cache.borrow_mut() = Some(c); }
+        if let Some((v, c)) = cached { if let Some(v) = v { *APPS.lock().unwrap() = v; } *self.cache.borrow_mut() = Some(c); }
         self.warming.set(warm);
+        self.warm_seen.set(0);
+        self.filled.set(false);
         let gen = APPS_GEN.load(SeqCst);
         let ui = ctl.0 as isize;
         let h = crate::helper::Helper::start(
@@ -200,6 +249,7 @@ impl Icons {
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let mut a = APPS.lock().unwrap();
                 if *a != v { *a = v; APPS_NEW.store(true, SeqCst); }
+                APPS_LISTED.store(gen, SeqCst);
                 unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_APPS), LPARAM(0)); }
             },
             move |k, p| {
@@ -208,8 +258,16 @@ impl Icons {
                 FRESH.lock().unwrap().push((k, p));
                 icon_ready(ui);
             },
+            move || {
+                if APPS_GEN.load(SeqCst) != gen { return; }
+                APPS_DEAD.store(gen, SeqCst);
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_APPS), LPARAM(0)); }
+            },
         );
-        match h { Ok(h) => *self.helper.borrow_mut() = Some(h), Err(e) => log(&format!("应用列表进程启动失败: {e}")) }
+        match h {
+            Ok(h) => { *self.helper.borrow_mut() = Some(h); if warm { unsafe { SetTimer(Some(ctl), T_WARM, WARM_MS, None); } } }
+            Err(e) => { log(&format!("应用列表进程启动失败: {e}")); if warm { self.warm_fail(); } }
+        }
     }
     /// 列表到齐：把还没有的图标都要来（过旧的缓存全部重取）
     fn apps_fill(&self) {
@@ -217,6 +275,8 @@ impl Icons {
             let have = self.cache.borrow().as_ref().is_some_and(|c| !c.old && c.get(&i.target).is_some());
             if !have { self.ask(&i.target); }
         }
+        // 系统固定项读完也会走到这里，那时列表不一定到了
+        self.filled.set(APPS_LISTED.load(SeqCst) == APPS_GEN.load(SeqCst));
         self.warm_done();
     }
     fn ask(&self, t: &str) {
@@ -224,8 +284,24 @@ impl Icons {
         if let Some(h) = &*self.helper.borrow() { h.icon(t); self.asked.borrow_mut().insert(t.into()); }
     }
     fn warm_done(&self) {
+        if !self.warming.get() { return; }
+        if self.apps_dead() { return self.warm_fail(); }
         let got = FRESH.lock().unwrap().len();
-        if self.warming.get() && got >= self.asked.borrow().len() { self.apps_close(); }
+        if self.filled.get() && got >= self.asked.borrow().len() { self.apps_close(); }
+    }
+    fn apps_dead(&self) -> bool { APPS_DEAD.load(SeqCst) == APPS_GEN.load(SeqCst) }
+    /// 不等了：取到的照样存下；一个都没有就别动磁盘上的，下次再来
+    fn warm_fail(&self) {
+        log(&format!("应用列表没有取完，已取到 {} 个图标", FRESH.lock().unwrap().len()));
+        if FRESH.lock().unwrap().is_empty() { APPS_NEW.store(false, SeqCst); }
+        self.apps_close();
+    }
+    /// T_WARM 到了：正在后台准备的话看看有没有进展，没有就不等了。返回 false 是没在准备
+    fn warm_wait(&self) -> bool {
+        if !self.warming.get() { return false; }
+        let n = FRESH.lock().unwrap().len();
+        if n > self.warm_seen.replace(n) { unsafe { SetTimer(Some(self.ctl), T_WARM, WARM_MS, None); } } else { self.warm_fail(); }
+        true
     }
     /// 关闭：结束子进程，新取到的图标写入缓存，内存全部归还；名称列表（几十 KB）留着
     pub fn apps_close(&self) {
@@ -238,6 +314,12 @@ impl Icons {
         // 分组里文件的图标不进缓存，每次现取
         let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
         if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
+        // 内容没变：留一会儿，马上又打开时接着用。要写盘的上面拿走了，下次读新的
+        else if let Some(c) = old.filter(|c| !new && !gain && !c.old && !self.warming.get()) {
+            *self.spare.borrow_mut() = Some((self.apps_tile.get(), c));
+            unsafe { SetTimer(Some(self.ctl), T_SPARE, SPARE_MS, None); }
+        }
+        if self.warming.get() { unsafe { let _ = KillTimer(Some(self.ctl), T_WARM); } }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().retain(|k| k.starts_with(TIP));
@@ -264,7 +346,30 @@ impl Icons {
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
         let (t, max_dim) = self.pic_stamp(file);
         let size = size.min(max_dim);
-        self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
+        let k = format!("{PIC}{size}:{t}:{file}");
+        let mut d = self.drawn.borrow_mut();
+        if let Some(x) = d.get_mut(&k) { *x = Instant::now(); } else { d.insert(k.clone(), Instant::now()); }
+        drop(d);
+        self.get(&k, file, 0, size)
+    }
+    fn pic_bytes(k: &str, b: &Option<ID2D1Bitmap>) -> usize { b.as_ref().filter(|_| k.starts_with(PIC)).map_or(0, |b| { let s = unsafe { b.GetPixelSize() }; s.width as usize * s.height as usize * 4 }) }
+    /// 图片占得太多了，该清一清
+    fn pics_full(&self) -> bool { self.map.borrow().iter().map(|(k, b)| Self::pic_bytes(k, b)).sum::<usize>() > PICS }
+    fn pics_trim(&self, live: &[String], open: bool) {
+        let gone: Vec<String> = {
+            let (map, drawn, stamp) = (self.map.borrow(), self.drawn.borrow(), self.stamp.borrow());
+            let v: Vec<(&String, Pic)> = map.iter().filter_map(|(k, b)| {
+                let (t, file) = k.strip_prefix(PIC)?.split_once(':')?.1.split_once(':')?;
+                let bytes = Self::pic_bytes(k, b);
+                // 没解好的不占地方
+                (bytes > 0).then(|| (k, Pic { file, now: stamp.get(file).is_none_or(|s| s.1.to_string() == t), bytes, idle: drawn.get(k).map_or(u128::MAX / 2, |d| d.elapsed().as_millis()) }))
+            }).collect();
+            let (keys, v): (Vec<_>, Vec<_>) = v.into_iter().unzip();
+            pics_over(&v, PICS, |f| live.iter().any(|l| l == f), open).into_iter().map(|i| keys[i].clone()).collect()
+        };
+        let mut map = self.map.borrow_mut();
+        for k in &gone { map.remove(k); }
+        self.drawn.borrow_mut().retain(|k, _| map.contains_key(k));
     }
     /// 图片文件的修改时间和原本的大小，一秒内不重复查
     pub fn pic_stamp(&self, file: &str) -> (u128, i32) {
@@ -284,7 +389,7 @@ impl Icons {
         Some((self.pic(&f, 64)?, round))
     }
     /// 面板关了：释放它的图片，灵动岛正在用的留着；商店还开着时那一页会自己管理
-    pub fn drop_pics(&self, keep: bool, isle: &[String]) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC) || self.pic_used(k, isle)); self.stamp.borrow_mut().retain(|f, _| isle.contains(f)); } }
+    pub fn drop_pics(&self, keep: bool, isle: &[String]) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC) || self.pic_used(k, isle)); self.stamp.borrow_mut().retain(|f, _| isle.contains(f)); let map = self.map.borrow(); self.drawn.borrow_mut().retain(|k, _| map.contains_key(k)); } }
     /// 是不是这些文件的图片；文件改过的话只算最新的那份
     pub fn pic_used(&self, key: &str, files: &[String]) -> bool {
         let Some((t, f)) = key.strip_prefix(PIC).and_then(|k| k.split_once(':')).and_then(|(_, k)| k.split_once(':')) else { return false };
@@ -355,7 +460,8 @@ impl Icons {
         };
         Some((take("wall", &w.mini)?, take("fog", &w.fog)?))
     }
-    pub fn clear(&self) { self.map.borrow_mut().clear(); }
+    pub fn clear(&self) { self.map.borrow_mut().clear(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
+    fn spare_drop(&self) { self.spare.borrow_mut().take(); unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); } }
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
     /// 应用面板的图标由 apps_close 释放
@@ -836,6 +942,8 @@ fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
 
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
+        // 上次导入到一半就断了的，先放回原来的再读设置
+        crate::backup::recover(&crate::config::dir());
         let mut cfg = Config::load();
         // 要赶在开玻璃之前
         let fell = crate::lens::recover(&mut cfg);
@@ -1988,6 +2096,7 @@ impl App {
         }
         if self.layer_due { self.home(|a| a.layer_frame()); }
         if self.g.lost.get() { self.repaint(); }
+        if self.g.grew() { self.timer(T_SLIM, SLIM_MS); }
         crate::fade::tick();
         for p in [&mut self.pop, &mut self.sub, &mut self.prefs, &mut self.toast].into_iter().chain(self.rest.iter_mut().flat_map(|v| [&mut v.pop, &mut v.sub])).flatten() { p.fade_step(); }
         if let Some(o) = self.osd.as_ref().filter(|_| self.osd_fade.moving()) {
@@ -2081,6 +2190,7 @@ impl App {
             a.handle_here(e)
         });
         if self.g.lost.get() { self.repaint(); }
+        if self.g.grew() { self.timer(T_SLIM, SLIM_MS); }
     }
     fn handle_here(&mut self, e: Ev) {
         let h = match &e {
@@ -2293,8 +2403,15 @@ impl App {
                 if sys::moved_ago() < 1500 { return self.timer(T_TRIM, 2000); }
                 // 面板、设置窗口还开着就等它关了再说，否则刚还回去马上又要用
                 if self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()) { return self.timer(T_TRIM, 5000); }
+                self.g.relax();
                 trim();
             }
+            Ev::Timer(T_SLIM) => {
+                // 画面正动着就再等等
+                if sys::moved_ago() < 1500 { return self.timer(T_SLIM, 2000); }
+                if self.g.slim() { self.timer(T_SLIM, SLIM_MS); } else { self.untimer(T_SLIM); }
+            }
+            Ev::Timer(T_SWITCH_OLD) => { self.untimer(T_SWITCH_OLD); self.switcher_cache = None; }
             Ev::Timer(T_STATUS) => {
                 self.untimer(T_STATUS);
                 self.status_due = false;
@@ -2304,7 +2421,8 @@ impl App {
                 self.draw_bars();
             }
             // 提前备好应用面板的缓存，第一次打开也不用等
-            Ev::Timer(T_WARM) => { self.untimer(T_WARM); self.icons.apps_open(self.ctl, true); }
+            Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true); } }
+            Ev::Timer(T_SPARE) => self.icons.spare_drop(),
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
@@ -2759,6 +2877,10 @@ impl App {
                 let (apps, other, shop, more) = self.icons.drain(&self.g);
                 // 用定时器接着来：消息排在绘制前面，直接再发一条会一口气传完
                 if more { self.timer(T_MORE, 1); }
+                if (other || shop) && self.icons.pics_full() {
+                    let (live, open) = (self.live_pics(), self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()));
+                    self.icons.pics_trim(&live, open);
+                }
                 if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || !self.arts.is_empty() || self.shows("tasks") || self.shows("ime") { self.dirty_bars(); } }
                 if other || shop { self.prefs_soon(); }
                 if other { self.home(|a| a.layer_draw()); }
@@ -2973,11 +3095,27 @@ impl App {
 mod tests {
     use super::{
         bar_sample_y, can_raise_panel, chain_coverage, covers_bar_edge, pick_visible_rect, prev_match_color,
-        subtract_span, transient, Kind, Obstruction, OverlayPass,
+        pics_over, subtract_span, transient, Kind, Obstruction, OverlayPass, Pic,
     };
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn pictures_within_budget() {
+        let p = |file, now, bytes, idle| Pic { file, now, bytes, idle };
+        let v = [p("a", true, 10, 0), p("a", true, 10, 30_000), p("a", false, 10, 20_000), p("b", true, 10, 60_000), p("c", true, 10, 90_000), p("d", true, 10, 5_000)];
+        let go = |max, live: &'static str, open| pics_over(&v, max, |f| f == live, open);
+        assert!(go(60, "", false).is_empty(), "没超就不动");
+        // 旧版本、旧大小先走，再是最久没画的
+        assert_eq!((go(50, "", false), go(40, "", false), go(30, "", false)), (vec![2], vec![2, 1], vec![2, 1, 4]));
+        // 正显示着的、刚画过的怎么都不清
+        assert_eq!(go(0, "c", false), [2, 1, 3]);
+        assert_eq!(go(0, "", true), [2, 1]);
+        // 同一张图同时画成两个大小：都算在用
+        let two = [p("a", true, 10, 50_000), p("a", true, 10, 50_500)];
+        assert!(pics_over(&two, 0, |f| f == "a", false).is_empty());
+    }
 
     #[test]
     fn obstruction_scope_respects_monitor_and_overlap() {

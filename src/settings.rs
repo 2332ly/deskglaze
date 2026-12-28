@@ -2308,6 +2308,22 @@ impl App {
             r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
         }
         r.note(t!("set.plugins.note"));
+        self.old_rows(r);
+    }
+    /// 换下来的旧插件占了多少，可以清掉
+    fn old_rows(&self, r: &mut Rows) {
+        use crate::catalog::olds::{mb, state};
+        let (s, fg, red) = (state(self.ctl.0 as isize), r.g.fg(), rgba(0xFF3B30, 1.0));
+        if let Some((n, b)) = s.done { r.note(&t!("set.olds.done", n, mb(b))); }
+        let Some(o) = s.now.filter(|o| o.all > 0) else { return };
+        r.note(&t!("set.olds", o.all, mb(o.bytes)));
+        if o.all > o.free { r.note(&t!("set.olds.kept", o.all - o.free)); }
+        if s.busy { r.note(t!("set.olds.busy")); }
+        else if o.free == 0 { }
+        else if s.ask {
+            r.note(&t!("set.olds.sure", o.free, mb(o.free_bytes)));
+            r.btns(vec![(t!("set.olds.yes"), red, Act::PlugOld(2)), (t!("set.dav.no"), fg, Act::PlugOld(0))]);
+        } else { r.btns(vec![(t!("set.olds.clean"), fg, Act::PlugOld(1))]); }
     }
 
     /// 装着的这个在商店里的情况；商店里没有的是空的
@@ -3069,6 +3085,7 @@ impl App {
                 crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own, self.store_tally());
                 return self.draw_pop();
             }
+            Act::PlugOld(k) => { crate::catalog::olds::act(self.ctl.0 as isize, k); return self.draw_pop(); }
             // 设置值留着，重新装回来还能用
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }
