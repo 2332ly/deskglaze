@@ -1986,6 +1986,21 @@ pub fn run() {
                 emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
                 say(format!("拖 {v}: {was} → {}", state()));
             }
+            // 鼠标移到应用面板的应用、搜索框、空白处和右键菜单上，看光标是不是小手
+            "hand" => {
+                with(|a| a.command(":apps:3", "")); pump(2500);
+                let see = |n: &str, f: &dyn Fn(&popup::Act) -> bool, sub: bool| {
+                    let mut q = None;
+                    with(|a| if let Some(p) = if sub { a.sub.as_ref() } else { a.pop.as_ref() } { q = p.hits.iter().rev().find(|x| f(&x.1)).map(|x| (p.surf.hwnd.0 as isize, ((x.0.x + x.0.w / 2.0) * a.scale) as i32, ((x.0.y + x.0.h / 2.0) * a.scale) as i32)); });
+                    let Some((h, x, y)) = q else { return say(format!("{n}: 没找到")) };
+                    emit(Ev::Move(h, x, y)); pump(150);
+                    say(format!("{n}: 小手 {}", settings::cursor(h) == windows::Win32::UI::WindowsAndMessaging::IDC_HAND));
+                    if n == "应用" { emit(Ev::Down(h, 1, x, y)); emit(Ev::Up(h, 1, x, y)); pump(400); }
+                };
+                see("搜索框", &|a| matches!(a, popup::Act::AppsFocus), false);
+                see("应用", &|a| matches!(a, popup::Act::App(_)), false);
+                see("右键菜单", &|_| true, true);
+            }
             // 点开设置窗口里的第一个下拉菜单，看它出现在哪
             "setdrop" => {
                 let mut q = None;

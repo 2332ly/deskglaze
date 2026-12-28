@@ -486,6 +486,20 @@ impl Popup {
     pub(crate) fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
     pub fn unfind(&mut self) { self.find.clear(); self.found.clear(); self.finding = false; self.sel = 0; }
     pub fn hit_act(&self) -> Option<Act> { self.hit().map(|i| self.hits[i].1.clone()) }
+    /// 鼠标下面的东西能点，光标要变成小手
+    fn hand(&self) -> bool { self.hit().is_some_and(|i| clickable(&self.hits[i])) }
+}
+
+/// 应用面板、菜单里登记的这一块是不是能点的东西。空白处和输入框虽然也接点击，但不算
+fn clickable((r, a): &(R, Act)) -> bool {
+    use crate::launcher::Do;
+    match a {
+        Act::None | Act::AppsFocus | Act::Group(Do::NameFocus) => false,
+        Act::Keys(k) => !k.is_empty(),
+        // 展开的分组：右上角的叉算，点外面收起的那一大片不算
+        Act::Group(Do::CloseFolder) => r.w.max(r.h) < 60.0,
+        _ => true,
+    }
 }
 
 pub fn edit_menu() -> Vec<Mi> {
@@ -2034,7 +2048,8 @@ impl App {
         // 用方向键选的结果，鼠标真正移动后再清掉
         if !matches!(p.kind, Kind::Settings) && (!is_apps || (m.0 - old.0).abs() > 0.5 || (m.1 - old.1).abs() > 0.5) { p.sel = 0; }
         let cleared_panel_sel = is_panel && was_sel > 0 && p.sel == 0;
-        if matches!(p.kind, Kind::Settings) { crate::settings::edge(h, p.hit_act()); }
+        if matches!(p.kind, Kind::Settings) { crate::settings::edge(h, p.hit_act(), false); }
+        else if is_apps || is_menu { crate::settings::edge(h, None, p.hand()); }
         if cleared_panel_sel {
             if let Some(a) = sel_act { self.panel_set(&a, ""); }
             else { self.draw_pop(); }
@@ -2107,7 +2122,7 @@ impl App {
                 return;
             }
             if self.pop.as_ref().is_some_and(|p| p.grip.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on)) { return; }
-            crate::settings::edge(h, None);
+            crate::settings::edge(h, None, false);
             self.untimer(T_APPS_TIP);
             if self.menu_sub_hwnd == h { self.cancel_menu_sub(); }
             if let Some(p) = &mut self.pop { p.mouse = (-1.0, -1.0); p.tip_key.clear(); p.tip_ready = false; }
@@ -3806,6 +3821,19 @@ mod tests {
         p.apps_backspace(true);
         assert!(p.query.is_empty());
         assert!(!p.sel_all);
+    }
+    #[test]
+    fn hand_only_over_things_to_click() {
+        use crate::launcher::Do;
+        let (small, wide) = (R::new(0.0, 0.0, 26.0, 26.0), R::new(0.0, 0.0, 900.0, 40.0));
+        for (r, a, want) in [
+            (small, Act::App("a".into()), true), (small, Act::AppsTab(1), true), (small, Act::Keys(vec![VK_F]), true),
+            (small, Act::None, false), (small, Act::AppsFocus, false), (small, Act::Group(Do::NameFocus), false), (wide, Act::Keys(vec![]), false),
+            (small, Act::Group(Do::CloseFolder), true), (wide, Act::Group(Do::CloseFolder), false),
+        ] {
+            let x = (r, a);
+            assert_eq!(clickable(&x), want, "{:?}", x.1);
+        }
     }
     #[test]
     fn prefs_up_needs_a_matching_press() {

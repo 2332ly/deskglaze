@@ -634,17 +634,18 @@ fn px(v: f32) -> String { format!("{v:.0}") }
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 fn auto_px(v: f32) -> String { if v == 0.0 { t!("set.auto").into() } else { px(v) } }
 
-/// 鼠标在设置窗口的哪条边上：(窗口, 边)，决定光标形状
+/// 鼠标在哪个窗口的什么地方：设置窗口的哪条边，或者能点的东西（HAND），决定光标形状
+const HAND: u8 = 16;
 static EDGE: std::sync::Mutex<(isize, u8)> = std::sync::Mutex::new((0, 0));
 pub fn cursor(h: isize) -> PCWSTR {
     let (w, e) = *EDGE.lock().unwrap();
-    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, _ => IDC_ARROW }
+    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, HAND => IDC_HAND, _ => IDC_ARROW }
 }
-/// 鼠标移到了设置窗口的 a 上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
-pub fn edge(h: isize, a: Option<Act>) {
-    let e = if let Some(Act::WinSize(e)) = a { e } else { 0 };
+/// 鼠标移到了设置窗口的 a 上，或者别的面板里能点的东西上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
+pub fn edge(h: isize, a: Option<Act>, hand: bool) {
+    let e = if let Some(Act::WinSize(e)) = a { e } else if hand { HAND } else { 0 };
     let old = std::mem::replace(&mut *EDGE.lock().unwrap(), (h, e));
-    if old.1 != e { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
+    if old != (h, e) { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
 }
 
 impl App {
