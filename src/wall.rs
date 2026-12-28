@@ -283,31 +283,52 @@ fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
     }
 }
 
-/// 屏幕上一行像素的代表色（按亮度取中位数，避开文字和图标）
+/// 一次取几行
+const ROWS: i32 = 3;
+/// 几行像素的代表色。每行按亮度取中位数，避开文字和图标；再取各行里居中的，避开横着的细边：
+/// Edge 地址栏有焦点时，蓝框的上边几乎横贯整个窗口，只看一行会把整条顶栏染蓝
+fn typical(px: &[u8], w: usize) -> Option<u32> {
+    let mid = |mut v: Vec<(u32, u32)>| { if v.is_empty() { return None; } let m = v.len() / 2; Some(*v.select_nth_unstable(m).1) };
+    mid(px.chunks_exact(w * 4).filter_map(|r| mid(r.chunks_exact(4).step_by(7).map(|p| ((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)).collect())).collect()).map(|c| c.1)
+}
+/// 屏幕上从 y 开始往下几行像素的代表色
 pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
     if w < 32 { return None; }
     unsafe {
         let sd = GetDC(None);
         let md = CreateCompatibleDC(Some(sd));
-        let b = CreateCompatibleBitmap(sd, w, 1);
+        let b = CreateCompatibleBitmap(sd, w, ROWS);
         let old = SelectObject(md, b.into());
-        let ok = BitBlt(md, 0, 0, w, 1, Some(sd), x, y, SRCCOPY).is_ok();
+        let ok = BitBlt(md, 0, 0, w, ROWS, Some(sd), x, y, SRCCOPY).is_ok();
         SelectObject(md, old);
         // 一行就有整个屏幕那么宽，不能用给图标准备的限制
         let px = crate::gfx::dib_any(b, 16384).filter(|_| ok).map(|d| d.2);
         let _ = DeleteObject(b.into());
         let _ = DeleteDC(md);
         ReleaseDC(None, sd);
-        let px = px?;
-        let mut v: Vec<(u32, u32)> = px.chunks_exact(4).step_by(7).map(|p| ((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)).collect();
-        let m = v.len() / 2;
-        Some(v.select_nth_unstable(m).1.1)
+        typical(&px?, w as usize)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thin_lines_do_not_tint() {
+        // 一行 100 像素：前 n 个是 a，其余是 b
+        let row = |a: [u8; 4], n: usize, b: [u8; 4]| (0..100).flat_map(move |i| if i < n { a } else { b }).collect::<Vec<u8>>();
+        let (bar, blue, text) = ([0xF7, 0xF7, 0xF7, 255], [0x20, 0x68, 0xE8, 255], [0x20, 0x20, 0x20, 255]);
+        let plain = row(bar, 100, bar);
+        // 蓝边落在哪一行都不影响；文字、图标占不到一半也不影响
+        for i in 0..3 {
+            let mut v = vec![plain.clone(), row(text, 30, bar), plain.clone()];
+            v[i] = row(bar, 10, blue);
+            assert_eq!(typical(&v.concat(), 100), Some(0xF7F7F7), "{i}");
+        }
+        // 本来就是整片蓝色的窗口仍旧跟着变蓝
+        assert_eq!(typical(&row(blue, 100, blue).repeat(3), 100), Some(0xE86820));
+        assert_eq!(typical(&[], 100), None);
+    }
     #[test]
     fn shades_by_place() {
         // 左半黑右半白

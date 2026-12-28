@@ -1539,8 +1539,8 @@ impl App {
             let (vis, zoomed) = unsafe { let _ = GetWindowRect(h, &mut r); (IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(), IsZoomed(h).as_bool()) };
             let here = view::mon_of(f) == self.mon;
             if vis && here && (zoomed || (if low { r.bottom >= edge - 2 } else { r.top <= edge + 2 } && r.right - r.left >= (s.right - s.left) * 95 / 100)) {
-                // 跟随颜色：取顶栏正下方一行；取不到时沿用上次
-                let c = if k == 2 { crate::wall::row(s.left, if low { r.bottom.min(edge) - 4 } else { r.top.max(edge) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
+                // 跟随颜色：取紧挨着顶栏的几行；取不到时沿用上次
+                let c = if k == 2 { crate::wall::row(s.left, if low { r.bottom.min(edge) - 4 } else { r.top.max(edge) + 1 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
                 n = Some((k, c));
             }
         }
@@ -1549,7 +1549,7 @@ impl App {
             let (s, mut r) = (self.screen, RECT::default());
             unsafe { let _ = GetWindowRect(tasks::hw(self.bar.back), &mut r); }
             let bh = (self.cfg.bar_total() * self.scale).round() as i32;
-            let c = if k == 2 { crate::wall::row(s.left, if self.cfg.low() { r.bottom.min(s.bottom - bh) - 4 } else { r.top.max(s.top + bh) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
+            let c = if k == 2 { crate::wall::row(s.left, if self.cfg.low() { r.bottom.min(s.bottom - bh) - 4 } else { r.top.max(s.top + bh) + 1 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
             n = Some((k, c));
         }
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
