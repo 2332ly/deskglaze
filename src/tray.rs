@@ -1260,6 +1260,13 @@ fn record(d: &TrayData) -> bool {
     let guid = (n.flags & 0x20 != 0).then_some(n.guid);
     let uid = n.uid;
     let same = move |i: &Icon| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid };
+    // 从工具栏补来的图标不知道 GUID，应用按 GUID 来更新时先认下，免得多出一个
+    if let Some(g) = guid {
+        let mut l = ICONS.lock().unwrap();
+        if !l.iter().any(same) {
+            if let Some(i) = l.iter_mut().find(|i| i.guid.is_none() && i.since.is_none() && i.hwnd == hwnd && i.uid == uid) { i.guid = Some(g); }
+        }
+    }
     // 查进程和注册表较慢，不能占着锁
     let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(same);
     let mut new = Icon { hwnd, uid, guid, ..Default::default() };
@@ -1307,7 +1314,7 @@ fn record(d: &TrayData) -> bool {
     l.retain(live);
     drop(l);
     // 没登记过却来「更新」：它登记时我们没收到，图标画得出来，点击却不知道发给谁
-    if fresh && d.msg == 1 { ask(hwnd); }
+    if fresh && d.msg == 1 { ask(hwnd); audit_soon(2000); }
     // 重新登记时 Explorer 里已经有这个图标，会回答「失败」；照搬的话应用就不再声明协议版本，
     // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键
     matches!(d.msg, 0 | 4)
@@ -1547,6 +1554,7 @@ fn place(spot: Option<RECT>, bar: RECT, more: Option<RECT>) -> Option<RECT> {
 // 第一位偶尔会被 Explorer 占走几十毫秒（有窗口关闭时），这期间应用登记的图标只有它收到；
 // 比我们先启动、又不理会「任务栏重建」的应用也只有它知道。它有哪些图标问不出来，
 // 但可以拿着 (窗口, 编号) 问它「这个图标在哪」，答得出就是有。编号从它记在注册表里的历史图标来。
+// Windows 10 不记历史，改为直接读它的托盘工具栏。
 const WM_AUDIT: u32 = WM_APP + 11;
 static AUDIT_DUE: AtomicBool = AtomicBool::new(false);
 static AUDITING: AtomicBool = AtomicBool::new(false);
@@ -1607,6 +1615,100 @@ fn past_image(p: &Past) -> Option<Vec<u8>> {
         Some(b)
     }
 }
+// Windows 10 没有上面那份历史，但它的托盘是三条普通的工具栏（任务栏上的、刚登记临时提上来的、溢出区的），每个按钮带着图标的完整登记信息
+
+/// Windows 10 托盘工具栏上的一个图标
+#[derive(Clone, Debug, PartialEq)]
+struct Btn { hwnd: isize, uid: u32, cbmsg: u32, version: u32, hicon: isize, exe: String, tip: String, hidden: bool }
+/// 每个按钮附带的数据读这么长：窗口 0、编号 8、回调消息 12、协议版本 20、图标 24、程序路径 48（260 字）、提示文字 568
+const BTN: usize = 824;
+/// 结构没有公开，凡是对不上的都不要
+fn button(b: &[u8; BTN], state: u8) -> Option<Btn> {
+    let d = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let q = |o: usize| (d(o) as u64 | (d(o + 4) as u64) << 32) as isize;
+    let text = |o: usize, n: usize| wstr(&(0..n).map(|i| u16::from_le_bytes([b[o + i * 2], b[o + i * 2 + 1]])).collect::<Vec<_>>());
+    let x = Btn { hwnd: q(0), uid: d(8), cbmsg: d(12), version: d(20), hicon: q(24), exe: text(48, 260), tip: text(568, 128), hidden: state & 8 != 0 };
+    (x.hwnd != 0 && x.version <= 4).then_some(x)
+}
+/// 记下的路径和窗口所属的程序对得上；Explorer 读不到路径时是空的
+fn same_file(saved: &str, exe: &str) -> bool {
+    let name = |s: &str| s.rsplit('\\').next().unwrap_or("").to_lowercase();
+    saved.is_empty() || name(saved) == name(exe)
+}
+/// Explorer 托盘工具栏上的所有图标；Windows 11 没有这几条工具栏，返回空
+fn buttons(ex: HWND) -> Vec<Btn> {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Memory::*;
+    use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::Controls::{TBBUTTON, TB_BUTTONCOUNT, TB_GETBUTTON};
+    let child = |p: Option<HWND>, c: PCWSTR| unsafe { FindWindowExW(p, None, c, None) }.ok().filter(|h| !h.0.is_null());
+    let area = child(Some(ex), w!("TrayNotifyWnd"));
+    let bars = [
+        area.and_then(|h| child(Some(h), w!("SysPager"))).and_then(|h| child(Some(h), w!("ToolbarWindow32"))),
+        area.and_then(|h| child(Some(h), w!("ToolbarWindow32"))),
+        child(None, w!("NotifyIconOverflowWindow")).and_then(|h| child(Some(h), w!("ToolbarWindow32"))),
+    ];
+    let pid = crate::taskbar::pid_of(ex);
+    let bars: Vec<HWND> = bars.into_iter().flatten().filter(|h| crate::taskbar::pid_of(*h) == pid).collect();
+    let mut v = vec![];
+    if bars.is_empty() { return v; }
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else { return v };
+        // 工具栏只会把按钮写进它自己进程的内存，得在那边借一小块来接
+        let at = VirtualAllocEx(p, None, size_of::<TBBUTTON>(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        let mut late = false;
+        if !at.is_null() {
+            let ask = |h: HWND, m: u32, w: usize, l: isize| { let mut r = 0usize; (SendMessageTimeoutW(h, m, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 300, Some(&mut r)).0 != 0).then_some(r) };
+            'all: for h in bars {
+                let Some(n) = ask(h, TB_BUTTONCOUNT, 0, 0) else { break };
+                for i in 0..n.min(256) {
+                    let Some(ok) = ask(h, TB_GETBUTTON, i, at as isize) else { late = true; break 'all };
+                    let (mut t, mut b) = (TBBUTTON::default(), [0u8; BTN]);
+                    if ok == 0 || ReadProcessMemory(p, at, &mut t as *mut _ as _, size_of::<TBBUTTON>(), None).is_err() { continue; }
+                    if ReadProcessMemory(p, t.dwData as _, b.as_mut_ptr() as _, BTN, None).is_err() { continue; }
+                    v.extend(button(&b, t.fsState));
+                }
+            }
+            // 没等到回应的那条消息它以后可能还会处理，这时收回内存会让它写坏别处，宁可留着这一小块
+            if !late { let _ = VirtualFreeEx(p, at, 0, MEM_RELEASE); }
+        }
+        let _ = CloseHandle(p);
+    }
+    v
+}
+/// 照工具栏补上我们没有的图标。返回要不要过一会儿再看：先请应用自己来登记，请不动才补
+fn audit_buttons(ex: HWND) -> bool {
+    let (me, shell) = (std::process::id(), crate::taskbar::pid_of(ex));
+    let known = |h: isize, uid: u32| ICONS.lock().unwrap().iter().any(|i| i.hwnd == h && i.uid == uid);
+    OWED.lock().unwrap().retain(|(k, t)| t.elapsed() < Duration::from_secs(600) && !known(k.0, k.1));
+    let mut again = false;
+    for b in buttons(ex) {
+        // 只收到过「更新」、没收到登记的：图标有了，缺的是点击发给谁
+        if b.cbmsg != 0 {
+            if let Some(i) = ICONS.lock().unwrap().iter_mut().find(|i| i.hwnd == b.hwnd && i.uid == b.uid && i.cbmsg == 0) { (i.cbmsg, i.version) = (b.cbmsg, b.version); }
+        }
+        // 程序被强行结束后，它的图标还会留在工具栏上，直到鼠标划过
+        let pid = crate::taskbar::pid_of(HWND(b.hwnd as _));
+        if pid == 0 || pid == me || pid == shell || known(b.hwnd, b.uid) { continue; }
+        let Some(exe) = crate::tasks::exe_of(pid).filter(|e| same_file(&b.exe, e)) else { continue };
+        let key = (b.hwnd, b.uid, None);
+        let asked = OWED.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.elapsed());
+        match owe(asked) {
+            Owe::Adopt => {
+                let px = crate::gfx::hicon_pixels(HICON(b.hicon as _)).or_else(|| crate::tasks::shell_icon(&exe, 32));
+                take_in(Icon { hwnd: b.hwnd, uid: b.uid, cbmsg: b.cbmsg, version: b.version, hidden: b.hidden, tip: b.tip, ..Default::default() }, pid, &exe, px);
+            }
+            w => {
+                if w == Owe::Ask {
+                    OWED.lock().unwrap().push((key, Instant::now()));
+                    unsafe { let _ = SendNotifyMessageW(HWND(b.hwnd as _), created(), WPARAM(0), LPARAM(0)); }
+                }
+                again = true;
+            }
+        }
+    }
+    again
+}
 /// Shell_NotifyIconGetRect 发给任务栏的那句话：问图标多大（问位置是 1）。有这个图标才答得出大小
 fn ask_size(hwnd: isize, uid: u32, guid: Option<GUID>) -> [u8; 40] {
     let mut b = [0u8; 40];
@@ -1658,6 +1760,9 @@ fn audit() {
         send(h);
     }
     let past = past_icons();
+    if past.is_empty() {
+        if let Some(ex) = crate::taskbar::explorer_tray() { again |= audit_buttons(ex); }
+    }
     if let Some(ex) = crate::taskbar::explorer_tray().filter(|_| !past.is_empty()) {
         // Explorer 没回应就不再问了，下次再对
         let hung = std::cell::Cell::new(false);
@@ -1712,19 +1817,21 @@ fn audit() {
 /// 应用以后再来更新时会把缺的补上
 fn adopt(hwnd: isize, pid: u32, exe: &str, p: &Past) {
     let px = past_image(p).and_then(|b| crate::tasks::image_bytes(&b, 32)).or_else(|| crate::tasks::shell_icon(exe, 32));
+    take_in(Icon { hwnd, uid: p.uid.filter(|_| p.guid.is_none()).unwrap_or(0), guid: p.guid, tip: p.tip.clone(), ..Default::default() }, pid, exe, px);
+}
+/// 把补来的图标放进列表，x 里是已经知道的登记信息；没有图的不要
+fn take_in(x: Icon, pid: u32, exe: &str, px: Option<(u32, Vec<u8>)>) {
     let Some(px) = px else { return };
-    let uid = p.uid.filter(|_| p.guid.is_none()).unwrap_or(0);
     let mut wont = Wont::default();
     wont.see(print_of(&px), Instant::now());
     let x = Icon {
-        wont,
-        hwnd, uid, guid: p.guid, tip: p.tip.clone(), promoted: promoted(exe, uid), px: Some(px), rev: REV.fetch_add(1, Ordering::Relaxed),
-        exe: exe.to_string(), aumid: crate::tasks::process_aumid(pid).unwrap_or_default(), seat: Seat { pid, start: crate::tasks::start_of(pid), ..Default::default() }, ..Default::default()
+        wont, promoted: promoted(exe, x.uid), px: Some(px), rev: REV.fetch_add(1, Ordering::Relaxed),
+        exe: exe.to_string(), aumid: crate::tasks::process_aumid(pid).unwrap_or_default(), seat: Seat { pid, start: crate::tasks::start_of(pid), ..Default::default() }, ..x
     };
     {
         let mut l = ICONS.lock().unwrap();
         // 查的这会儿它自己来登记了
-        if l.iter().any(|i| match x.guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid }) { return; }
+        if l.iter().any(|i| match x.guid { Some(g) => i.guid == Some(g), None => i.hwnd == x.hwnd && i.uid == x.uid }) { return; }
         SEATED.store(true, Ordering::Relaxed);
         sit(&mut l, x, &mut KEPT.lock().unwrap(), Instant::now());
     }
@@ -1799,6 +1906,36 @@ mod tests {
         // 到期后放行一条试探，成功则要求重新登记，且只要求一次
         assert!(g.open(t + PAUSE) && g.done(true, t + PAUSE));
         assert!(g.open(t + PAUSE) && !g.done(true, t + PAUSE));
+    }
+    #[test]
+    fn toolbar_button() {
+        let mut b = [0u8; BTN];
+        let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+        let w = |s: &str| s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+        for (o, v) in [(0, 0x502fcu32), (8, 7), (12, 0x8001), (16, 0x400000), (20, 4), (24, 0x21021d)] { put(o, &v.to_le_bytes()); }
+        put(48, &w("C:\\dg\\App.exe"));
+        put(568, &w("豆包"));
+        let x = button(&b, 4).unwrap();
+        assert_eq!(x, Btn { hwnd: 0x502fc, uid: 7, cbmsg: 0x8001, version: 4, hicon: 0x21021d, exe: "C:\\dg\\App.exe".into(), tip: "豆包".into(), hidden: false });
+        assert!(button(&b, 12).unwrap().hidden);
+        assert!(same_file(&x.exe, "c:\\DG\\app.exe") && same_file("", "c:\\a.exe") && same_file("{7C5A40EF}\\ms\\a.exe", "C:\\Program Files\\ms\\a.exe") && !same_file(&x.exe, "c:\\b.exe"));
+        // 版本号不可能这么大：结构变了，不能信
+        b[20] = 9;
+        assert_eq!(button(&b, 4), None);
+        assert_eq!(button(&[0; BTN], 4), None);
+    }
+    #[test]
+    fn guid_joins_adopted() {
+        let _one = ONE.lock().unwrap();
+        let hw = unsafe { GetDesktopWindow() }.0 as isize;
+        ICONS.lock().unwrap().push(Icon { hwnd: hw, uid: 78, cbmsg: 5, version: 4, rev: 1, ..Default::default() });
+        let mut d: TrayData = unsafe { std::mem::zeroed() };
+        let g = GUID::from_u128(109);
+        (d.msg, d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.guid) = (1, hw as u32, 78, 0x20, g);
+        record(&d);
+        let l: Vec<_> = ICONS.lock().unwrap().iter().filter(|i| i.uid == 78).map(|i| (i.guid, i.cbmsg, i.version)).collect();
+        ICONS.lock().unwrap().retain(|i| i.uid != 78);
+        assert_eq!(l, [(Some(g), 5, 4)]);
     }
     #[test]
     fn blinking() {
