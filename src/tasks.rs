@@ -267,9 +267,34 @@ pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
     probe.found
 }
 
+/// Scoop 每个版本放一个文件夹，另有 current 链接指向在用的那个：apps\\arke\\0.15.1\\arke.exe → apps\\arke\\current\\arke.exe。
+/// 系统报告的总是版本文件夹，更新一次就变，不能拿来认应用，存成固定项还会一直打开旧版。
+/// 只有 current 确实是链接、里面也有这个文件时才换，其余的原样返回
+pub fn steady(p: &str) -> std::borrow::Cow<'_, str> {
+    use std::os::windows::fs::MetadataExt;
+    // 列窗口时每个窗口都会问，换成功的记下来，不用每次都查磁盘
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+    let low = p.to_ascii_lowercase();
+    for (i, _) in low.match_indices("\\apps\\") {
+        let root = i + 6;
+        let mut v = p[root..].splitn(3, '\\');
+        let (Some(app), Some(ver), Some(rest)) = (v.next(), v.next(), v.next()) else { continue };
+        if app.is_empty() || ver.is_empty() || rest.is_empty() || ver.eq_ignore_ascii_case("current") { continue; }
+        if let Some(s) = SEEN.lock().unwrap().get(&low) { return s.clone().into(); }
+        let now = format!("{}{app}\\current", &p[..root]);
+        // 0x400 = FILE_ATTRIBUTE_REPARSE_POINT
+        if !std::fs::symlink_metadata(&now).is_ok_and(|m| m.file_attributes() & 0x400 != 0) { continue; }
+        let to = format!("{now}\\{rest}");
+        if !std::path::Path::new(&to).is_file() { continue; }
+        SEEN.lock().unwrap().insert(low, to.clone());
+        return to.into();
+    }
+    p.into()
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
-    let e = exe.to_lowercase();
+    let e = steady(exe).to_lowercase();
     // 浏览器安装的网页应用各自独立成组
     if aumid.contains("_crx_") || aumid.contains("-pwa") { return format!("{e}|{}", aumid.to_lowercase()); }
     e
@@ -861,7 +886,7 @@ pub fn target_key(t: &str) -> String {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
         if a.contains('!') { return a.to_lowercase(); }
-        if let Some(p) = appsfolder_exe(t) { return p.to_lowercase(); }
+        if let Some(p) = appsfolder_exe(t) { return steady(&p).to_lowercase(); }
         return a.to_lowercase();
     }
     if t.to_lowercase().ends_with(".lnk") {
@@ -872,7 +897,7 @@ pub fn target_key(t: &str) -> String {
             return prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
         }
     }
-    t.to_lowercase()
+    steady(t).to_lowercase()
 }
 
 fn appsfolder_exe(t: &str) -> Option<String> {
@@ -2205,6 +2230,49 @@ mod prog_tests {
         assert_eq!(tray_main(&a, &[b]), a);
     }
 
+    /// 照 Scoop 的样子搭一个：更新前后、固定的是哪种路径，都认成同一个应用
+    #[test]
+    fn scoop_updates_keep_the_same_app() {
+        let root = std::env::temp_dir().join(format!("deskglaze-scoop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("Apps\\Arke");
+        for v in ["0.15.1", "0.15.2"] { std::fs::create_dir_all(app.join(v)).unwrap(); std::fs::write(app.join(v).join("Arke.exe"), "").unwrap(); }
+        let at = |v: &str| app.join(v).join("Arke.exe").to_string_lossy().into_owned();
+        // 还没有链接：各是各的
+        assert_eq!(steady(&at("0.15.1")), at("0.15.1"));
+        let link = |v: &str| {
+            let _ = std::fs::remove_dir(app.join("current"));
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(app.join("current")).arg(app.join(v)).output().unwrap().status.success());
+        };
+        let key = at("current").to_lowercase();
+        for v in ["0.15.1", "0.15.2"] {
+            link(v);
+            assert_eq!((key_for(&at(v), ""), pin_key(&at("0.15.1"), ""), pin_key(&at("current"), "")), (key.clone(), key.clone(), key.clone()));
+            assert!(crate::tray::matches_key(&key, &at(v), ""));
+        }
+        assert_eq!(steady(&at("0.15.1")), at("current"));
+        // current 里没有的程序不换，免得打不开
+        std::fs::write(app.join("0.15.1\\old.exe"), "").unwrap();
+        let old = app.join("0.15.1\\old.exe").to_string_lossy().into_owned();
+        assert_eq!(steady(&old), old);
+        // 同名的普通文件夹不算
+        std::fs::create_dir_all(root.join("apps\\x\\current")).unwrap();
+        std::fs::create_dir_all(root.join("apps\\x\\1")).unwrap();
+        for d in ["current", "1"] { std::fs::write(root.join("apps\\x").join(d).join("x.exe"), "").unwrap(); }
+        let x = root.join("apps\\x\\1\\x.exe").to_string_lossy().into_owned();
+        assert_eq!(steady(&x), x);
+        for s in ["", "\\apps\\", "C:\\apps\\a", "C:\\apps\\a\\1\\", "shell:AppsFolder\\a!b", "D:\\应用\\apps\\微信\\1\\微信.exe"] { assert_eq!(steady(s), s); }
+        // 以前固定的旧路径读进来就换掉；更新后又固定过一次的，不留两份
+        let mut c = crate::config::Config::default();
+        c.pins = [at("0.15.1"), at("0.15.2"), old.clone()].map(|t| crate::config::Pin { name: "a".into(), target: t, ..Default::default() }).to_vec();
+        c.icons = vec![(at("0.15.1").to_lowercase(), "C:\\a.png".into()), ("#bell".into(), "b".into())];
+        c.settle();
+        assert_eq!(c.pins.iter().map(|p| p.target.clone()).collect::<Vec<_>>(), [at("current"), old]);
+        assert_eq!((c.image(&key), c.image("#bell")), (Some("C:\\a.png"), Some("b")));
+        // 先拆链接，免得删到链接指着的地方
+        std::fs::remove_dir(app.join("current")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn reveal_path_resolves_local_and_skips_uwp() {
         assert_eq!(reveal_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);

@@ -582,6 +582,7 @@ impl App {
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
                 None => {
                     let target = if !w.open.0.is_empty() { w.open.0.clone() } else if w.key.contains('|') { w.exe.clone() } else if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
+                    let target = tasks::steady(&target).into_owned();
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
@@ -1550,7 +1551,7 @@ impl App {
                     if self.cfg.pins.iter().any(|p| p.target == *f) { continue; }
                     let p = std::path::Path::new(f);
                     let name = if p.is_dir() { p.file_name() } else { p.file_stem() }.map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
-                    self.cfg.pins.push(Pin { name, target: f.clone(), ..Default::default() });
+                    self.cfg.pins.push(Pin { name, target: tasks::steady(f).into_owned(), ..Default::default() });
                 }
                 self.cfg.save();
                 self.sync_dock();

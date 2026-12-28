@@ -2771,7 +2771,7 @@ impl App {
             }
             Act::Kid(k) => self.kid_click(&k),
             Act::Ungroup(k) => self.ungroup(&k),
-            Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: t, ..Default::default() }); self.cfg.save(); self.sync_dock(); }
+            Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: tasks::steady(&t).into_owned(), ..Default::default() }); self.cfg.save(); self.sync_dock(); }
             Act::PlugAct(id, x) => self.plugins.act(self.ctl, &id, &x, ""),
             Act::Copy(t) => tasks::copy_text(&t),
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }

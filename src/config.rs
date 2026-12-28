@@ -347,7 +347,18 @@ impl Config {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
         crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
-        match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() }
+        let mut c = match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() };
+        c.settle();
+        c
+    }
+    /// 固定项和自定义图标里写着 Scoop 版本文件夹的，换成更新后不变的路径（见 tasks::steady）
+    pub fn settle(&mut self) {
+        use crate::tasks::steady;
+        let mut moved = false;
+        for p in &mut self.pins { let t = steady(&p.target).into_owned(); if t != p.target { (p.target, moved) = (t, true); } }
+        // 更新后重新固定过的，换完就成了两份
+        if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args) { v.push(p); } } self.pins = v; }
+        for i in &mut self.icons { let k = steady(&i.0).into_owned(); if k != i.0 { i.0 = if i.0 == i.0.to_lowercase() { k.to_lowercase() } else { k }; } }
     }
     fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
     /// 只取语言设置，给用完就退出的子进程用

@@ -881,7 +881,7 @@ pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
 /// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
 pub fn matches_key(key: &str, exe: &str, aumid: &str) -> bool {
     if key.is_empty() || key.contains('|') { return false; }
-    (!exe.is_empty() && exe.eq_ignore_ascii_case(key))
+    (!exe.is_empty() && (exe.eq_ignore_ascii_case(key) || crate::tasks::steady(exe).eq_ignore_ascii_case(key)))
         || (aumid.contains('!') && aumid.eq_ignore_ascii_case(key))
 }
 fn active_icon(i: &Icon, alive: bool) -> bool {

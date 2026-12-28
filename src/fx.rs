@@ -942,7 +942,7 @@ pub fn prep_hwnd(owner: isize) -> bool {
     prep_pid(pid)
 }
 fn exe_matches(proc_path: &str, want: &str) -> bool {
-    if proc_path.eq_ignore_ascii_case(want) { return true; }
+    if proc_path.eq_ignore_ascii_case(want) || tasks::steady(proc_path).eq_ignore_ascii_case(&tasks::steady(want)) { return true; }
     !want.contains(['\\', '/']) && std::path::Path::new(proc_path).file_name().and_then(|s| s.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(want))
 }
 /// 可能是应用主窗口的预备候选：排除不可调大小、置顶、工具窗口及无标题的内部隐藏辅助窗口（如 Chromium 的 Chrome_WidgetWin_0），
