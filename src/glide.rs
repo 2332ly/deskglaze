@@ -10,6 +10,8 @@ use std::time::Instant;
 const SLIDE: f32 = 0.20;
 const PAGE: f32 = 0.16;
 const FLASH: f32 = 1.6;
+/// 高亮、气泡这类小变化用的，要快，不能拖住鼠标
+pub const QUICK: f32 = 0.11;
 
 struct Go { from: f32, to: f32, at: Instant, live: bool, /** 走完要几秒 */ len: f32 }
 #[derive(Default)]
@@ -33,6 +35,10 @@ pub struct Glide {
     spot: Cell<Option<R>>,
     /// 正要画的这一帧只画哪里
     pub part: Cell<Option<R>>,
+    /// 关掉了动画（设置里、系统里，或者正省电）：一律直接就位
+    pub still: Cell<bool>,
+    /// 平滑滚动上一帧停在哪。别处改了位置（搜索、换页、拖滚动条）就不再往旧目标滚
+    rolled: Cell<Option<f32>>,
 }
 
 fn ease(k: f32) -> f32 { 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3) }
@@ -45,6 +51,7 @@ impl Glide {
         let mut m = self.v.borrow_mut();
         let Some(g) = m.get_mut(key) else { m.insert(key.into(), Go { from: to, to, at: now, live: false, len }); return to };
         let here = |g: &Go| if g.live { g.from + (g.to - g.from) * ease((now - g.at).as_secs_f32() * speed() / g.len) } else { g.to };
+        if self.still.get() { *g = Go { from: to, to, at: now, live: false, len }; return to; }
         // 途中又改了主意：从现在的位置接着走
         if g.to != to { *g = Go { from: here(g), to, at: now, live: true, len }; }
         if g.live && (now - g.at).as_secs_f32() * speed() >= g.len { g.live = false; }
@@ -52,8 +59,24 @@ impl Glide {
     }
     /// 忘掉名字以 key 开头的，下次直接就位
     pub fn forget(&self, key: &str) { self.v.borrow_mut().retain(|k, _| !k.starts_with(key)); }
+    /// 只忘掉这一个：东西没了，再出现时算新来的
+    pub fn lose(&self, key: &str) { self.v.borrow_mut().remove(key); }
+    /// 同 at，走 len 秒
+    pub fn at_len(&self, key: &str, to: f32, len: f32) -> f32 { self.at_time(key, to, len, Instant::now()) }
+    /// 新出现的东西露出来多少：头一次见到从 0 开始，走到 1
+    pub fn come(&self, key: &str) -> f32 { if !self.has(key) { self.put(key, 0.0); } self.at(key, 1.0) }
+    /// 亮起来多少（0..1），用于鼠标指着的高亮。没亮过的不记，平时不费事
+    pub fn lit(&self, key: &str, on: bool) -> f32 {
+        if !self.has(key) { if !on { return 0.0; } self.put(key, 0.0); }
+        let k = self.at_len(key, on as u8 as f32, QUICK);
+        if !on && k <= 0.0 { self.v.borrow_mut().remove(key); }
+        k
+    }
+    pub fn has(&self, key: &str) -> bool { self.v.borrow().contains_key(key) }
+    /// 有东西正滑着（不算滚动和换页）
+    pub fn sliding(&self) -> bool { self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < 0.6) }
     /// 直接放到 x，之后从这里出发
-    fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
+    pub fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
     /// 同 at，并记下它占的地方
     pub fn at_in(&self, key: &str, to: f32, r: R) -> f32 { self.slow_in(key, to, SLIDE, r) }
     /// 同上，走 len 秒
@@ -81,7 +104,7 @@ impl Glide {
             self.v.borrow_mut().retain(|k, _| k.starts_with('#'));
             self.wheel.set(None);
             // 刚打开窗口时不淡入
-            self.turn.set(if p.is_empty() { None } else { Some(Instant::now()) });
+            self.turn.set(if p.is_empty() || self.still.get() { None } else { Some(Instant::now()) });
             *p = id.into();
         }
         let Some(t) = self.turn.get() else { return 1.0 };
@@ -103,6 +126,16 @@ impl Glide {
     /// 还要不要逐帧重画。滚出去、没再画到的不会一直拖着
     pub fn moving(&self) -> bool {
         self.wheel.get().is_some() || self.flash.get().is_some_and(|f| f.1.elapsed().as_secs_f32() < FLASH * 1.3) || self.turn.get().is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) || self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < 0.6)
+    }
+    /// 从 now 出发，平滑滚到 to
+    pub fn wheel_to(&self, now: f32, to: f32) { self.rolled.set(Some(now)); self.wheel.set(Some(to)); }
+    /// 面板滚一帧。滚的途中别处改了位置，就以那里为准
+    pub fn wheel_step(&self, now: f32, max: f32) -> f32 {
+        if self.wheel.get().is_none() { return now; }
+        if self.rolled.get().is_some_and(|r| (r.min(max) - now).abs() > 0.01) { self.wheel.set(None); self.beat.set(None); return now; }
+        let x = if self.still.get() { self.beat.set(None); self.wheel.take().unwrap_or(now).clamp(0.0, max) } else { self.roll(now, max) };
+        self.rolled.set(Some(x));
+        x
     }
     /// 往目的地滚一帧，返回新的位置
     pub fn roll(&self, now: f32, max: f32) -> f32 {
@@ -185,6 +218,42 @@ mod tests {
     use super::*;
     use std::time::Duration;
     #[test]
+    fn lights_up_and_forgets() {
+        let g = Glide::default();
+        // 没亮过的不占地方；亮起来从 0 开始
+        assert_eq!((g.lit("a", false), g.has("a")), (0.0, false));
+        assert!(g.lit("a", true) < 0.3 && g.moving());
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((g.lit("a", true), g.moving()), (1.0, false));
+        assert!(g.lit("a", false) > 0.7);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((g.lit("a", false), g.has("a")), (0.0, false));
+        assert!(g.come("b") < 0.3);
+        // 关掉动画：都直接到位，换页也不淡入
+        let g = Glide::default();
+        g.still.set(true);
+        assert_eq!((g.come("b"), g.lit("a", true), g.at("c", 1.0), g.at("c", 9.0)), (1.0, 1.0, 1.0, 9.0));
+        assert_eq!((g.page("1"), g.page("2"), g.moving()), (1.0, 1.0, false));
+        g.wheel_to(0.0, 80.0);
+        assert_eq!((g.wheel_step(0.0, 500.0), g.wheel.get()), (80.0, None));
+    }
+    #[test]
+    fn wheel_gives_way() {
+        let g = Glide::default();
+        g.wheel_to(100.0, 260.0);
+        let x = g.wheel_step(100.0, 500.0);
+        assert!(x > 100.0 && x < 260.0);
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(g.wheel_step(x, 500.0) > x);
+        // 途中搜索把位置归零：停在那里，不再滚回去
+        assert_eq!((g.wheel_step(0.0, 500.0), g.wheel.get()), (0.0, None));
+        // 内容变短，目的地跟着收
+        g.wheel_to(100.0, 900.0);
+        let (mut x, mut n) = (100.0, 0);
+        while g.wheel.get().is_some() { x = g.wheel_step(x, 200.0); std::thread::sleep(Duration::from_millis(4)); n += 1; assert!(n < 500); }
+        assert_eq!(x, 200.0);
+    }
+    #[test]
     fn slides_and_rests() {
         let (g, t) = (Glide::default(), Instant::now());
         let at = |to: f32, ms: u64| g.at_time("a", to, SLIDE, t + Duration::from_millis(ms));
@@ -205,6 +274,16 @@ mod tests {
         for i in 0..6 { assert!(hop(0.0, i) < 0.001 && hop(1.0, i) < 0.001, "{i}"); }
         assert!(hop(0.2, 0) > hop(0.2, 1) && hop(0.2, 1) > hop(0.2, 3));
         assert!((hop(0.5 / 1.7, 0) - 1.0).abs() < 0.001);
+    }
+    #[test]
+    fn comes_back_as_new() {
+        let g = Glide::default();
+        g.put("in-a", 1.0);
+        g.put("in-ab", 1.0);
+        assert_eq!(g.come("in-a"), 1.0);
+        g.lose("in-a");
+        // 名字以它开头的别的东西不受影响
+        assert!(g.come("in-a") < 0.5 && g.come("in-ab") == 1.0);
     }
     #[test]
     fn forgets() {

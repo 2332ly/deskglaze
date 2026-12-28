@@ -62,9 +62,9 @@ impl Layer {
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
     fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
-    fn new(g: &Gfx, plug: &str, name: &str, scale: f32) -> Option<Layer> {
+    fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
+        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
     }
 }
 
@@ -225,7 +225,9 @@ impl App {
                 Some(k) => k,
                 None => {
                     if self.layers.iter().filter(|l| l.plug == plug).count() >= MOST { continue; }
-                    let Some(l) = Layer::new(&self.g, &plug, &p.name, self.scale) else { continue };
+                    // 一开始就按要的样子建窗口，免得建好又重建
+                    let look = (p.hit.unwrap_or(true), p.deep.unwrap_or(false), p.glass.filter(|r| *r >= 0.0).map(|r| r.min(100.0)));
+                    let Some(l) = Layer::new(&self.g, &plug, &p.name, self.scale, look) else { continue };
                     self.layers.push(l);
                     self.layers.len() - 1
                 }
@@ -261,12 +263,18 @@ impl App {
     }
     /// 画布重建后全部重画
     pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }
-    pub fn layer_draw(&mut self) {
+    /// 有变化的下一帧画。插件一条消息常常带着好几块，当场都画完要停顿几十毫秒
+    pub fn layer_draw(&mut self) { self.layer_due = !self.full && self.layers.iter().any(|l| l.dirty); }
+    /// 画变了的小组件，一帧里最多花几毫秒，画不完的下一帧接着画
+    pub fn layer_frame(&mut self) {
+        self.layer_due = false;
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
+        let t0 = Instant::now();
         let (s, q, tall) = (self.scale, self.screen, self.slot_tall());
         let mut v = std::mem::take(&mut self.layers);
         let mut newly_shown_top = Vec::new();
         for l in v.iter_mut().filter(|l| l.dirty) {
+            if t0.elapsed().as_micros() > 3000 { self.layer_due = true; break; }
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
             let pic = |f: &str, n: i32| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|f| self.icons.pic(&f.to_string_lossy(), n));

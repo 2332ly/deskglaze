@@ -407,6 +407,40 @@ impl Tasks {
     }
 }
 
+impl Win {
+    /// 从哪里启动它：窗口自己说的命令、应用商店的应用、程序文件
+    pub fn home(&self) -> String {
+        if !self.open.0.is_empty() { self.open.0.clone() } else if self.key.contains('|') { self.exe.clone() } else if self.aumid.contains('!') { format!("shell:AppsFolder\\{}", self.aumid) } else { self.exe.clone() }
+    }
+}
+
+/// 后台枚举窗口：别的程序忙的时候，一次可能要等上百毫秒，不能占着界面线程。
+/// 结果放在 FOUND 里，再通知界面来取；取走前又枚举了一次，只留最新的
+pub struct Scout(std::sync::mpsc::Sender<u64>, u64);
+pub struct Found { pub wins: Vec<Win>, pub z_order: Vec<isize>, /** 开始枚举时已经收到的最后一次请求 */ pub seq: u64 }
+static FOUND: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+impl Scout {
+    pub fn new(ui: isize) -> Scout {
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        let _ = std::thread::Builder::new().name("windows".into()).spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let mut t = Tasks::new();
+            while let Ok(mut seq) = rx.recv() {
+                // 排着的几次请求并成一次
+                while let Ok(n) = rx.try_recv() { seq = n; }
+                let wins = t.list();
+                for w in &wins { if !w.key.contains('|') { let _ = display_name(&steady(&w.home())); } }
+                *FOUND.lock().unwrap() = Some(Found { wins, z_order: t.z_order.clone(), seq });
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_WINS), LPARAM(0)); }
+            }
+        });
+        Scout(tx, 0)
+    }
+    /// 请它看一眼现在有哪些窗口。返回这次请求的编号；线程没了返回空
+    pub fn ask(&mut self) -> Option<u64> { self.1 += 1; self.0.send(self.1).ok().map(|_| self.1) }
+}
+pub fn found() -> Option<Found> { FOUND.lock().unwrap().take() }
+
 pub fn hw(h: isize) -> HWND { HWND(h as _) }
 
 pub fn activate(h: isize) {
@@ -876,7 +910,16 @@ pub fn bin_async(ui: HWND) {
     if r.is_err() { WANT.store(0, SeqCst); }
 }
 
+/// 应用的名称。问系统要几毫秒，几十个应用加起来就是一下明显的停顿：问过的记住，后台枚举窗口时先问好
 pub fn display_name(target: &str) -> Option<String> {
+    static KNOWN: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+    if let Some(n) = KNOWN.lock().unwrap().get_or_insert_default().get(target) { return n.clone(); }
+    let n = ask_name(target);
+    // 问不到的不记，可能只是文件一时读不了
+    if n.is_some() { KNOWN.lock().unwrap().get_or_insert_default().insert(target.into(), n.clone()); }
+    n
+}
+fn ask_name(target: &str) -> Option<String> {
     unsafe {
         if target.to_lowercase().ends_with(".exe") {
             let ps: Option<IPropertyStore> = SHGetPropertyStoreFromParsingName(&HSTRING::from(target), None, GPS_DEFAULT).ok();

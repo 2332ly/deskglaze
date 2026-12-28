@@ -46,6 +46,7 @@ pub fn displays() -> Vec<Info> {
     // 正在切换显示器时可能一块都枚举不到
     if v.is_empty() { v.extend(info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })); }
     v.sort_by_key(|i| (!i.primary, i.rect.left, i.rect.top));
+    crate::lens::HZ.store(v.iter().map(|i| i.hz).max().unwrap_or(60), std::sync::atomic::Ordering::Relaxed);
     v
 }
 
@@ -294,6 +295,8 @@ impl App {
     }
 
     pub fn draw_bars(&mut self) { self.each(|a| a.draw_bar()); }
+    /// 所有顶栏下一帧都重画
+    pub fn dirty_bars(&mut self) { self.each(|a| a.bar.dirty = true); }
     /// 所有 Dock 下一帧都重画
     pub fn dirty_docks(&mut self) { self.dock.dirty = true; for v in &mut self.rest { v.dock.dirty = true; } }
     pub fn any_full(&self) -> bool { self.full || self.rest.iter().any(|v| v.full) }

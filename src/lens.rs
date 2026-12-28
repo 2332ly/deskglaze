@@ -77,6 +77,10 @@ pub fn on() -> bool { CORE.lock().unwrap().is_some() }
 /// 我们自己的面板正在淡入淡出、滑动：这一小会儿屏幕上的变化是自己造成的，不必重新取景。
 /// 取景要系统把整个画面另外合成一遍，动画途中反复取会让系统掉帧；停稳后会补看一次
 static HUSH: Mutex<Option<Instant>> = Mutex::new(None);
+/// 最快的那块屏的刷新率
+pub static HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+/// 两次重画玻璃至少隔多久：比一帧短一点，免得刚好错过
+fn least_gap(hz: u32, saver: bool) -> Duration { Duration::from_micros(900_000 / if saver { 60 } else { hz.clamp(60, 240) } as u64) }
 pub fn hush() { if on() { *HUSH.lock().unwrap() = Some(Instant::now() + Duration::from_millis(90)); } }
 fn hushed() -> bool { HUSH.lock().unwrap().is_some_and(|t| Instant::now() < t) }
 /// 折射强度，百分之几；100 是原来的样子
@@ -470,9 +474,9 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
             if !alive() { return Ok(()); }
-            // 高刷新率屏幕上也不超过每秒 60 次
-            let gap = drawn.elapsed();
-            if gap < Duration::from_millis(15) { std::thread::sleep(Duration::from_millis(15) - gap); }
+            // 不超过屏幕的刷新率；省电时最多每秒 60 次
+            let (gap, least) = (drawn.elapsed(), least_gap(HZ.load(Relaxed), crate::sys::saver()));
+            if gap < least { std::thread::sleep(least - gap); }
 
             let live: Vec<Slot> = {
                 let mut v = SLOTS.lock().unwrap();
@@ -689,6 +693,13 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keeps_up_with_the_screen() {
+        let ms = |hz, saver| least_gap(hz, saver).as_secs_f32() * 1000.0;
+        // 比一帧略短，才赶得上每一帧
+        for hz in [60, 120, 144, 165, 240] { let one = 1000.0 / hz as f32; assert!(ms(hz, false) < one && ms(hz, false) > one * 0.8, "{hz}"); }
+        assert_eq!((ms(240, true), ms(30, false), ms(500, false)), (15.0, 15.0, 3.75));
+    }
     #[test]
     fn first_frame_waits_for_current_layout_and_notifies_once() {
         let mut frame = FirstFrame::default();

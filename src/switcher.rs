@@ -951,16 +951,18 @@ impl App {
         let mut moved = false;
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Switcher) {
-                let next = wheel_scroll_row(p.scroll, grid.max_scroll, row_step, d);
-                if (next - p.scroll).abs() > 0.01 {
-                    p.scroll = next;
+                let from = p.go.wheel.get().unwrap_or(p.scroll);
+                let next = wheel_scroll_row(from, grid.max_scroll, row_step, d);
+                if (next - from).abs() > 0.01 {
+                    p.go.wheel_to(p.scroll, next);
+                    p.max = grid.max_scroll;
                     moved = true;
                 }
             }
         }
         if moved {
             *self.switcher.dirty_rects.borrow_mut() = None;
-            self.draw_pop();
+            self.pop_soon();
         }
     }
 

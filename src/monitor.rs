@@ -331,14 +331,17 @@ impl app::App {
         let list = R::new(x0, y, cw, 34.0 + rows * 24.0 + 4.0);
         g.fill(list, g.soft(12.0), g.card());
         g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
+        // 选中的底色滑过去
+        if !g.dry.get() { g.fill(R::new(p.go.at("#tab", list.x + cw - 156.0 + p.tab as f32 * 74.0), y + 6.0, 70.0, 22.0), 11.0, g.accent); }
         for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
             let q = R::new(list.x + cw - 156.0 + i as f32 * 74.0, y + 6.0, 70.0, 22.0);
-            if p.tab == i { g.fill(q, 11.0, g.accent); } else if over(q) { g.fill(q, 11.0, g.hover()); }
+            if p.tab != i && over(q) { g.fill(q, 11.0, g.hover()); }
             g.text(t, q, 11.5, p.tab == i, Al::C, if p.tab == i { rgba(0xFFFFFF, 1.0) } else { fg });
             hits.push((q, Act::Tab(i)));
         }
         let mut v: Vec<&Proc> = s.procs.iter().collect();
         if p.tab == 0 { v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))); } else { v.sort_by(|a, b| b.mem.cmp(&a.mem)); }
+        let turn = p.turn(g, &p.tab.to_string(), R { y: y + 32.0, h: list.h - 32.0, ..list });
         for (i, q) in v.into_iter().take(rows as usize).enumerate() {
             let r = R::new(list.x + 12.0, y + 34.0 + i as f32 * 24.0, cw - 24.0, 24.0);
             g.text(&q.name, R { w: r.w - 180.0, ..r }, 12.5, false, Al::L, fg);
@@ -354,6 +357,7 @@ impl app::App {
             g.text(&format!("{:.1}%", q.cpu), R::new(r.x + r.w - 150.0, r.y, 64.0, 24.0), 12.0, p.tab == 0, Al::R, if p.tab == 0 { fg } else { fg2 });
             g.text(&size(q.mem), R::new(r.x + r.w - 82.0, r.y, 82.0, 24.0), 12.0, p.tab == 1, Al::R, if p.tab == 1 { fg } else { fg2 });
         }
+        if turn < 1.0 { g.unlayer(); }
         y += list.h + 8.0;
         for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);

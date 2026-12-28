@@ -102,6 +102,8 @@ pub struct Island {
     pub beat_c: C,
     /// 按下鼠标的位置和按在什么上面：移开几像素就把文件拖出去
     grab: Option<(i32, i32, Do)>,
+    /// 换页时的淡入
+    go: crate::glide::Glide,
 }
 
 impl Island {
@@ -111,9 +113,11 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, go: Default::default() })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
+    /// 大小没变，但正在换页
+    pub fn turning(&self) -> bool { self.go.moving() }
     /// 画布重建后封面要重新读
     pub fn forget_cover(&mut self) { self.cover = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
@@ -830,7 +834,9 @@ impl App {
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
         let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
+        let calm = !self.fx_ok();
         let Some(i) = &mut self.island else { return };
+        i.go.still.set(calm);
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             if i.surf.shown.get() { i.surf.show(false); }
             return;
@@ -937,6 +943,8 @@ impl App {
             }
         };
         let flash = i.flash.as_ref().map(|f| &f.0);
+        // 展开着换一页，新内容淡入；收起时换活动也一样
+        let turn = i.go.page(&if flash.is_some() { "flash".into() } else { format!("{act:?}") });
         // 两套内容此消彼长：先淡出收起时的，再淡入展开后的
         let big = flash.is_none() && p > 0.28 && (i.open || i.moving());
         let show = if !i.moving() { 1.0 } else if big { ease((p - 0.28) / 0.6) } else if quiet { 0.0 } else if i.open { 1.0 - p / 0.26 } else { 1.0 - (i.cur.1 - i.to.1).max(0.0) / 34.0 }.clamp(0.0, 1.0);
@@ -972,8 +980,8 @@ impl App {
                     hits.push((R::new(q.x, 0.0, q.w, q.y + q.h), Do::Page(*a)));
                 }
             }
-            let fade = show < 1.0 || i.moving();
-            if fade { g.layer(shape, &path, show); } else { g.clip(Some(shape)); }
+            let fade = show < 1.0 || i.moving() || turn < 1.0;
+            if fade { g.layer(shape, &path, show * turn); } else { g.clip(Some(shape)); }
             let btn = |g: &Gfx, hits: &mut Vec<(R, Do)>, q: R, t: &str, c: C, d: Do| {
                 g.fill(q, q.h / 2.0, C { a: 0.22, ..c });
                 if mouse.is_some_and(|m| q.has(m.0, m.1)) { g.fill(q, q.h / 2.0, faint); }

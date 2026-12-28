@@ -54,6 +54,7 @@ mod live;
 mod plog;
 mod plugin;
 mod seam;
+mod shape;
 mod seek;
 mod popup;
 mod qrc;
@@ -153,6 +154,9 @@ pub const NOTE_NICS: usize = 26;
 pub const NOTE_BADGE: usize = 27;
 pub const NOTE_SLOT: usize = 31;
 pub const NOTE_UPDATE: usize = 40;
+/// 后台枚举好了窗口 / 查好了输入法
+pub const NOTE_WINS: usize = 62;
+pub const NOTE_IME: usize = 63;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
 /// 不抢焦点的面板开着时，点到了别处或按了 Esc
@@ -203,6 +207,8 @@ pub enum Ev {
     /// 新窗口已被藏住，等着做打开动画
     Born(isize),
     Dirty,
+    /// 前台窗口动了。true：最大化、最小化、进出全屏，或换了前台
+    Shape(bool),
     Display,
     Theme,
     /// 系统的文本大小可能变了
@@ -272,6 +278,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
         WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
+        WM_NCHITTEST if popup::see_through(id, x, y) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => {
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
@@ -475,6 +482,7 @@ unsafe fn run() -> windows::core::Result<()> {
     APP.with(|c| *c.borrow_mut() = Some(a));
     let _ = RegisterShellHookWindow(ctl);
     SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    shape::start();
     emit(Ev::Dirty);
     #[cfg(feature = "shot")]
     { shot::run(); shutdown_clean(false); return Ok(()); }
