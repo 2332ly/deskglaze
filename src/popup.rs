@@ -2720,7 +2720,7 @@ impl App {
             }
             Act::TrayEdit => { if let Some(p) = &mut self.pop { p.tab ^= 1; } return self.draw_pop(); }
             Act::TrayKeep(..) | Act::TrayAuto => {
-                if let Act::TrayKeep(k, on) = &a { self.cfg.set_tray_keep(k, *on); } else { self.cfg.trays.clear(); self.cfg.tray_order.clear(); }
+                if let Act::TrayKeep(k, on) = &a { self.cfg.keep_tray(k, *on, &crate::tray::snap(|_| true)); } else { self.cfg.trays.clear(); self.cfg.tray_order.clear(); }
                 if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 self.cfg.save();
                 self.draw_bars();

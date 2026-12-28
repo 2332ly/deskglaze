@@ -1438,6 +1438,7 @@ impl App {
         r.slide(t!("set.tray.max"), "tray_max", px);
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
         r.note(t!("set.tray.note"));
+        if !self.cfg.trays.is_empty() { r.note(t!("set.tray.kept")); }
         if all.iter().any(|&n| tray::twin(&ic[n], &ic)) { r.note(t!("set.tray.twin")); }
     }
 

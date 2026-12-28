@@ -1207,19 +1207,19 @@ impl App {
             match drop {
                 TrayDrop::Bar(idx, _) => {
                     let p = peers(&bar_vis);
-                    if d.from == TrayFrom::Pop { self.cfg.set_tray_keep(&key, true); }
+                    if d.from == TrayFrom::Pop { self.cfg.keep_tray(&key, true, &ic); }
                     self.cfg.move_tray(&key, &p, idx);
                     self.cfg.save();
                 }
                 TrayDrop::Pop(idx) => {
                     let p = peers(&pop_vis);
-                    if d.from == TrayFrom::Bar { self.cfg.set_tray_keep(&key, false); }
+                    if d.from == TrayFrom::Bar { self.cfg.keep_tray(&key, false, &ic); }
                     self.cfg.move_tray(&key, &p, idx);
                     self.cfg.save();
                 }
                 TrayDrop::Collapse if d.from == TrayFrom::Bar => {
                     let p = peers(&pop_vis);
-                    self.cfg.set_tray_keep(&key, false);
+                    self.cfg.keep_tray(&key, false, &ic);
                     self.cfg.move_tray(&key, &p, p.len());
                     self.cfg.save();
                 }
@@ -1317,6 +1317,15 @@ impl crate::config::Config {
             rest.sort_by_key(|&i| rank(i));
         }
         (show, rest)
+    }
+    /// 主人把 k 改成常驻或收起。名额变了会牵动没设置过的图标时，先把它们现在的样子记住：拨一个只变一个
+    pub fn keep_tray(&mut self, k: &str, on: bool, tray: &[tray::Icon]) {
+        let was = self.tray_split(tray).0;
+        self.set_tray_keep(k, on);
+        let now = self.tray_split(tray).0;
+        let free: Vec<usize> = (0..tray.len()).filter(|&i| shown(&tray[i]) && !self.trays.iter().any(|t| t.0 == tray[i].own() || t.0 == tray[i].key())).collect();
+        if free.iter().all(|i| was.contains(i) == now.contains(i)) { return; }
+        for i in free { let k = self.tray_key(&tray[i], tray); self.set_tray_keep(&k, was.contains(&i)); }
     }
     /// 改这个图标时记在哪个键下：程序有几个图标、或者单独指定过它，就只改它；否则记程序名
     pub fn tray_key(&self, i: &tray::Icon, all: &[tray::Icon]) -> String {
@@ -1506,6 +1515,42 @@ mod tests {
         c.move_tray("weixin.exe:2", &["a.exe".into(), "weixin.exe:1".into(), "d.exe".into()], 1);
         let tw = vec![mk(1, "a.exe", 1), mk(2, "weixin.exe", 1), mk(3, "weixin.exe", 2), mk(4, "weixin.exe", 3), mk(5, "d.exe", 1)];
         assert_eq!(c.tray_view(&tw).0, vec![0, 2, 1, 3, 4]);
+    }
+    #[test]
+    fn tray_keep_moves_one() {
+        let mk = |n: u32| crate::tray::Icon { hwnd: n as isize, uid: n, rev: 1, exe: format!("C:\\t{n}.exe"), seat: crate::tray::Seat { n: 1, ..Default::default() }, ..Default::default() };
+        // 图标数在上限以内、刚好超出、超出很多：不管拨哪个，别的都不动
+        for n in [3, 8, 9, 12] {
+            let ic: Vec<_> = (1..=n).map(mk).collect();
+            for i in 0..ic.len() {
+                let mut c = crate::config::Config::default();
+                for j in [i, (i + 5) % ic.len(), i] {
+                    let mut want = c.tray_split(&ic).0;
+                    let on = !want.contains(&j);
+                    if on { want.push(j); want.sort(); } else { want.retain(|x| *x != j); }
+                    let k = c.tray_key(&ic[j], &ic);
+                    c.keep_tray(&k, on, &ic);
+                    assert_eq!(c.tray_split(&ic).0, want, "{n} 个图标，拨第 {j} 个");
+                }
+            }
+        }
+        // 不牵动别的就不多记，上限照样管着它们
+        let ic: Vec<_> = (1..=5).map(mk).collect();
+        let mut c = crate::config::Config::default();
+        c.keep_tray("t2.exe", false, &ic);
+        assert_eq!(c.trays, [("t2.exe".to_string(), false)]);
+        // 记住之后新来的图标仍按上限安排，不挤走已有的
+        let ic: Vec<_> = (1..=10).map(mk).collect();
+        let mut c = crate::config::Config::default();
+        c.keep_tray("t9.exe", true, &ic[..9]);
+        assert_eq!(c.tray_split(&ic), (vec![0, 1, 2, 3, 4, 5, 6, 8], vec![7, 9]));
+        // 同一程序开了两份：各记各的
+        let mut ic: Vec<_> = (1..=9).map(mk).collect();
+        ic[8].exe = ic[0].exe.clone();
+        ic[8].seat.n = 2;
+        let mut c = crate::config::Config::default();
+        c.keep_tray("t1.exe:2", true, &ic);
+        assert_eq!(c.tray_split(&ic), (vec![0, 1, 2, 3, 4, 5, 6, 8], vec![7]));
     }
     #[test]
     fn tray_drop_zones() {
