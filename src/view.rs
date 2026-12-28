@@ -362,13 +362,23 @@ impl App {
         self.take_front();
         std::thread::sleep(Duration::from_millis(60));
     }
+    /// 我们的面板、开始菜单后面那个窗口，铺满屏幕时才算；0 没有
+    fn behind(&self) -> isize {
+        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
+        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)).filter(|k| fills(tasks::hw(*k))).unwrap_or(0)
+    }
+    /// 这块屏的顶栏、Dock 正露在铺满屏幕的游戏上面（按 Win 键打开了应用面板）。
+    /// 全屏中用快捷键打开面板时它们没露出来，不算；游戏在别的屏上也不算
+    pub fn over_game(&self) -> bool {
+        if self.full { return false; }
+        let k = self.behind();
+        k != 0 && mon_of(k) == self.mon
+    }
     /// 后面是铺满屏幕的游戏时，先把焦点接到自己手里，和点系统任务栏一样。
     /// 要在收起面板之前调用：收起时焦点会还给游戏，很多窗口化全屏的游戏一拿到焦点就置顶，把 Dock 和要打开的应用都压在下面
     pub fn take_front(&self) {
         if cfg!(feature = "shot") { return; }
-        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
-        let Some(k) = self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)) else { return };
-        if !fills(tasks::hw(k)) { return; }
+        if self.behind() == 0 { return; }
         let (d, b) = (&self.dock.surf, &self.bar.surf);
         let Some(s) = [(self.cfg.dock_on(), d), (self.cfg.bar_on(), b)].into_iter().find(|(on, s)| *on && s.shown.get()).map(|x| x.1) else { return };
         unsafe { let _ = SetForegroundWindow(s.hwnd); }

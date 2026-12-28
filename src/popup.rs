@@ -282,6 +282,8 @@ pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
     pub at: At,
+    /// 没有抢焦点，由 quiet.rs 看着什么时候该关
+    pub quiet: bool,
     pub hits: Vec<(R, Act)>,
     pub mouse: (f32, f32),
     pub scroll: f32,
@@ -370,7 +372,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     /// 内容换成了 id 这一页：view 里接下来画的整块淡入。返回进度，小于 1 时画完要 unlayer
     pub fn turn(&self, g: &Gfx, id: &str, view: R) -> f32 {
@@ -681,6 +683,8 @@ impl App {
         // 从一个面板直接换到另一个时，沿用前一个记下的
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let from = if self.is_prefs(front) { front } else { self.pop.as_ref().map_or(0, |p| p.from) };
+        // 顶栏正露在全屏游戏上面：面板不拿焦点的话，前台还是游戏，马上会被当成又进了全屏，连顶栏一起收掉
+        let over = kind.quiet() && self.over_game();
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
@@ -693,6 +697,8 @@ impl App {
                 self.stash_switcher(old);
             }
             self.cancel_menu_sub();
+            // 前一个面板一收，焦点就掉回后面的游戏：先接到自己手里
+            if over { self.take_front(); }
             self.pop = None;
             self.sub = None;
         }
@@ -704,7 +710,7 @@ impl App {
             self.icons.apps_open(self.ctl, false);
             self.used = crate::launcher::used();
         }
-        let quiet = kind.quiet();
+        let quiet = kind.quiet() && !over;
         let toast = matches!(kind, Kind::Toast(_));
         let switcher = matches!(kind, Kind::Switcher);
         let cached = if switcher {
@@ -736,6 +742,7 @@ impl App {
             // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
             if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
+            p.quiet = quiet;
             p.from = if switcher && self.switcher.prev_fg != 0 { self.switcher.prev_fg } else { from };
             if switcher { p.fade.snap(); }
             // 玻璃的第一帧画好前先用系统模糊，画好后收到通知再换上。控制中心的高度会随设备信息改变，每次都等
@@ -791,7 +798,7 @@ impl App {
         let Some(p) = self.pop.take() else { return };
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
-        if p.kind.quiet() { crate::quiet::watch(false, self.ctl); }
+        if p.quiet { crate::quiet::watch(false, self.ctl); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
         self.timer(T_TRIM, 5000);

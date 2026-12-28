@@ -1378,8 +1378,8 @@ impl App {
 
     /// 收起不抢焦点的面板
     pub fn quiet_close(&mut self) {
-        if !self.fades().any(|p| p.kind.quiet()) { return; }
-        self.each(|a| if a.pop.as_ref().is_some_and(|p| p.kind.quiet()) { a.close_pop(); });
+        if !self.fades().any(|p| p.quiet) { return; }
+        self.each(|a| if a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); });
     }
     /// 画布重建之后：存着的图片都是旧画布上的，全部丢掉重新读，再整个重画
     pub fn repaint(&mut self) {
