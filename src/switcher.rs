@@ -53,6 +53,21 @@ pub fn should_start_new_session(cur_sid: u64, incoming_sid: u64, is_new: bool) -
     incoming_sid != 0 && cur_sid != incoming_sid && (is_new || cur_sid != 0)
 }
 
+/// 判断收到的 Alt+Tab 步进事件所属会话是否已终结（已取消、已完成或已由 UI 结束）
+pub fn is_stale_session(sid: u64, cancelled: bool, completed: bool, ended_ui: bool) -> bool {
+    sid != 0 && (cancelled || completed || ended_ui)
+}
+
+/// 延迟显示准备亮屏前判断是否应中止显示（会话已取消或系统原生切换器已在前台）
+pub fn should_abort_pending_reveal(cancelled: bool, sys_switcher_fg: bool) -> bool {
+    cancelled || sys_switcher_fg
+}
+
+/// 延迟会话准备提交前判断是否应中止激活（会话已取消，或普通延迟态下系统原生切换器已接管前台）
+pub fn should_abort_pending_commit(cancelled: bool, hidden_commit: bool, sys_switcher_fg: bool) -> bool {
+    cancelled || (!hidden_commit && sys_switcher_fg)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseTarget { Pick(Entry), Close(Entry) }
 
@@ -491,7 +506,12 @@ impl App {
     }
 
     pub fn switcher_step_session(&mut self, delta: isize, sid: u64, is_new: bool) {
-        if sid != 0 && (self.switcher_session_cancelled(sid) || self.switcher.completed_sessions.borrow().contains(&sid)) {
+        if is_stale_session(
+            sid,
+            self.switcher_session_cancelled(sid),
+            self.switcher.completed_sessions.borrow().contains(&sid),
+            crate::winkey::is_session_ended(sid),
+        ) {
             return;
         }
         let open_view = self.switcher_open_view();
@@ -705,7 +725,8 @@ impl App {
     fn switcher_reveal_pending(&mut self) {
         self.untimer(T_SWITCH_SHOW);
         if !self.switcher.pending_show { return; }
-        if self.switcher_cancelled_pending() {
+        let sys_fg = !cfg!(feature = "shot") && crate::winkey::is_system_switcher_fg();
+        if should_abort_pending_reveal(self.switcher_cancelled_pending(), sys_fg) {
             self.switcher_clear_state();
             return;
         }
@@ -724,12 +745,17 @@ impl App {
     }
 
     fn switcher_commit_pending(&mut self) {
-        self.record_completed_session(self.switcher.session_id);
-        let cancelled = self.switcher_cancelled_pending();
+        let sid = self.switcher.session_id;
+        let sys_fg = !cfg!(feature = "shot") && !self.switcher.hidden_commit && crate::winkey::is_system_switcher_fg();
+        if should_abort_pending_commit(self.switcher_cancelled_pending(), self.switcher.hidden_commit, sys_fg) {
+            self.record_cancelled_session(sid);
+            self.switcher_clear_state();
+            return;
+        }
+        self.record_completed_session(sid);
         let prefs_alive = self.prefs.is_some();
-        let picked = (!cancelled)
-            .then(|| self.switcher.items.get(self.switcher.sel).map(|it| it.entry))
-            .flatten()
+        let picked = self.switcher.items.get(self.switcher.sel)
+            .map(|it| it.entry)
             .filter(|&e| match e {
                 Entry::Win(h) => tasks::is_window(h),
                 Entry::Prefs => prefs_alive,
@@ -780,6 +806,10 @@ impl App {
     }
 
     pub fn switcher_clear_state(&mut self) {
+        let ended_sid = self.switcher.session_id;
+        if ended_sid != 0 {
+            crate::winkey::mark_session_ended(ended_sid);
+        }
         HWND_NOW.store(0, SeqCst);
         self.untimer(T_SWITCH);
         self.untimer(T_SWITCH_SHOW);
@@ -970,7 +1000,7 @@ impl App {
         if sid != 0 {
             if !self.switcher.pending_show && self.switcher_open_view().is_none() { return; }
             if self.switcher.session_id != sid { return; }
-            if self.switcher_session_cancelled(sid) {
+            if self.switcher_session_cancelled(sid) || crate::winkey::is_session_ended(sid) {
                 self.switcher_cancel_any(sid);
                 return;
             }
@@ -1485,5 +1515,37 @@ mod tests {
         assert!(grid.max_scroll > 0.0);
         assert!(card_rect(0, &grid, &lay, 0.0).is_some());
         assert!(card_rect(29, &grid, &lay, 0.0).is_none());
+    }
+
+    #[test]
+    fn stale_session_rejects_ui_ended_in_flight_steps() {
+        assert!(!is_stale_session(0, true, true, true));
+        assert!(!is_stale_session(77, false, false, false));
+        assert!(is_stale_session(77, true, false, false));
+        assert!(is_stale_session(77, false, true, false));
+        assert!(is_stale_session(77, false, false, true));
+
+        let sid = 0xCAFE_BEEF_0042u64;
+        assert!(!is_stale_session(sid, false, false, crate::winkey::is_session_ended(sid)));
+        crate::winkey::mark_session_ended(sid);
+        assert!(is_stale_session(sid, false, false, crate::winkey::is_session_ended(sid)));
+    }
+
+    #[test]
+    fn pending_reveal_aborts_when_cancelled_or_system_switcher_is_foreground() {
+        assert!(!should_abort_pending_reveal(false, false));
+        assert!(should_abort_pending_reveal(true, false));
+        assert!(should_abort_pending_reveal(false, true));
+        assert!(should_abort_pending_reveal(true, true));
+    }
+
+    #[test]
+    fn pending_commit_aborts_on_native_switcher_but_preserves_hidden_fast_switch() {
+        assert!(!should_abort_pending_commit(false, false, false));
+        assert!(should_abort_pending_commit(false, false, true));
+        assert!(should_abort_pending_commit(true, false, false));
+        assert!(should_abort_pending_commit(true, true, false));
+        assert!(!should_abort_pending_commit(false, true, false));
+        assert!(!should_abort_pending_commit(false, true, true));
     }
 }
