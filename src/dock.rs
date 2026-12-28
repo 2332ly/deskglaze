@@ -9,6 +9,7 @@ use crate::tasks;
 use crate::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 没有顶栏时放在 Dock 上的托盘 */ Tray, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
@@ -252,9 +253,17 @@ pub struct Dock {
     pub drag: Option<Drag>,
     /// 正在拖动，或松手后还没停稳
     pub carry: Option<Carry>,
+    /// 名称气泡、悬浮底色的淡入淡出，图标增减时的让位
+    go: crate::glide::Glide,
+    /// 上次画的有哪些；增减后正在让位
+    keys: Vec<String>, flow: bool,
+    /// 上次每个图标画的图和位置（相对这条边的起点）：它没了以后拿来淡出。正在淡出的：(图, 位置, 从何时起)
+    faces: Vec<(String, ID2D1Bitmap, R)>, gone: Vec<(String, ID2D1Bitmap, R)>,
+    /// 名称气泡里最后写的什么、在哪：鼠标走了以后淡出
+    tip: Option<(String, R)>,
     rects: Vec<R>,
     pub plate: R,
-    last: Instant,
+    pub last: Instant,
     pub bin_full: bool,
     /// 实际显示的图标大小（条目过多时小于设置值）
     icon: f32,
@@ -325,7 +334,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -337,13 +346,13 @@ impl Dock {
     fn rest(base: f32, c: &Opts, sw: f32) -> f32 { (base + 2.0 * PAD).max(sw * c.dock_w / 100.0).min(sw) }
 
     /// 画布重建后封面要重新读
-    pub fn forget_cover(&mut self) { self.cover = None; }
+    pub fn forget_cover(&mut self) { self.cover = None; self.faces.clear(); self.gone.clear(); }
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     /// 完全露在外面，没有收起也不在半路
     pub fn risen(&self) -> bool { self.hide < 0.02 }
     pub fn moving(&self, c: &Opts) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
+        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
     fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
@@ -583,7 +592,7 @@ impl App {
                 Some(_) if w.away => {}
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
                 None => {
-                    let target = if !w.open.0.is_empty() { w.open.0.clone() } else if w.key.contains('|') { w.exe.clone() } else if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
+                    let target = w.home();
                     let target = tasks::steady(&target).into_owned();
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
@@ -649,7 +658,8 @@ impl App {
     }
 
     pub fn layout_dock(&mut self) {
-        if self.cfg.has("tasks") { self.draw_bar(); }
+        // 任务按钮的位置要跟着变，下一帧和 Dock 一起画
+        if self.cfg.has("tasks") { self.bar.dirty = true; }
         let mut c = self.cfg.o;
         self.dock.pos = c.dock_pos;
         if !c.dock_on() { self.dock.rects.clear(); self.dock.mouse = None; self.dock.dirty = true; return; }
@@ -760,7 +770,44 @@ impl App {
         // 拖动时旁边的滑过去让位，底板变宽变窄也跟着滑。按没放大时的位置算还差多少，鼠标经过时的放大不掺进来
         let carry = self.dock.carry.take();
         let (mut off, mut dl, mut dr) = (vec![0.0; sizes.len()], 0.0, 0.0);
+        // 开了、关了应用：新图标长出来，关掉的淡出，旁边的滑过去让位
+        let calm = !self.fx_ok();
+        let mut born = vec![1.0f32; sizes.len()];
+        {
+            let d = &mut self.dock;
+            d.go.still.set(calm);
+            let keys: Vec<String> = d.items.iter().map(|i| i.key.clone()).collect();
+            if keys != d.keys {
+                // 只换了先后（拖动排序）时由 carry 管；头一次画直接就位
+                let same = keys.len() == d.keys.len() && keys.iter().all(|k| d.keys.contains(k));
+                d.flow = !d.keys.is_empty() && !same && carry.is_none() && !calm && d.surf.shown.get();
+                if d.flow {
+                    for (k, b, r) in std::mem::take(&mut d.faces) {
+                        if keys.contains(&k) { continue; }
+                        d.go.put(&format!("gone{k}"), 1.0);
+                        d.gone.retain(|g| g.0 != k);
+                        d.gone.push((k, b, r));
+                    }
+                }
+                // 没了的忘掉：再打开时算新来的，重新长出来
+                for k in d.keys.iter().filter(|k| !keys.contains(k)) { d.go.lose(&format!("x{k}")); d.go.lose(&format!("in{k}")); }
+                d.gone.retain(|g| !keys.contains(&g.0));
+                d.keys = keys;
+            }
+            let ends = ((left - PAD).min(w / 2.0 - half) - from, (left + base + PAD).max(w / 2.0 + half) - from);
+            let mut a = left - from;
+            for (i, it) in d.items.iter().enumerate() {
+                let (key, grow) = (format!("x{}", it.key), format!("in{}", it.key));
+                if d.flow { off[i] = d.go.at(&key, a) - a; born[i] = d.go.come(&grow); } else { d.go.put(&key, a); d.go.put(&grow, 1.0); }
+                a += sizes[i];
+            }
+            if d.flow { (dl, dr) = (d.go.at("#l", ends.0) - ends.0, d.go.at("#r", ends.1) - ends.1); } else { d.go.put("#l", ends.0); d.go.put("#r", ends.1); }
+            let go = &d.go;
+            d.gone.retain(|g| go.at(&format!("gone{}", g.0), 0.0) > 0.01);
+            if d.flow && !d.go.sliding() { d.flow = false; d.go.forget("gone"); d.gone.clear(); }
+        }
         if let Some(k) = &carry {
+            off.fill(0.0);
             let mut a = left - from;
             for (i, it) in self.dock.items.iter().enumerate() { if it.key != k.key { off[i] = k.off(&it.key, a); } a += sizes[i]; }
             (dl, dr) = (k.off("#l", (left - PAD).min(w / 2.0 - half) - from), k.off("#r", (left + base + PAD).max(w / 2.0 + half) - from));
@@ -819,12 +866,16 @@ impl App {
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
+        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
-        let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
+        let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
         let apart = self.busy && still;
         let (mut runs, mut spots) = (vec![], vec![]);
+        faces.clear();
+        for (i, it) in items.iter().enumerate() {
+            if let (Some(b), false) = (&imgs[i], it.k == K::Sep) { faces.push((it.key.clone(), b.clone(), R { x: rects[i].x + off[i] - from, y: rects[i].y - slide, ..rects[i] })); }
+        }
         surf.draw_then(&self.g, 255, None, |g| {
             let mut tags = vec![];
             // 仅在底板还没滑到感应条时接住鼠标。展开后留出透明空隙，让下方应用继续接收点击。
@@ -848,6 +899,12 @@ impl App {
             if c.finish != TILES { g.plate(out(face), rad, (c.style, plate_alpha)); }
             if c.finish == FLAT && pos != 0 && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
+            // 刚关掉的：原地缩小、淡出
+            for (k, b, r) in gone.iter() {
+                let k = go.at(&format!("gone{k}"), 0.0);
+                let r = R { x: r.x + from, y: r.y + slide, ..*r };
+                g.image(b, out(r.inset(r.w * 0.25 * (1.0 - k))), k);
+            }
             // 拿着的最后画，压在别的上面
             let top = held.map(|h| h.0);
             for i in (0..items.len()).filter(|i| Some(*i) != top).chain(top) {
@@ -872,7 +929,12 @@ impl App {
                     r.y -= (t * std::f32::consts::PI / 0.6).sin().abs() * c.icon * 0.38 * (1.0 - t / 2.2);
                 }
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
-                if c.hover_box && !c.magnify && hover == Some(i) { g.fill(out(r.inset(-3.0)), c.icon * 0.26, g.hover()); }
+                // 新图标长出来
+                if born[i] < 1.0 { r = r.inset(r.w * 0.25 * (1.0 - born[i])); op *= born[i]; }
+                if c.hover_box && !c.magnify {
+                    let k = go.lit(&format!("h{}", it.key), hover == Some(i));
+                    if k > 0.0 { let h = g.hover(); g.fill(out(r.inset(-3.0)), c.icon * 0.26, C { a: h.a * k, ..h }); }
+                }
                 if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
                 // 松手就和它合成一组
                 if drag.as_ref().is_some_and(|d| d.merge.as_ref() == Some(&it.key)) {
@@ -941,6 +1003,7 @@ impl App {
                 Some(_) => None,
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };
+            let shown = go.lit("#tip", tip.is_some());
             if let Some((i, t)) = tip {
                 let tw = g.width(&t, 13.0, false).min(if pos == 0 { 300.0 } else { 200.0 });
                 let cx = (rects[i].x + rects[i].w / 2.0).clamp(tw / 2.0 + 16.0, (w - tw / 2.0 - 16.0).max(tw / 2.0 + 16.0));
@@ -950,10 +1013,16 @@ impl App {
                     1 => R::new(q.x + q.w + 14.0, q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
                     _ => R::new((q.x - 36.0 - tw).max(2.0), q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
                 };
-                let q = g.soft(8.0).min(13.0);
-                g.fill(b, q, if g.dark { rgba(0x323235, 0.96) } else { rgba(0xFAFAFC, 0.96) });
-                g.stroke(b.inset(0.5), q, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }, 0.8);
-                g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
+                *last_tip = Some((t, b));
+            }
+            // 气泡淡入淡出：鼠标走了，最后那个名称留在原地慢慢消失
+            if shown <= 0.0 { *last_tip = None; }
+            if let Some((t, b)) = last_tip.as_ref() {
+                let (q, k) = (g.soft(8.0).min(13.0), shown);
+                let see = |c: C| C { a: c.a * k, ..c };
+                g.fill(*b, q, see(if g.dark { rgba(0x323235, 0.96) } else { rgba(0xFAFAFC, 0.96) }));
+                g.stroke(b.inset(0.5), q, see(if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }), 0.8);
+                g.text(t, R::new(b.x + 11.0, b.y, b.w - 21.0, b.h), 13.0, false, Al::L, see(g.fg()));
             }
             #[cfg(feature = "shot")]
             drawn(0);

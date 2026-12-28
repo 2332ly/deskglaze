@@ -109,24 +109,28 @@ impl IAudioEndpointVolumeCallback_Impl for VolCb_Impl {
 #[implement(IMMNotificationClient)]
 struct DevCb(isize);
 impl IMMNotificationClient_Impl for DevCb_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, r: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed);
         if r == eConsole { unsafe { let _ = PostMessageW(Some(HWND(self.0 as _)), crate::WM_NOTE, WPARAM(crate::NOTE_AUDIODEV), LPARAM(0)); } }
         Ok(())
     }
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { Ok(()) }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { OUTS_OLD.store(true, std::sync::atomic::Ordering::Relaxed); Ok(()) }
 }
 
-pub struct Audio { en: IMMDeviceEnumerator, ep: Option<IAudioEndpointVolume>, meter: std::cell::OnceCell<Option<IAudioMeterInformation>>, cb: IAudioEndpointVolumeCallback, _dev: IMMNotificationClient }
+/// 声音设备变过了，记下的清单要重新问
+static OUTS_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+type Outs = Vec<(String, String, bool)>;
+pub struct Audio { /** 记下的输出设备：控制中心每一帧都要用 */ outs: std::cell::RefCell<Outs>, en: IMMDeviceEnumerator, ep: Option<IAudioEndpointVolume>, meter: std::cell::OnceCell<Option<IAudioMeterInformation>>, cb: IAudioEndpointVolumeCallback, _dev: IMMNotificationClient }
 
 impl Audio {
     pub fn new(ui: HWND) -> Option<Audio> {
         let en = enumerator()?;
         let dev: IMMNotificationClient = DevCb(ui.0 as isize).into();
         unsafe { let _ = en.RegisterEndpointNotificationCallback(&dev); }
-        let mut a = Audio { en, ep: None, meter: Default::default(), cb: VolCb(ui.0 as isize).into(), _dev: dev };
+        let mut a = Audio { outs: Default::default(), en, ep: None, meter: Default::default(), cb: VolCb(ui.0 as isize).into(), _dev: dev };
         a.rebind();
         Some(a)
     }
@@ -159,8 +163,12 @@ impl Audio {
     pub fn mute(&self, m: bool) {
         if let Some(e) = &self.ep { unsafe { let _ = e.SetMute(m, std::ptr::null()); } }
     }
-    /// 输出设备：(id, 名称, 是否默认)
-    pub fn outputs(&self) -> Vec<(String, String, bool)> {
+    /// 输出设备：(id, 名称, 是否默认)。设备有变化才重新问系统
+    pub fn outputs(&self) -> Outs {
+        if OUTS_OLD.swap(false, std::sync::atomic::Ordering::Relaxed) || self.outs.borrow().is_empty() { *self.outs.borrow_mut() = self.ask_outputs(); }
+        self.outs.borrow().clone()
+    }
+    fn ask_outputs(&self) -> Outs {
         let mut v = vec![];
         unsafe {
             let id = |d: &IMMDevice| d.GetId().ok().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
@@ -219,7 +227,19 @@ pub fn brightness() -> Option<f32> {
         (n == 3).then(|| if on_ac() { b[1] } else { b[2] } as f32 / 100.0)
     })
 }
+/// 拖滑块时一串过来：在后台设，来不及的只设最后一个，不让界面等屏幕驱动
 pub fn set_brightness(v: f32) {
+    static WANT: std::sync::Mutex<(Option<f32>, bool)> = std::sync::Mutex::new((None, false));
+    let mut w = WANT.lock().unwrap();
+    w.0 = Some(v);
+    if std::mem::replace(&mut w.1, true) { return; }
+    drop(w);
+    std::thread::spawn(|| loop {
+        let v = { let mut w = WANT.lock().unwrap(); match w.0.take() { Some(v) => v, None => { w.1 = false; return; } } };
+        put_brightness(v);
+    });
+}
+fn put_brightness(v: f32) {
     let p = (v.clamp(0.01, 1.0) * 100.0).round() as u8;
     lcd(|h| unsafe {
         let b = [3u8, p, p];
@@ -498,6 +518,50 @@ pub fn tip_name(t: &Tip) -> String {
     };
     short_ime(&full.unwrap_or_default())
 }
+/// 查到的输入状态。tip 只在问了的时候有
+pub struct ImeNow { pub fg: isize, pub tip: Option<Option<Tip>>, pub file: (String, String), pub fits: bool, /** 空：这次没问，沿用原来的 */ pub ime: Option<String> }
+/// 真正的前台是不是我们自己的窗口。App::fg 记的是最近的别的程序，不能拿来判断
+pub fn ours_front() -> bool {
+    let mut p = 0;
+    unsafe { GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut p)); }
+    p == std::process::id()
+}
+/// 界面最近一次走动画是什么时候（GetTickCount64）
+pub static MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 画面停下来多少毫秒了
+pub fn moved_ago() -> u64 { unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.saturating_sub(MOVED.load(std::sync::atomic::Ordering::Relaxed)) }
+/// 焦点在我们自己的窗口（应用面板、设置）里时，答话的是界面线程上的输入法组件，慢的要近百毫秒：画面正动着就先不问
+fn ime_waits() -> bool {
+    ours_front() && moved_ago() < 400
+}
+static IME: std::sync::Mutex<Option<ImeNow>> = std::sync::Mutex::new(None);
+pub fn ime_now() -> Option<ImeNow> { IME.lock().unwrap().take() }
+/// 后台查输入法：要等前台应用回答，它忙的时候会拖上百毫秒，不能占着界面线程
+pub struct ImeAsk(std::sync::mpsc::Sender<(isize, bool)>);
+impl ImeAsk {
+    pub fn new(ui: isize) -> ImeAsk {
+        let (tx, rx) = std::sync::mpsc::channel::<(isize, bool)>();
+        let _ = std::thread::Builder::new().name("ime".into()).spawn(move || {
+            let (mut tip, mut file) = (None, <(String, String)>::default());
+            while let Ok((mut fg, mut ask)) = rx.recv() {
+                // 积压的只看最后一次；其中有要问是哪个输入法的，就一起问
+                while let Ok(n) = rx.try_recv() { fg = n.0; ask |= n.1; }
+                let h = HWND(fg as _);
+                let wait = ime_waits();
+                if ask && !wait {
+                    let t = self::tip();
+                    if t != tip { file = t.map(|t| (tip_icon(&t), tip_name(&t))).unwrap_or_default(); tip = t; }
+                }
+                let now = ImeNow { fg, tip: (ask && !wait).then_some(tip), file: file.clone(), fits: tip.is_some_and(|t| tip_fits(&t, h)), ime: (!wait).then(|| ime(h)) };
+                *IME.lock().unwrap() = Some(now);
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_IME), LPARAM(0)); }
+            }
+        });
+        ImeAsk(tx)
+    }
+    pub fn ask(&self, fg: isize, tip: bool) { let _ = self.0.send((fg, tip)); }
+}
+
 /// 去掉「中文(简体) - 」「输入法」「Microsoft」这些不用来区分的字，最多留 5 个汉字宽
 fn short_ime(s: &str) -> String {
     let all = s.rsplit(" - ").next().unwrap_or(s).trim();

@@ -49,8 +49,8 @@ pub struct TrayDrag {
 /// 系统状态，所有屏的顶栏共用
 pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String,
     /// 当前输入法、它的图标和名字、此刻该画的图标和名字（没有图标才写名字，都空：只显示中英文）
-    pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: (String, String), pub ime_pic: String, pub ime_name: String }
-impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: Default::default(), ime_pic: String::new(), ime_name: String::new() } } }
+    pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub ime_pic: String, pub ime_name: String }
+impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, ime_pic: String::new(), ime_name: String::new() } } }
 
 /// 底板多高（逻辑坐标）。窗口高度和给它留的位置是取整后的像素，贴边时底板要铺满这个高度，
 /// 不然 125%、175% 缩放下会和最大化的窗口差出一条缝，透出壁纸
@@ -80,6 +80,10 @@ pub struct Bar {
     pub hold: Option<Hold>,
     /// 正在拖动排序，或松手后还没停稳
     pub carry: Option<Carry>,
+    /// 悬浮高亮的淡入淡出，任务按钮增减时的让位
+    pub go: crate::glide::Glide,
+    /// 上次画的任务按钮有哪些；增减后正在让位
+    tasks: Vec<String>, flow: bool,
     /// 鼠标正停在哪个托盘图标上
     pub on_tray: Option<(isize, u32)>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
@@ -92,9 +96,11 @@ pub struct Bar {
     pub dirty: bool,
     /// 有窗口最大化或挡在顶栏位置上
     pub blocked: bool,
+    /// 窗口最大化时的底色
+    tone: u32,
     /// 顶栏底板的物理像素水平范围 (left, right)
     pub span: (i32, i32),
-    last: std::time::Instant,
+    pub last: std::time::Instant,
     pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
 }
 
@@ -103,7 +109,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, back: 0, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -116,7 +122,7 @@ impl Bar {
         bar_hide_to(c.bar_on(), c.bar_autohide, c.bar_hide_when, self.blocked, self.mouse, busy)
     }
     pub fn moving(&self, c: &crate::config::Opts, busy: bool) -> bool {
-        self.hide != self.hide_to(c, busy) || self.carry.as_ref().is_some_and(|c| c.moving())
+        self.hide != self.hide_to(c, busy) || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     pub fn step(&mut self, c: &crate::config::Opts, busy: bool) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
@@ -175,6 +181,10 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
 }
 
 /// 拖动时认出某一块
+/// 离开作用域时自动结束的半透明层
+struct Sheer<'a>(Option<&'a Gfx>);
+impl<'a> Sheer<'a> { fn on(g: &'a Gfx, r: R, k: f32) -> Sheer<'a> { if k < 1.0 { g.sheer(r, k); Sheer(Some(g)) } else { Sheer(None) } } }
+impl Drop for Sheer<'_> { fn drop(&mut self) { if let Some(g) = self.0 { g.unlayer(); } } }
 fn name(h: &Hit) -> String { format!("{h:?}") }
 
 /// 顶栏上的一小块：宽度、点击目标、画法
@@ -454,8 +464,13 @@ impl App {
         // 液态玻璃的顶栏与 macOS 一样只有壁纸和文字，没有底板
         if c.bar_style == 0 && look.0 == crate::config::LIQUID && !float { look = (crate::config::CLEAR, 0.0); }
         let over = self.bar.over;
-        if over.is_some_and(|o| o.0 == 1) { look = (crate::config::FROST, 0.82); }
+        // 窗口最大化时换底色：渐变过去，不是一下子变黑
+        self.bar.go.still.set(!self.fx_ok());
+        let firm = self.bar.go.at_len("底板", over.is_some_and(|o| o.0 == 1) as u8 as f32, 0.22);
+        if firm > 0.0 { look = (crate::config::FROST, look.1 + (0.82 - look.1) * firm); }
         let solid = match over { Some((2, k)) => Some(k), Some((3, _)) => Some(0), _ => None };
+        if let Some(k) = solid { self.bar.tone = k; }
+        let (full, tone) = (self.bar.go.at_len("底色", solid.is_some() as u8 as f32, 0.22), self.bar.tone);
         let was = (self.bar.plate, self.bar.ink);
         self.bar.plate = solid.is_some() || look.0 != crate::config::CLEAR || look.1 > 0.25;
         let see = look.0 != crate::config::SOLID && look.1 <= 0.5;
@@ -465,7 +480,7 @@ impl App {
             (k, _) => k,
         };
         self.bar.surf.liquid.set(look.0 == crate::config::LIQUID);
-        self.bar.surf.glass((look.0 < crate::config::CLEAR && solid.is_none()).then_some(plate), rad, c.blur);
+        self.bar.surf.glass((look.0 < crate::config::CLEAR && full < 1.0).then_some(plate), rad, c.blur);
 
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
         let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
@@ -499,6 +514,16 @@ impl App {
         let mut hits: Vec<(R, Hit)> = vec![];
         // 单独放的不参加拖动排序
         let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
+        // 任务按钮增减：别的滑过去让位。其他时候位置变了（时间、网速变宽）照旧直接就位
+        let now: Vec<String> = zones.iter().flatten().filter(|p| matches!(p.hit, Hit::Task(_) | Hit::Win(_))).map(|p| name(&p.hit)).collect();
+        self.bar.go.still.set(!self.fx_ok());
+        let fresh = !self.bar.surf.shown.get() || self.bar.tasks.is_empty();
+        if now != self.bar.tasks {
+            self.bar.flow = !fresh && self.bar.carry.is_none();
+            // 关掉的忘掉：再打开时重新淡入
+            for k in self.bar.tasks.iter().filter(|k| !now.contains(k)) { self.bar.go.lose(&format!("x0{k}")); self.bar.go.lose(&format!("k0{k}")); }
+            self.bar.tasks = now;
+        }
         let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
         let drag = (!away).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
         let drag_bar_idx = drag.filter(|d| d.from == TrayFrom::Bar).and_then(|d| {
@@ -507,16 +532,16 @@ impl App {
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
-        let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0, vec![]);
+        let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0 && (full == 0.0 || full == 1.0) && (firm == 0.0 || firm == 1.0), vec![]);
         b.surf.draw(g, |g| {
-            if let Some(k) = solid { g.fill(plate, rad, rgba(k, 1.0)); }
-            else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
+            if full >= 1.0 {} else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
                 // 底色跟着文字走：深色壁纸上是深底白字，不会发灰
                 let t = g.wear(plate, g.tint(look.0, look.1));
                 g.fill(plate, 0.0, match b.ink { _ if g.pal > 0 && look.0 != crate::config::CLEAR => t, 1 if see => rgba(0x1E1E20, t.a), 2 if see => rgba(0xF6F6F8, t.a), _ => t });
                 if look.0 == crate::config::CLEAR { g.fade(plate, if g.lit() { rgba(0, 0.20) } else { rgba(0xFFFFFF, 0.22) }, c.low()); }
                 else { g.trim(plate, c.low(), t.a); }
             }
+            if full > 0.0 { g.fill(plate, rad, rgba(tone, full)); }
             let fg = g.fg();
             // 分组胶囊：每个区域一块，或每个模块一块
             let pill = |x: f32, w: f32| if w > 4.0 { g.fill(R::new(x, y + 2.0, w, bh - 4.0), (bh - 4.0) / 2.0, if g.lit() { rgba(0x1E1E20, 0.46) } else { rgba(0xFFFFFF, 0.58) }); };
@@ -538,6 +563,19 @@ impl App {
                         k.xy((rubber(k.want(R::new(x, 0.0, p.w, h)).0, a.1, z.1 + z.0.w - p.w), 0.0), (x, 0.0)).0
                     } else { x + k.off(&name(&p.hit), x) };
                 }
+            }
+            // 点击目标相同的有好几块时，按先后各认各的
+            let mut met: HashMap<String, u32> = HashMap::new();
+            let mut born: Vec<f32> = vec![1.0; row.len()];
+            for (i, q) in row.iter_mut().enumerate().filter(|_| b.carry.is_none()) {
+                if matches!(q.0.d, D::Gap | D::Line | D::Slot) { continue; }
+                let id = name(&q.0.hit);
+                let nth = { let n = met.entry(id.clone()).or_default(); *n += 1; *n - 1 };
+                let (key, grow) = (format!("x{nth}{id}"), format!("k{nth}{id}"));
+                let task = matches!(q.0.hit, Hit::Task(_) | Hit::Win(_));
+                if !b.flow { b.go.put(&key, q.1); if task { b.go.put(&grow, 1.0); } continue; }
+                q.2 = b.go.at(&key, q.1);
+                if task { born[i] = b.go.come(&grow); }
             }
             let mut n = 0;
             for &(x, from, to) in &pos {
@@ -561,10 +599,13 @@ impl App {
             }
             // 分两遍：拿着的最后画，压在别的上面
             for last in [false, true] {
-                for &(p, _, x) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last).map(|r| r.1) {
+                for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
                     let r = R::new(x, y, p.w, bh);
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
-                    if b.hover.as_ref() == Some(&p.hit) { g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()); }
+                    let hot = b.go.lit(&format!("h{}", name(&p.hit)), b.hover.as_ref() == Some(&p.hit));
+                    if hot > 0.0 { let c = g.hover(); g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), C { a: c.a * hot, ..c }); }
+                    // 新出现的任务按钮淡入
+                    let _born = Sheer::on(g, r, born[at]);
                     if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
                     match &p.d {
                         D::Slot => { slot_right = Some(self.screen.left + ((x + p.w) * s).round() as i32); continue; }
@@ -658,7 +699,7 @@ impl App {
                                 let rad_b = (box_r.h / 2.0).min(10.0);
                                 g.fill(box_r, rad_b, g.card());
                                 g.stroke(box_r.inset(0.4), (rad_b - 0.4).max(0.0), g.line(), 0.9);
-                                if b.hover.as_ref() == Some(&p.hit) { g.fill(box_r, rad_b, g.hover()); }
+                                if hot > 0.0 { let c = g.hover(); g.fill(box_r, rad_b, C { a: c.a * hot, ..c }); }
                                 let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or_else(|| g.fg2());
                                 let mut tx = box_r.x + 10.0;
                                 if l.icon != 0 { g.glyph(l.icon, R::new(tx, box_r.y, c.bar_icon, box_r.h), (c.bar_icon - 1.5).max(10.0), col); tx += c.bar_icon + 6.0; }
@@ -735,6 +776,7 @@ impl App {
         if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
+        if self.bar.flow && !self.bar.go.sliding() { self.bar.flow = false; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
         // 动画层跟着内容移动；出现或消失时才需要重新安排
         let from = (self.bar.surf.x, self.bar.surf.y);

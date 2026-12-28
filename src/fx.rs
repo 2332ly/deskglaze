@@ -797,6 +797,8 @@ fn mouse_watch() {
     #[cfg(feature = "shot")]
     if crate::shot::real().is_none() { return; }
     let _ = std::thread::Builder::new().name("mouse".into()).stack_size(128 * 1024).spawn(|| unsafe {
+        // 全系统的鼠标移动都等着它：处理器忙的时候也要先轮到它，不然鼠标会一顿一顿的
+        let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
         let mut m = MSG::default();
         // 先有消息队列，别人才能发消息过来
         let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
