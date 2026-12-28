@@ -100,7 +100,7 @@ every=2
 menu=Task Manager | open=taskmgr.exe
 ```
 
-Explore the [desktop clock](examples/plugins/desk-clock), [app search](examples/plugins/js-search), [theme](examples/plugins/theme-paper) and [icon pack](examples/plugins/icon-pack) examples. The [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md), [JavaScript guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) and [tray integration guide](docs/slot-plugin-guide.md) are in Chinese.
+Explore the [desktop clock](examples/plugins/desk-clock), [app search](examples/plugins/js-search), [Dock icon interaction](examples/plugins/dock-paw), [theme](examples/plugins/theme-paper) and [icon pack](examples/plugins/icon-pack) examples. The [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md), [JavaScript guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) and [tray integration guide](docs/slot-plugin-guide.md) are in Chinese.
 
 </details>
 
