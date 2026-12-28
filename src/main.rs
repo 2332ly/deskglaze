@@ -32,6 +32,7 @@ mod glide;
 mod helper;
 mod iconset;
 mod hot;
+mod install;
 mod island;
 mod jshost;
 mod jump;
@@ -421,14 +422,8 @@ fn main() {
         Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
-        Some("--restore") => {
-            migrate::close_old();
-            if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
-            taskbar::restore(true);
-            fx::rescue();
-            notify::quit();
-            return;
-        }
+        Some("--restore") => { install::restore(); return; }
+        Some("--uninstall") => { install::uninstall(); return; }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
         Some("--open") => {
             let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
@@ -441,6 +436,7 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        install::sync_version();
         if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
