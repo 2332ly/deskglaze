@@ -40,6 +40,29 @@ pub struct Now {
     pub app: String,
     /// 播放器说这是视频。浏览器总说是音乐，分不出来
     pub video: bool,
+    /// 播放器没报标题，title 是拿应用名顶上的
+    plain: bool,
+}
+/// 在播放却没有标题，等这么久才拿应用名顶上：有的播放器换歌时会先清空标题，马上顶上会闪一下
+const BLANK: Duration = Duration::from_millis(1500);
+/// 没有标题时怎么办
+#[derive(PartialEq, Debug)]
+enum Stand { Show, Wait(Duration), Hide }
+/// shown：已经顶上了，暂停也留着，好再点继续；since：标题空了多久
+fn stand(playing: bool, shown: bool, since: Duration) -> Stand {
+    if shown || playing && since >= BLANK { Stand::Show } else if playing { Stand::Wait(BLANK - since) } else { Stand::Hide }
+}
+/// 播放器的 Shell 路径和名字，和系统的播放卡片一样
+fn target_of(app: &str) -> String {
+    crate::tasks::aumid_exe(app).unwrap_or_else(|| format!("shell:AppsFolder\\{app}"))
+}
+pub fn label(app: &str) -> String {
+    crate::tasks::display_name(&target_of(app)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| bare(app))
+}
+/// 问不到名字时，从应用标识里取一个能看的
+fn bare(app: &str) -> String {
+    let s = app.rsplit(['\\', '/']).next().unwrap_or("").split(['!', '_']).next().unwrap_or("");
+    s.strip_suffix(".exe").or(s.strip_suffix(".EXE")).unwrap_or(s).to_string()
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -249,6 +272,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let mut watch_pos: Option<usize> = None;
     let mut list_watch: Vec<Watch> = Vec::new();
     let mut song = String::new();
+    // 哪个应用的标题空着、从什么时候开始
+    let mut blank: Option<(String, Instant)> = None;
     let mut msg = Msg::Session;
     #[allow(unused_assignments)]
     'work: loop {
@@ -294,7 +319,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
         let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video), n.app.clone(), n.dur, n.rev, n.position()));
         let was = face();
-        update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx, gen);
+        let due = update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut blank, &tx, gen).map(|d| Instant::now() + d);
         let now = face();
         let same = !props && !again && found.is_none() && match (&was, &now) {
             (Some(a), Some(b)) => (&a.0, &a.1, a.2, a.3, &a.4, a.5, a.6) == (&b.0, &b.1, b.2, b.3, &b.4, b.5, b.6) && (a.7 - b.7).abs() < 0.5,
@@ -306,9 +331,11 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         msg = loop {
             // 网易云拖动进度时系统不会有任何通知，播放期间每秒看一眼它的日志有没有新记录
             let ncm = get(|n| n.playing && crate::ncm::is(&n.app)).unwrap_or(false);
-            match if ncm { rx.recv_timeout(Duration::from_secs(1)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+            let rest = due.map(|d| d.saturating_duration_since(Instant::now())).or(ncm.then_some(Duration::from_secs(1)));
+            match if let Some(d) = rest { rx.recv_timeout(d) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break 'work,
                 Ok(n) => break n,
+                Err(RecvTimeoutError::Timeout) if due.is_some() => break Msg::Props,
                 Err(RecvTimeoutError::Timeout) => if crate::ncm::sync() { break Msg::State; },
             }
         };
@@ -320,18 +347,21 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let _ = m.RemoveSessionsChanged(token_sessions);
 }
 
-fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>, gen: u64) {
+/// 返回还要等多久再来看一次标题
+fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Option<(String, Instant)>, tx: &Sender<Msg>, gen: u64) -> Option<Duration> {
     #[cfg(feature = "shot")]
-    if FAKE.load(Relaxed) { return; }
-    let Some(s) = s else { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; } return };
+    if FAKE.load(Relaxed) { return None; }
+    let Some(s) = s else { *blank = None; let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; } return None };
+    let app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     let mut n = NOW.lock().unwrap().clone().unwrap_or_default();
+    // 换了播放器就从头来：新的可能什么都不报，不能留着上一个的歌名和封面
+    if n.app != app { n = Now { rev: n.rev + 1, app, ..Default::default() }; }
     // 按上一次的状态推算到此刻的进度：播放器没有新的上报时接着用它
     let (here, mut moved) = (n.position(), false);
     let info = s.GetPlaybackInfo();
     n.playing = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     n.video = info.as_ref().ok().and_then(|i| i.PlaybackType().ok()).and_then(|t| t.Value().ok()) == Some(windows::Media::MediaPlaybackType::Video);
     n.seek = info.and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
-    n.app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     if let Ok(t) = s.GetTimelineProperties() {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
         n.dur = sec(t.EndTime());
@@ -353,6 +383,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>,
         if let Some(p) = s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok()) {
             n.title = p.Title().unwrap_or_default().to_string();
             n.artist = p.Artist().unwrap_or_default().to_string();
+            if !n.title.is_empty() { n.plain = false; }
             let key = format!("{}\n{}", n.artist, n.title);
             let fresh = key != *song;
             if fresh { n.lyrics.clear(); }
@@ -398,7 +429,24 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>,
     if crate::ncm::is(&n.app) {
         if let Some(s) = crate::ncm::now(&n.title) { (n.dur, n.pos, n.at) = (s.dur, s.pos, Some(Instant::now())); }
     }
+    // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
+    let mut wait = None;
+    if n.title.is_empty() {
+        if blank.as_ref().is_none_or(|b| b.0 != n.app) { *blank = Some((n.app.clone(), Instant::now())); }
+        match stand(n.playing, n.plain, blank.as_ref().map_or(Duration::ZERO, |b| b.1.elapsed())) {
+            Stand::Show => {
+                n.title = label(&n.app);
+                if !std::mem::replace(&mut n.plain, true) && n.cover.is_none() {
+                    n.cover = crate::tasks::shell_icon(&target_of(&n.app), 128);
+                    n.rev += 1;
+                }
+            }
+            Stand::Wait(d) => wait = Some(d),
+            Stand::Hide => {}
+        }
+    } else if !n.plain { *blank = None; }
     { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = (!n.title.is_empty()).then_some(n); } }
+    wait
 }
 
 fn now_filetime() -> i64 {
@@ -597,6 +645,26 @@ mod tests {
         let n = Now { pos: 12.0, ..n };
         assert_eq!(n.lyric().0, Some("二"));
         assert!((n.lyric().1.unwrap() - 47.85).abs() < 0.01);
+    }
+    #[test]
+    fn no_title() {
+        let ms = Duration::from_millis;
+        // 刚空下来先等；一直空着就顶上；顶上以后暂停也留着；没在播放的不管
+        assert_eq!(stand(true, false, ms(0)), Stand::Wait(BLANK));
+        assert_eq!(stand(true, false, ms(1000)), Stand::Wait(ms(500)));
+        assert_eq!(stand(true, false, BLANK), Stand::Show);
+        assert_eq!(stand(false, true, ms(0)), Stand::Show);
+        assert_eq!(stand(false, false, ms(9000)), Stand::Hide);
+        assert_eq!(bare("5421.App_x1y2z3!App"), "5421.App");
+        assert_eq!(bare("C:\\a b\\player.exe"), "player");
+        assert_eq!(bare("Helium"), "Helium");
+    }
+    /// 商店应用的名字和图标取不取得到：LABEL_APP=应用标识 cargo test named -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn named() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        for a in std::env::var("LABEL_APP").unwrap_or_default().split(';') { println!("{a} => {} 图标 {:?}", label(a), crate::tasks::shell_icon(&target_of(a), 128).map(|p| p.0)); }
     }
     /// 实机看一遍真实播放器（先让它放歌）：cargo test live -- --ignored --nocapture
     #[test]

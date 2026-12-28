@@ -451,9 +451,16 @@ pub fn current_media_for(exe: &str, aumid: &str) -> bool {
 }
 pub fn media() -> Option<Media> {
     let s = crate::media::session().or_else(session)?;
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-    let m = Media { title: p.Title().unwrap_or_default().to_string(), artist: p.Artist().unwrap_or_default().to_string(), playing };
+    // 什么都没报过的应用，这里会直接失败
+    let p = s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok());
+    let (mut title, artist) = p.map(|p| (p.Title().unwrap_or_default().to_string(), p.Artist().unwrap_or_default().to_string())).unwrap_or_default();
+    let state = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok();
+    let playing = state == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    // 直播一类的应用不报标题，用应用名
+    if title.is_empty() && (playing || state == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused)) {
+        title = crate::media::label(&s.SourceAppUserModelId().unwrap_or_default().to_string());
+    }
+    let m = Media { title, artist, playing };
     (!m.title.is_empty()).then_some(m)
 }
 /// 发送系统媒体键：0 上一首 1 播放/暂停 2 下一首
