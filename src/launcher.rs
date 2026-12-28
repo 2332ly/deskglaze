@@ -2125,6 +2125,13 @@ impl Rail {
         let h = (vh * vh / (vh + self.max) - 6.0).max(28.0).min(vh);
         R::new(self.x, self.top + (vh - 6.0 - h).max(0.0) * (self.at / self.max).clamp(0.0, 1.0), 4.0, h)
     }
+    /// 画滑块：平时是 c 的颜色，鼠标移上来或拖着时变粗变深
+    pub fn draw(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, c: C) {
+        let (t, hot) = (self.thumb(), p.grip.is_some() || p.apps_drag.is_none() && self.zone().has(p.mouse.0, p.mouse.1));
+        if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, c); }
+        // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的东西
+        hits.push((self.zone(), Act::None));
+    }
     /// 按得到的范围，比看见的宽
     pub fn zone(&self) -> R { R::new(self.x - 5.0, self.top, 14.0, self.bot - self.top) }
     /// 在 y 处按下：抓住滑块的哪里；按在滑块外面时抓正中，滑块会直接过来
@@ -2138,10 +2145,7 @@ impl Rail {
 }
 fn scrollbar(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: Rail) {
     if r.max <= 0.0 { return; }
-    let (t, hot) = (r.thumb(), p.grip.is_some() || p.apps_drag.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
-    if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, g.fg2()); }
-    // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的应用
-    hits.push((r.zone(), Act::None));
+    r.draw(g, p, hits, g.fg2());
     geo.rail = Some(r);
 }
 

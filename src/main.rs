@@ -63,6 +63,7 @@ mod taskbar;
 mod tile;
 mod startpins;
 mod store;
+mod swap;
 mod switcher;
 mod wincard;
 mod update;

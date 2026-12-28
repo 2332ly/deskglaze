@@ -61,6 +61,8 @@ fn old_pics() -> PathBuf { crate::config::dir().join("store-cache") }
 fn pic_dir() -> PathBuf { if dist::on(Role::Store) { crate::config::dir().join("store-images-v2") } else { old_pics() } }
 /// 图片在本地的缓存文件，以校验值命名
 pub fn pic(f: &File) -> PathBuf { pic_dir().join(format!("{}{}", f.sha, &f.name[f.name.len() - 4..])) }
+/// 是不是商店的图片：只有设置窗口会显示它们
+pub fn is_pic(file: &str) -> bool { let f = Path::new(file); f.parent().is_some_and(|d| d == pic_dir()) }
 fn tmp_dir() -> PathBuf { crate::config::dir().join("plugins-tmp") }
 /// 文件夹名、文件名都只允许这些字符：既不会跑出插件目录，也不会影响命令行
 pub fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }

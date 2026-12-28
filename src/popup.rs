@@ -1017,6 +1017,16 @@ impl App {
         self.prefs = Some(p);
         self.shimmer_tick();
     }
+    /// 设置页里的图片有变化：正在逐帧重画时并进下一帧，不在一帧里画好几遍；否则也只重画页面那一块
+    pub fn prefs_soon(&mut self) {
+        if self.prefs.is_none() { return; }
+        let busy = self.prefs_moving();
+        self.glide.rolls();
+        if busy { return; }
+        self.glide.frame();
+        self.draw_prefs();
+        self.glide.part.set(None);
+    }
     /// 商店里有图片正在加载或淡入时每秒 30 帧，都好了就停
     fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } if self.loading.take() { self.timer(T_LOAD, 33); } }
     /// 九宫格应用面板的可用逻辑边界 (left, top, right, bottom)，扣除常显的侧边/底部 Dock 与顶栏
@@ -1785,6 +1795,12 @@ impl App {
         if !toast && matches!(p.kind, Kind::Switcher) { return self.switcher_mouse_move(m); }
         if p.pull.is_some() { p.mouse = m; return self.pull_move(x, y); }
         if let Some(k) = p.grip.filter(|_| !toast) {
+            if matches!(p.kind, Kind::Settings) {
+                // 只记下要滚到哪，下一帧再画：鼠标一秒能报上千次，每次都画会越拖越落后
+                let Some(r) = self.glide.rail.get() else { return };
+                p.mouse = (r.x, m.1);
+                return self.glide.wheel.set(Some(r.to(m.1, k)));
+            }
             let rail = self.apps_geo.borrow().rail;
             // 鼠标偏到旁边也当作还在滚动条上，免得经过的应用亮起来
             p.mouse = (rail.map_or(m.0, |r| r.x), m.1);
@@ -1938,7 +1954,18 @@ impl App {
                 return;
             }
             if b == 0 { p.apps_drag_cancel = false; }
-            if b == 0 && matches!(p.kind, Kind::Settings) { p.prefs_pressed = true; }
+            if b == 0 && matches!(p.kind, Kind::Settings) {
+                p.prefs_pressed = true;
+                // 与窗口边缘重叠的那一点留给拉边调大小
+                let rail = self.glide.rail.get().filter(|r| r.zone().has(p.mouse.0, p.mouse.1) && matches!(p.hit_act(), Some(Act::None)));
+                if let Some(r) = rail {
+                    p.grip = Some(r.grab(p.mouse.1));
+                    self.glide.held.set(true);
+                    unsafe { SetCapture(p.surf.hwnd); }
+                    // 按在滑块外面时滑块直接过来
+                    return self.on_move(h, x, y);
+                }
+            }
             if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
             if matches!(p.kind, Kind::Apps) {
                 clear_tip = true;
@@ -2222,6 +2249,7 @@ impl App {
             let step = 80.0;
             // 设置窗口平滑滚过去
             if matches!(p.kind, Kind::Settings) {
+                if p.grip.is_some() { return; }
                 let to = self.glide.wheel.get().unwrap_or(p.scroll) - d as f32 / 120.0 * step;
                 return self.glide.wheel.set(Some(to.clamp(0.0, p.max)));
             }
@@ -3382,6 +3410,11 @@ impl App {
     /// 放开滚动条；返回刚才是不是正拖着
     pub fn grip_drop(&mut self) -> bool {
         if self.pop.as_mut().and_then(|p| p.grip.take()).is_none() { return false; }
+        // 松手前最后动的那一下可能还没画
+        if let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Settings)) {
+            p.scroll = self.glide.roll(p.scroll, p.max);
+            self.glide.held.set(false);
+        }
         unsafe { let _ = ReleaseCapture(); }
         self.draw_pop();
         true

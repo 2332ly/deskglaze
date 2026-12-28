@@ -18,11 +18,16 @@ static AWAY: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(vec![]);
 pub fn away(h: HWND) -> bool { AWAY.lock().unwrap().contains(&(h.0 as isize)) }
 
 /// 记录悬停相关事件的先后
-pub fn trace(e: &Ev) {
+pub fn trace(e: &Ev) -> Slow {
+    let slow = Slow(Instant::now(), format!("{e:?}").chars().take(60).collect());
     if let Ev::Timer(t @ (app::T_PLUG | app::T_PANEL)) = e { TICKS[(*t == app::T_PANEL) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-    if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return slow; }
     if matches!(e, Ev::Move(..) | Ev::Leave(_) | Ev::Timer(app::T_HOVER | app::T_LEAVE) | Ev::FullScreen) { config::log(&format!("{:?} {e:?}", START.elapsed())); }
+    slow
 }
+/// 处理完一个事件时，太慢的记下来
+pub struct Slow(Instant, String);
+impl Drop for Slow { fn drop(&mut self) { let t = self.0.elapsed().as_millis(); if t > 40 { config::log(&format!("事件慢 {t} ms: {}", self.1)); } } }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 thread_local! {
@@ -566,6 +571,140 @@ pub fn run() {
             "upd" => { with(|a| a.update_do(v.parse().unwrap_or(0), true)); let t = Instant::now(); let mut s = (true, String::new()); while s.0 && t.elapsed() < Duration::from_secs(200) { pump(100); with(|a| s = a.update_state(None)); } say(format!("{} 用时 {} ms", s.1, t.elapsed().as_millis())); }
             "updfake" => { with(|a| { a.update_state(Some(v == "1")); a.update_note(); }); pump(300); with(|a| { if let Some(p) = &a.toast { p.surf.save(&out.join("upd-toast.bmp")); } let s = a.update_state(None).1; say(s); }); }
             "updopen" => { with(|a| a.update_open(update::NOTE_SEE)); pump(300); }
+            // 拖设置窗口的滚动条：按住滑块拖到中间、底、顶，松手后再动、点滑块外面、拖到一半切走
+            "setrail" => {
+                let now = || { let mut o = (0.0, 0.0, false); with(|a| if let Some(p) = &a.prefs { o = (p.scroll.round(), p.max.round(), p.grip.is_some()) }); o };
+                let mut at = None;
+                with(|a| at = a.glide.rail.get().zip(a.prefs.as_ref().map(|p| (p.surf.hwnd.0 as isize, a.scale))));
+                let Some((r, (h, k))) = at else { say("设置：没有滚动条".into()); continue };
+                let (x, t) = (((r.x + 2.0) * k) as i32, r.thumb());
+                let y = |y: f32| (y * k) as i32;
+                let was = now();
+                emit(Ev::Move(h, x, y(t.y + 8.0))); emit(Ev::Down(h, 0, x, y(t.y + 8.0))); pump(60);
+                let held = now();
+                emit(Ev::Move(h, x - 200, y((r.top + r.bot) / 2.0))); pump(60);
+                let mid = now();
+                save("setrail");
+                emit(Ev::Move(h, x, y(r.bot + 300.0))); pump(60);
+                let end = now();
+                // 一帧之内连动几十次，只该画一次
+                LAP.set([0.0; 9]);
+                for i in 0..50 { emit(Ev::Move(h, x, y(r.bot - i as f32 * 4.0))); }
+                let burst = LAP.get()[4];
+                emit(Ev::Move(h, x, y(r.top - 300.0))); pump(60);
+                let top = now();
+                emit(Ev::Up(h, 0, x, y(r.top + 4.0))); pump(80);
+                emit(Ev::Move(h, x, y(r.bot - 20.0))); pump(60);
+                let free = now();
+                emit(Ev::Down(h, 0, x, y(r.bot - 20.0))); pump(60);
+                let jump = now();
+                emit(Ev::Blur(h)); pump(60);
+                emit(Ev::Move(h, x, y(r.top))); pump(60);
+                say(format!("设置滚动条：按下前 {was:?} 按住 {held:?} 中间 {mid:?} 到底 {end:?} 连动 50 次当场画 {burst} 次 到顶 {top:?} 松开后再动 {free:?} 点滑块下面 {jump:?} 切走后再动 {:?}", now()));
+                emit(Ev::Wheel(h, 1200)); pump(500);
+            }
+            // 设置窗口真的显示在屏幕上走一遍：打开、改大小、最小化再打开、显卡坏了、关闭淡出；各存一张屏幕上的样子
+            "setlive" => {
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| { a.prefs = None; });
+                pump(500);
+                let live = |n: &str| with(|a| if let Some(p) = &a.prefs {
+                    p.surf.save_screen(&out.join(format!("live-{n}.bmp")));
+                    let mut r = RECT::default();
+                    let _ = unsafe { GetWindowRect(p.surf.hwnd, &mut r) };
+                    let ex = unsafe { GetWindowLongW(p.surf.hwnd, GWL_EXSTYLE) } as u32;
+                    say(format!("上屏检查 {n}: 可见 {} 窗口 {}x{} 应为 {}x{} 直接上屏 {}", unsafe { IsWindowVisible(p.surf.hwnd).as_bool() }, r.right - r.left, r.bottom - r.top, p.surf.w, p.surf.h, ex & WS_EX_NOREDIRECTIONBITMAP.0 != 0));
+                } else { say(format!("上屏检查 {n}: 没有窗口")); });
+                with(|a| a.open_prefs()); pump(60); live("opening"); pump(700); live("open");
+                let was = { let mut w = (0.0, 0.0); with(|a| w = a.cfg.win); w };
+                with(|a| { a.cfg.win = (was.0.max(900.0) - 60.0, was.1.max(700.0) - 80.0); a.draw_prefs(); }); pump(300); live("small");
+                with(|a| { a.cfg.win = was; a.draw_prefs(); }); pump(300); live("back");
+                with(|a| if let Some(p) = &mut a.prefs { p.minimize(); }); pump(500); live("min");
+                with(|a| a.open_prefs()); pump(600); live("again");
+                with(|a| { a.g.lose(); a.draw_prefs(); a.repaint(); }); pump(500); live("lost");
+                // 关闭：淡出途中鼠标应当能穿过去
+                let mut at = POINT::default();
+                with(|a| if let Some(p) = &a.prefs { at = POINT { x: p.surf.x + p.surf.w / 2, y: p.surf.y + p.surf.h / 2 }; });
+                let mine = |p: POINT| unsafe {
+                    let h = WindowFromPoint(p);
+                    let mut id = 0;
+                    GetWindowThreadProcessId(h, Some(&mut id));
+                    // 被别的程序挡住时分不清，逐个往下找到自己的窗口为止
+                    let mut above = vec![];
+                    with(|a| if let Some(p) = &a.prefs { let mut w = p.surf.hwnd; while let Ok(x) = GetWindow(w, GW_HWNDPREV) { let mut r = RECT::default(); let _ = GetWindowRect(x, &mut r); if IsWindowVisible(x).as_bool() && crate::gfx::in_rect(at, r) { let mut o = 0; GetWindowThreadProcessId(x, Some(&mut o)); above.push(format!("{}{} ex {:x}", crate::tasks::class_of(x), if o == std::process::id() { "（自己）" } else { "" }, GetWindowLongW(x, GWL_EXSTYLE))); } w = x; } });
+                    say(format!("上屏检查 点到 {}，盖在上面的 {above:?}", crate::tasks::class_of(h)));
+                    id == std::process::id()
+                };
+                let open = mine(at);
+                with(|a| a.prefs = None);
+                pump(40);
+                say(format!("上屏检查 关闭: 开着时鼠标落在自己窗口上 {open}，淡出途中 {}（在淡出 {}）", mine(at), crate::fade::busy()));
+                pump(700);
+                say(format!("上屏检查 关闭后: 还在淡出 {}", crate::fade::busy()));
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 设置窗口真的显示在屏幕上，来回滚 v 秒，量每帧的工作时间和两帧之间实际隔了多久：setroll:秒数
+            "setroll" => {
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut h = 0;
+                with(|a| if let Some(p) = &mut a.prefs { p.scroll = 0.0; p.surf.show(true); h = p.surf.hwnd.0 as isize; });
+                pump(500);
+                LAP.set([0.0; 9]);
+                let (mut work, mut gap, t0, mut turn, mut last, mut d) = (vec![], vec![], Instant::now(), Instant::now(), None::<Instant>, -120);
+                while t0.elapsed().as_secs_f32() < v.parse().unwrap_or(4.0) {
+                    let t = Instant::now();
+                    if turn.elapsed().as_millis() >= 60 { turn = Instant::now(); emit(Ev::Wheel(h, d)); }
+                    let mut m = MSG::default();
+                    unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                    let mut busy = false;
+                    with(|a| { if a.animating() { busy = true; a.tick(); } if let Some(p) = &a.prefs { if d < 0 && p.scroll >= p.max { d = 120; } else if d > 0 && p.scroll <= 0.0 { d = -120; } } });
+                    if busy { work.push(t.elapsed().as_secs_f32() * 1000.0); }
+                    crate::vsync();
+                    let now = Instant::now();
+                    if let Some(l) = last.filter(|_| busy) { gap.push((now - l).as_secs_f32() * 1000.0); }
+                    last = busy.then_some(now);
+                }
+                let (l, k) = (LAP.get(), work.len().max(1));
+                work.sort_by(f32::total_cmp); gap.sort_by(f32::total_cmp);
+                let at = |v: &[f32], q: f32| v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                let per = |i: usize| l[i] / k as f32;
+                let mean = gap.iter().sum::<f32>() / gap.len().max(1) as f32;
+                let mut size = (0, 0, 0.0);
+                with(|a| if let Some(p) = &a.prefs { size = (p.surf.w, p.surf.h, p.max) });
+                say(format!("上屏滚动 {size:?}: {k} 帧 约 {:.0} fps；间隔 中位 {:.1} P95 {:.1} 最长 {:.1}；工作 中位 {:.1} P95 {:.1} 最慢 {:.1}；每帧 排版 {:.2} 绑定 {:.2} 绘制 {:.2} 底板 {:.2} 收尾 {:.2} 取像素 {:.2} 提交 {:.2}", 1000.0 / mean.max(0.1), at(&gap, 0.5), at(&gap, 0.95), at(&gap, 1.0), at(&work, 0.5), at(&work, 0.95), at(&work, 1.0), per(0), per(7), per(1), per(6), per(8), per(2), per(3)));
+                with(|a| if let Some(p) = &a.prefs { p.surf.show(false); });
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 滚轮把商店从头滚到底再滚回来，按正式主循环的节奏走，量每一帧多慢：storeroll:遍数
+            "storeroll" => for n in 1..=v.parse().unwrap_or(2) {
+                let mut h = 0;
+                with(|a| if let Some(p) = &mut a.prefs { p.scroll = 0.0; h = p.surf.hwnd.0 as isize; });
+                pump(300);
+                for (way, d) in [("往下", -120), ("往上", 120)] {
+                    LAP.set([0.0; 9]);
+                    let (mut all, mut tick, mut slow, t0, mut turn) = (vec![], vec![], (0.0f32, [0.0f32; 9]), Instant::now(), Instant::now());
+                    let mut idle = 0;
+                    while t0.elapsed().as_millis() < 5000 && idle < 3 {
+                        let (t, l0) = (Instant::now(), LAP.get());
+                        if turn.elapsed().as_millis() >= 60 { turn = Instant::now(); emit(Ev::Wheel(h, d)); }
+                        let mut m = MSG::default();
+                        unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                        let (mut busy, t1) = (false, Instant::now());
+                        with(|a| { if a.animating() { busy = true; a.tick(); } if let Some(p) = &a.prefs { if t0.elapsed().as_millis() > 300 && (d < 0 && p.scroll >= p.max || d > 0 && p.scroll <= 0.0) { idle += 1; } } });
+                        let c = t.elapsed().as_secs_f32() * 1000.0;
+                        if c > 60.0 { say(format!("长停顿 {c:.0} ms：消息 {:.0}，动画 {:.0}", c - t1.elapsed().as_secs_f32() * 1000.0, t1.elapsed().as_secs_f32() * 1000.0)); }
+                        if busy { all.push(c); tick.push(t1.elapsed().as_secs_f32() * 1000.0); if c > slow.0 { let l = LAP.get(); slow = (c, std::array::from_fn(|i| l[i] - l0[i])); } }
+                        crate::vsync();
+                    }
+                    let (l, k) = (LAP.get(), all.len().max(1));
+                    let late = all.iter().filter(|c| **c > 7.0).count();
+                    all.sort_by(f32::total_cmp); tick.sort_by(f32::total_cmp);
+                    let at = |v: &[f32], q: f32| v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                    let per = |i: usize| l[i] / k as f32;
+                    say(format!("商店{way}{n}: {k} 帧画了 {} 次；每帧 中位 {:.1} P95 {:.1} 最慢 {:.1} ms，超过 7 ms 的 {late} 帧；其中动画 中位 {:.1}；平均每帧 排版 {:.2} 绑定 {:.2} 绘制 {:.2}（底板 {:.2}）收尾 {:.2} 取像素 {:.2} 提交 {:.2}；最慢那帧 {:.1?}", l[4], at(&all, 0.5), at(&all, 0.95), at(&all, 1.0), at(&tick, 0.5), per(0), per(7), per(1), per(6), per(8), per(2), per(3), slow.1));
+                }
+            },
             // 在线安装：等清单或下载结束，最多 v 秒
             "store" => {
                 with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });

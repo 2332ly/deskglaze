@@ -159,6 +159,15 @@ fn plate(g: &Gfx, r: R, rad: f32) {
     g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
     g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
 }
+/// 浮起来的卡片：下面一圈柔和的影子，加一道强调色的边；k 是浮起的程度
+fn float(g: &Gfx, r: R, rad: f32, k: f32) {
+    if k > 0.0 {
+        for (d, a) in [(9.0, 0.025), (5.0, 0.035), (2.0, 0.05)] { g.fill(R::new(r.x - d, r.y - d + 4.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, a * k)); }
+        // 深色的卡片是半透明的，先垫一层，影子才不会透上来
+        if g.dark { g.fill(r, rad, rgba(0x2C2C2F, k)); }
+    }
+    plate(g, r, rad);
+}
 /// 标题旁的小胶囊徽标（如「实验性」）
 fn badge(g: &Gfx, x: f32, cy: f32, text: &str) {
     let bw = (g.width(text, 11.0, true) + 14.0).ceil();
@@ -288,6 +297,12 @@ impl Rows<'_> {
     /// 选项、说明里的字也能搜到
     fn more(&self, t: &str) { if let Some(l) = self.log { if let Some(f) = l.borrow_mut().last_mut().filter(|f| (f.tab, f.sec) == (self.tab, self.sec)) { f.more += " "; f.more += t; } } }
     fn over(&self, r: R) -> bool { r.has(self.m.0, self.m.1) && self.m.1 >= self.top && self.m.1 < self.bot }
+    /// 鼠标指着卡片 q 的程度，0..1，移上去、移开都慢慢变。正在滚动时不算：卡片从鼠标下经过，不该一张张亮起来
+    fn warm(&self, key: &str, q: R, calm: bool) -> f32 {
+        if self.g.dry.get() { return 0.0; }
+        let to = if self.over(q) && self.glide.wheel.get().is_none() && !self.glide.held.get() { 1.0 } else { 0.0 };
+        if calm { to } else { self.glide.at_in(&format!("悬{key}"), to, q.inset(-14.0)) }
+    }
     fn hit(&mut self, r: R, a: Act) {
         let (t, b) = (r.y.max(self.top), (r.y + r.h).min(self.bot));
         if b > t { self.hits.push((R::new(r.x, t, r.w, b - t), a)); }
@@ -909,7 +924,10 @@ impl App {
         // 换页时新内容整页原地淡入
         let k = if g.dry.get() { 1.0 } else { self.glide.page(&if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
         let view = R::new(CX, top, cw, bot - top);
-        if !g.dry.get() && (self.glide.turning() || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
+        if !g.dry.get() {
+            self.glide.view.set(Some(R::new(CX, top - 2.0, cw, bot - top + 3.0)));
+            if self.glide.turning() || self.glide.wheel.get().is_some() { self.glide.rolls(); }
+        }
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll;
@@ -940,11 +958,9 @@ impl App {
         }
         let under = (p.scroll / 16.0).clamp(0.0, 1.0);
         if under > 0.0 { let l = g.line(); g.fill(R::new(CX, top - 0.7, cw, 0.7), 0.0, C { a: l.a * under, ..l }); }
-        if max > 0.0 {
-            let vh = bot - top;
-            let k = vh / (vh + max);
-            g.fill(R::new(CX + cw - 10.0, top + 2.0 + (vh * (1.0 - k) - 14.0).max(0.0) * p.scroll / max, 4.0, vh * k - 4.0), 2.0, g.track());
-        }
+        let rail = (max > 0.0).then(|| crate::launcher::Rail { x: CX + cw - 10.0, top: top + 2.0, bot, at: p.scroll, max });
+        if let Some(r) = rail { r.draw(g, p, hits, C { a: g.track().a * 1.8, ..g.track() }); }
+        if !g.dry.get() { self.glide.rail.set(rail); }
         // 四边和四角：拖动调大小
         if !p.zoom {
             for (x, w, a) in [(M - 3.0, 8.0, 1u8), (M + 14.0, ww - 28.0, 0), (M + ww - 5.0, 8.0, 2)] {
@@ -2112,15 +2128,18 @@ impl App {
         let sub = if left > 0 { t!("set.store.left", left) } else { t!("set.store.what").to_string() };
         let c = R::new(r.cx + 18.0, r.y, r.w - 36.0, 66.0);
         r.seen_in(c, t!("set.store"), &sub);
-        g.fill(c, 12.0, C { a: if r.over(c) { 0.20 } else { 0.13 }, ..g.accent });
-        g.stroke(c.inset(0.5), 11.5, C { a: 0.38, ..g.accent }, 1.0);
-        let q = R::new(c.x + 14.0, c.y + 14.0, 38.0, 38.0);
+        // 系统关了动画就直接变，不慢慢过渡
+        let calm = !self.fx_ok();
+        let up = r.warm("商店", c, calm);
+        g.fill(c, 12.0, C { a: 0.13 + 0.09 * up, ..g.accent });
+        g.stroke(c.inset(0.5), 11.5, C { a: 0.38 + 0.42 * up, ..g.accent }, 1.0);
+        let q = R::new(c.x + 14.0, c.y + 14.0, 38.0, 38.0).inset(-1.5 * up);
         g.fill(q, 10.0, g.accent);
         g.glyph(0xE719, q, 19.0, rgba(0xFFFFFF, 1.0));
         let t = t!("set.store.go");
         let bw = g.width(t, 12.5, true) + 32.0;
         let b = R::new(c.x + c.w - 14.0 - bw, c.y + 18.0, bw, 30.0);
-        let (x, w) = (q.x + 50.0, b.x - q.x - 60.0);
+        let (x, w) = (c.x + 64.0, b.x - c.x - 74.0);
         g.text(t!("set.store"), R::new(x, c.y + 12.0, w, 22.0), 14.5, true, Al::L, g.fg());
         g.text(&sub, R::new(x, c.y + 35.0, w, 17.0), 11.5, false, Al::L, g.fg2());
         g.fill(b, 15.0, g.accent);
@@ -2215,7 +2234,8 @@ impl App {
                 // 拖动点和上下箭头只在鼠标指着这一行时出现，平时列表干净
                 let line = R::new(r.cx + 18.0, r.y, r.w - 36.0, LINE);
                 let lit = match held { Some(h) => h.0 == n, None => r.over(line) };
-                if lit && held.is_none() { g.fill(line.inset(3.0), 9.0, C { a: g.hover().a * 0.5, ..g.hover() }); }
+                let up = if held.is_none() { r.warm(&p.id, line, calm) } else { 0.0 };
+                if up > 0.0 { g.fill(line.inset(3.0), 9.0, C { a: g.hover().a * 0.75 * up, ..g.hover() }); }
                 if sort && lit {
                     let hot = held.is_some() || r.over(grip);
                     for k in 0..6 { g.circle(grip.x + 8.0 + (k % 2) as f32 * 4.0, grip.y + 23.0 + (k / 2) as f32 * 5.0, 1.1, if hot { g.fg() } else { g.fg2() }); }
@@ -2225,7 +2245,7 @@ impl App {
                 // 等着再点一次确认的：说明换成要确认什么
                 let sub = if tip.ask.is_empty() { sub } else { tip.ask.clone() };
                 let bw = tip.up.as_ref().map_or(0.0, |u| (g.width(u.0, 12.0, true) + 24.0).max(54.0));
-                self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, &tip.meta, room + if bw > 0.0 { bw + 10.0 } else { 0.0 }, LINE);
+                self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, &tip.meta, room + if bw > 0.0 { bw + 10.0 } else { 0.0 }, LINE, up);
                 if let Some((t, act)) = &tip.up { r.pill(R::new(r.e() - room - bw, r.y - LINE + 15.0, bw, 26.0), t, act.clone()); }
                 r.shut();
                 if p.has_prefs() || p.alive() || p.dresses() || p.place == plugin::Place::Bar {
@@ -2276,7 +2296,7 @@ impl App {
         }
     }
     /// 插件列表的一行：图标、名称、作者和版本、说明、开关。room：右边留给按钮和开关的宽度
-    fn plug_row(&self, r: &mut Rows, p: &plugin::Plugin, sub: &str, meta: &str, room: f32, h: f32) {
+    fn plug_row(&self, r: &mut Rows, p: &plugin::Plugin, sub: &str, meta: &str, room: f32, h: f32, up: f32) {
         let g = r.g;
         r.row();
         r.seen(&p.name, sub);
@@ -2284,8 +2304,10 @@ impl App {
         let k = r.go(&p.id, "开关", p.on as u8 as f32);
         let q = R::new(r.x() + 10.0, r.y + (h - 34.0) / 2.0, 34.0, 34.0);
         if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+            // 鼠标移上来时图标略微放大；图片仍按原来的大小取，不会重新读一份
+            let (size, q) = (q.w, q.inset(-2.0 * up));
             let op = 0.5 + 0.5 * k;
-            match self.icons.pic(&p.dir.join("icon.png").to_string_lossy(), (q.w * self.scale).round() as i32) {
+            match self.icons.pic(&p.dir.join("icon.png").to_string_lossy(), (size * self.scale).round() as i32) {
                 Some(b) => g.image_in(&b, q, 8.0, op),
                 // 没带图片的：按名字定一个颜色，画它在顶栏上的图标或者名称的第一个字
                 None => {
@@ -2593,17 +2615,20 @@ impl App {
             let iw = (c.w * 0.5).min(c.h * 2.0);
             r.y += c.h + 12.0;
             if c.y <= r.bot && c.y + c.h >= r.top {
+                r.hit(c, Act::None);
+                let up = r.warm(&e.id, c, calm);
+                let c = R { y: c.y - 2.0 * up, ..c };
                 let (shot_b, shot_k, m1) = load(&e.id, &e.preview, c.h * 2.0);
                 let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 40.0);
                 if (m1 || m2) && !calm { self.shimmer.set(true); }
                 let wave = ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0);
                 let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
-                plate(g, c, 14.0);
+                float(g, c, 14.0, up);
                 let shot = R::new(c.x, c.y, iw, c.h);
                 if shot_k < 1.0 { hold(shot, 14.0, m1); }
-                match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k), None if !m1 => cover(e, shot, 14.0), _ => {} }
+                match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k, 1.0 + 0.04 * up), None if !m1 => cover(e, shot, 14.0), _ => {} }
                 if asked(e) { quiz(e, shot, 14.0); }
-                g.stroke(c.inset(0.75), 13.5, C { a: 0.55, ..g.accent }, 1.5);
+                g.stroke(c.inset(0.75), 13.5, C { a: 0.55 + 0.35 * up, ..g.accent }, 1.5);
                 let (x, w) = (shot.x + shot.w + 16.0, c.w - iw - 32.0);
                 let tag = t!("set.store.top");
                 let q = R::new(x, c.y + 14.0, g.width(tag, 10.5, true) + 16.0, 19.0);
@@ -2614,7 +2639,7 @@ impl App {
                 match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 9.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 17.0, true, Al::C, g.fg2()); } }
                 g.text(&e.name, R::new(x + 50.0, q.y, w - 50.0, 22.0), 16.0, true, Al::L, g.fg());
                 r.maker(R::new(x + 50.0, q.y + 22.0, w - 50.0, 16.0), &[by(e), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh")), may(e)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), e.page());
-                for (n, l) in crate::panel::wrap(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
+                for (n, l) in crate::panel::wrap_kept(g, &e.desc, 11.5, w, 2).iter().enumerate() { g.text(l, R::new(x, c.y + 87.0 + n as f32 * 16.0, w + 4.0, 16.0), 11.5, false, Al::L, g.fg2()); }
                 let (t, main, act) = deed(e);
                 let bt = R::new(x, c.y + c.h - 40.0, w.min(110.0), 28.0);
                 if stuck(e) { g.text(t!("set.store.old"), R { w, ..bt }, 12.0, true, Al::L, rgba(0xFF9F0A, 1.0)); } else if main {
@@ -2633,15 +2658,20 @@ impl App {
             let (icon_b, icon_k, m2) = load(&e.id, &e.icon, 34.0);
             if c.y > r.bot || c.y + c.h < r.top { continue; }
             if (m1 || m2) && !calm { self.shimmer.set(true); }
+            // 鼠标移上来：浮起一点，预览图略微放大。位置按没浮起时的算，边上不会来回抖
+            r.hit(c, Act::None);
+            let up = r.warm(&e.id, c, calm);
+            let c = R { y: c.y - 3.0 * up, ..c };
             let (t, main, act) = deed(e);
-            plate(g, c, 12.0);
+            float(g, c, 12.0, up);
             let shot = R::new(c.x, c.y, c.w, ph);
             // 流光从左上往右下依次扫过
             let wave = ((self.born.elapsed().as_secs_f32() / 1.3 + 1.0 - (i % cols + i / cols) as f32 * 0.09).fract() * 1.25).min(1.0);
             let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
             if shot_k < 1.0 { hold(shot, 12.0, m1); }
-            match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => cover(e, shot, 12.0), _ => {} }
+            match &shot_b { Some(b) => g.image_fill(b, shot, 12.0, shot_k, 1.0 + 0.05 * up), None if !m1 => cover(e, shot, 12.0), _ => {} }
             if asked(e) { quiz(e, shot, 12.0); }
+            if up > 0.0 { g.stroke(c.inset(0.75), 11.25, C { a: 0.6 * up, ..g.accent }, 1.5); }
             let tag = if asked(e) { String::new() } else { may(e) };
             if !asked(e) {
                 if e.best.is_some() {
@@ -2678,7 +2708,7 @@ impl App {
                 g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
                 r.hit(bt, act);
             } else { r.btn(bt, t, if matches!(act, Act::None) { g.fg2() } else { g.fg() }, act); }
-            for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, if stuck { 1 } else { 2 }).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
+            for (n, l) in crate::panel::wrap_kept(g, &e.desc, 11.0, cw - 22.0, if stuck { 1 } else { 2 }).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
         }
         r.y += found.len().div_ceil(cols) as f32 * (ch + 12.0);
         r.end();
@@ -2754,8 +2784,11 @@ impl App {
     /// 切页或失焦时结束输入和拖动，普通按压也不能留到下一页。
     pub fn finish_prefs(&mut self) {
         self.commit();
+        self.glide.held.set(false);
         let Some(p) = self.prefs_mut() else { return };
         p.prefs_pressed = false;
+        // 正拖着滚动条时切走了：松手的消息不会再来
+        if p.grip.take().is_some() { unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } } }
         let Some((_, a)) = p.drag.take() else { return };
         let moved = std::mem::take(&mut p.base).w > 0.0;
         p.carry = None;

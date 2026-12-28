@@ -21,6 +21,12 @@ pub struct Glide {
     /// 滚动的目的地
     pub wheel: Cell<Option<f32>>,
     beat: Cell<Option<Instant>>,
+    /// 设置窗口的滚动条在哪；内容不够滚时没有
+    pub rail: Cell<Option<crate::launcher::Rail>>,
+    /// 滚动条正被拖着：内容紧跟鼠标，不再慢慢滑过去
+    pub held: Cell<bool>,
+    /// 会跟着滚动的那一块
+    pub view: Cell<Option<R>>,
     /// 从搜索结果跳过来的那一项，亮一会儿再暗下去
     flash: Cell<Option<(R, Instant)>>,
     /// 这一帧里还在动的地方，下一帧只重画这些
@@ -66,6 +72,8 @@ impl Glide {
     pub fn unmark(&self) { self.spot.set(None); }
     /// 开始新的一帧，取走上一帧记下的地方；没有记下就整个重画
     pub fn frame(&self) { self.part.set(self.spot.take()); }
+    /// 这一帧要滚动：会滚动的那一块要重画，侧栏和标题栏不用动
+    pub fn rolls(&self) { if let Some(r) = self.view.get() { self.mark(r); } }
     /// 告知正在画哪一页；换了页就忘掉旧页上的位置，开始淡入。返回淡入进度
     pub fn page(&self, id: &str) -> f32 {
         let mut p = self.page.borrow_mut();
@@ -99,6 +107,7 @@ impl Glide {
     /// 往目的地滚一帧，返回新的位置
     pub fn roll(&self, now: f32, max: f32) -> f32 {
         let Some(to) = self.wheel.get().map(|t| t.clamp(0.0, max)) else { self.beat.set(None); return now };
+        if self.held.get() { self.wheel.set(None); self.beat.set(None); return to; }
         let dt = self.beat.replace(Some(Instant::now())).map_or(0.008, |t| t.elapsed().as_secs_f32().min(0.05));
         let x = now + (to - now) * (1.0 - (-dt / 0.055).exp());
         if (to - x).abs() < 0.4 { self.wheel.set(None); self.beat.set(None); return to; }
@@ -270,6 +279,28 @@ mod tests {
         g.frame();
         let p = g.part.get().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h), (10.0, 0.0, 100.0, 70.0));
+    }
+    #[test]
+    fn follows_the_grip() {
+        // 拖着滚动条时一步到位，松手后滚轮照旧慢慢滑
+        let g = Glide::default();
+        g.held.set(true);
+        g.wheel.set(Some(300.0));
+        assert_eq!((g.roll(0.0, 500.0), g.wheel.get()), (300.0, None));
+        g.wheel.set(Some(900.0));
+        assert_eq!(g.roll(300.0, 500.0), 500.0);
+        g.held.set(false);
+        g.wheel.set(Some(0.0));
+        let x = g.roll(500.0, 500.0);
+        assert!(x > 0.0 && x < 500.0 && g.wheel.get().is_some());
+        // 只重画会滚动的那一块
+        g.rolls();
+        g.frame();
+        assert!(g.part.get().is_none());
+        g.view.set(Some(R::new(5.0, 6.0, 70.0, 80.0)));
+        g.rolls();
+        g.frame();
+        assert_eq!(g.part.get().map(|r| (r.x, r.y, r.w, r.h)), Some((5.0, 6.0, 70.0, 80.0)));
     }
     #[test]
     fn pages_and_wheel() {

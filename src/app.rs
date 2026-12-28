@@ -302,13 +302,13 @@ impl Icons {
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
         if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
     }
-    /// 返回 (有应用列表的图标, 有其他图标)
-    fn drain(&self, g: &Gfx) -> (bool, bool) {
+    /// 返回 (有应用列表的图标, 有其他图标, 有商店的图片)
+    fn drain(&self, g: &Gfx) -> (bool, bool, bool) {
         ICON_NOTED.store(false, SeqCst);
-        let mut r = (false, false);
+        let mut r = (false, false, false);
         for (k, p) in LOADED.lock().unwrap().drain(..) {
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
-            if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
+            if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
@@ -1205,6 +1205,8 @@ impl App {
     pub fn repaint(&mut self) {
         if self.away() { return self.home(|a| a.repaint()); }
         if let Err(e) = self.g.revive(self.cfg.render) { return log(&format!("重建画布失败: {e}")); }
+        // 设置窗口可能是直接用显卡上屏的：画布换了，窗口也换一个
+        self.prefs_rebuild();
         self.icons.clear();
         self.switcher_cache = None;
         self.switcher.clear_bitmaps();
@@ -1640,6 +1642,7 @@ impl App {
         self.each(|a| a.drag_check());
         self.on_pop(|a| { a.lift_tick(); a.apps_drag_tick(); });
         if self.prefs_moving() {
+            if self.glide.wheel.get().is_some() { self.glide.rolls(); }
             if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.wheel.set(None); }
             self.glide.frame();
             self.draw_prefs();
@@ -1690,7 +1693,7 @@ impl App {
 
     pub fn handle(&mut self, e: Ev) {
         #[cfg(feature = "shot")]
-        crate::shot::trace(&e);
+        let _slow = crate::shot::trace(&e);
         // 先找到事件属于哪块屏；不属于任何界面的（定时器、系统通知）在主位处理
         let to = match &e {
             Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::Drop(h, ..) | Ev::Over(h, ..) | Ev::Out(h) => self.view_of(*h),
@@ -1907,7 +1910,7 @@ impl App {
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
-            Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.draw_prefs(); }
+            Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.prefs_soon(); }
             Ev::Timer(T_LOAD) => {
                 self.untimer(T_LOAD);
                 // 面板还在淡入淡出时不重画：那一下要十几毫秒，会让动画顿一下。先保证跟手
@@ -2329,9 +2332,10 @@ impl App {
                 self.isle_notes_changed();
             }
             NOTE_ICON => {
-                let (apps, other) = self.icons.drain(&self.g);
+                // 商店的图片一次来几十张，只有设置窗口用得上，不要连累 Dock、顶栏和小组件重画
+                let (apps, other, shop) = self.icons.drain(&self.g);
                 if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || !self.arts.is_empty() || self.shows("tasks") || self.shows("ime") { self.draw_bars(); } }
-                if other && self.prefs.is_some() { self.draw_prefs(); }
+                if other || shop { self.prefs_soon(); }
                 if other { self.home(|a| a.layer_draw()); }
                 if other && self.isle_pic_due() { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
@@ -2356,7 +2360,7 @@ impl App {
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
             NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
-            NOTE_PICS => self.draw_prefs(),
+            NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件
             NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); self.update_note(); }
