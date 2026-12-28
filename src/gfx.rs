@@ -1192,8 +1192,14 @@ impl Surface {
         (self.x, self.y) = (x, y);
         let POINT { x, y } = self.pos();
         self.place_under(x, y, self.w, self.h);
-        unsafe { let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); }
+        unsafe {
+            // 分层窗口只交新位置，比 SetWindowPos 省一半；桌宠跑动时一秒要挪几十次
+            if self.swap.borrow().is_none() && UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x, y }), None, None, None, COLORREF(0), None, UPDATE_LAYERED_WINDOW_FLAGS(0)).is_ok() { return; }
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        }
     }
+    /// 现在这一帧的像素；直接上屏的窗口手里没有
+    pub fn pixels(&self) -> Option<Vec<u8>> { let mut v = None; self.bits(|px, _| v = Some(px.to_vec())); v }
     fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, lens: bool, direct: bool) -> Result<Surface> {
         let lens = lens && crate::lens::on();
         unsafe {
@@ -1978,6 +1984,27 @@ mod tests {
                 paint(&s);
                 assert!(at(&s) == (200, 100) && !blank(&s));
             }
+        }
+    }
+
+    #[test]
+    fn shifts_layered_windows() {
+        unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeShiftTest");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let mut s = Surface::bare(class, false, 1.0).unwrap();
+            let rect = |s: &Surface| { let mut r = RECT::default(); GetWindowRect(s.hwnd, &mut r).unwrap(); (r.left, r.top, r.right - r.left, r.bottom - r.top) };
+            // 还没画过、没显示时也要挪得动
+            s.place(-900, -900, 30, 20);
+            s.shift(-910, -905);
+            assert_eq!((rect(&s).0, rect(&s).1), (-910, -905));
+            s.poke(|px, _, _| px.fill(9));
+            assert_eq!(rect(&s), (-910, -905, 30, 20));
+            s.shift(-950, -930);
+            assert_eq!(rect(&s), (-950, -930, 30, 20));
+            assert_eq!(s.pixels(), Some(vec![9; 30 * 20 * 4]));
         }
     }
 

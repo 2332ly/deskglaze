@@ -39,7 +39,26 @@ impl Put {
     }
 }
 
+/// 画过的帧：桌宠的动作来回就那么几十格，再轮到时直接贴上，不用再请显卡画一遍、读回来
+#[derive(Default)]
+struct Reel(Vec<(Vec<Op>, Vec<u128>, (i32, i32), Vec<u8>)>);
+impl Reel {
+    /// 最多留几帧；一帧最多多少像素
+    const MOST: usize = 48;
+    const AREA: i32 = 160 * 160;
+    /// 只有图片的才留：文字、颜色会跟着主题和壁纸变
+    fn fits(v: &[Op], (w, h): (i32, i32)) -> bool { w > 0 && h > 0 && w.saturating_mul(h) <= Self::AREA && !v.is_empty() && v.iter().all(|o| matches!(o, Op::Img(..) | Op::Sprite(..))) }
+    /// 图片文件换过（时间对不上）就不算
+    fn get(&self, v: &[Op], t: &[u128], size: (i32, i32)) -> Option<&[u8]> { self.0.iter().find(|f| f.2 == size && f.1 == t && f.0 == v).map(|f| &f.3[..]) }
+    fn put(&mut self, v: &[Op], t: Vec<u128>, size: (i32, i32), px: Vec<u8>) {
+        self.0.retain(|f| f.2 == size && f.0 != v);
+        if self.0.len() >= Self::MOST { self.0.remove(0); }
+        self.0.push((v.to_vec(), t, size, px));
+    }
+}
+
 pub struct Layer {
+    reel: Reel,
     pub plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), size: (f32, f32), draw: Vec<Op>, hit: bool, deep: bool, glass: Option<f32>, near: f32,
     /// 上次告诉插件的鼠标位置，不在附近时为空
     met: Option<(f32, f32)>,
@@ -64,10 +83,10 @@ impl Layer {
     }
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
-    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
+    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
+        Some(Layer { reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
     }
 }
 
@@ -308,7 +327,7 @@ impl App {
         self.home(|a| if !a.full && a.cfg.dock_on() && a.dock.risen() { for (id, by) in v { a.dock.poke(id, by); } });
     }
     /// 画布重建后全部重画
-    pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }
+    pub fn layer_redraw(&mut self) { for l in &mut self.layers { (l.dirty, l.reel) = (true, Reel::default()); } self.layer_draw(); }
     /// 有变化的下一帧画。插件一条消息常常带着好几块，当场都画完要停顿几十毫秒
     pub fn layer_draw(&mut self) { self.layer_due = !self.full && self.layers.iter().any(|l| l.dirty); }
     /// 画变了的小组件，一帧里最多花几毫秒，画不完的下一帧接着画
@@ -324,13 +343,22 @@ impl App {
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
             let pic = |f: &str, n: i32| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|f| self.icons.pic(&f.to_string_lossy(), n));
+            let (x, y) = pos(q, s, l.at);
+            let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
+            let was_shown = l.surf.shown.get();
+            let reel = (l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| crate::panel::pic_file(&p.id, &p.dir, f).map_or(0, |f| self.icons.pic_stamp(&f.to_string_lossy()).0)).collect::<Vec<_>>());
+            if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
+                l.surf.place(x, y, size.0, size.1);
+                l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
+                if !was_shown && l.surf.shown.get() && !l.deep { newly_shown_top.push(crate::app::Obstruction::new(&l.surf)); }
+                l.dirty = false;
+                continue;
+            }
             // 图片没读好就留着上一帧，读好了再画，不会闪
             let wait = Cell::new(false);
             for (f, n) in canvas::pics(&l.draw, 1.0, s) { if pic(f, n).is_none() { wait.set(true); } }
             if wait.get() && l.surf.shown.get() { continue; }
-            let was_shown = l.surf.shown.get();
-            let (x, y) = pos(q, s, l.at);
-            l.surf.place(x, y, (l.size.0 * s).ceil() as i32, l.high(s, tall));
+            l.surf.place(x, y, size.0, size.1);
             let (full, look) = (R::new(0.0, 0.0, l.size.0, l.size.1), (self.cfg.style, self.cfg.alpha));
             let glass = l.glass.map(|r| r.min(full.w.min(full.h) / 2.0));
             if let Some(r) = glass {
@@ -365,6 +393,7 @@ impl App {
                 newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
             }
             l.dirty = wait.get();
+            if let Some(t) = reel.filter(|_| !l.dirty) { if let Some(px) = l.surf.pixels() { l.reel.put(&l.draw, t, size, px); } }
         }
         self.layers = v;
         if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
@@ -603,6 +632,25 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reel_keeps_only_matching_frames() {
+        let pic = |n: f32| vec![Op::Sprite([0.0, 0.0, 9.0, 9.0, 8.0, 6.0, n], "a.png".into(), 0.0)];
+        let size = (2, 1);
+        assert!(Reel::fits(&pic(0.0), size) && !Reel::fits(&[], size) && !Reel::fits(&pic(0.0), (0, 5)) && !Reel::fits(&pic(0.0), (400, 400)));
+        assert!(!Reel::fits(&[pic(0.0), vec![Op::Text([0.0; 5], canvas::Side::L, canvas::Ink::Fg, "字".into())]].concat(), size));
+        let mut r = Reel::default();
+        r.put(&pic(1.0), vec![7], size, vec![1; 8]);
+        assert_eq!(r.get(&pic(1.0), &[7], size), Some(&[1u8; 8][..]));
+        // 换了格子、文件、大小都不能用旧的
+        assert!(r.get(&pic(2.0), &[7], size).is_none() && r.get(&pic(1.0), &[8], size).is_none() && r.get(&pic(1.0), &[7], (1, 2)).is_none());
+        // 文件更新后替换掉，不留两份；换了大小，旧的全扔
+        r.put(&pic(1.0), vec![8], size, vec![2; 8]);
+        assert_eq!((r.0.len(), r.get(&pic(1.0), &[8], size)), (1, Some(&[2u8; 8][..])));
+        for i in 0..100 { r.put(&pic(i as f32), vec![8], size, vec![3; 8]); }
+        assert_eq!(r.0.len(), Reel::MOST);
+        r.put(&pic(1.0), vec![8], (1, 1), vec![4; 4]);
+        assert_eq!(r.0.len(), 1);
+    }
     #[test]
     fn snaps_to_neighbours() {
         let p = [R::new(100.0, 100.0, 200.0, 100.0)];

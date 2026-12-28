@@ -73,6 +73,8 @@ pub const T_STAY: usize = 41;
 pub const T_ALERT: usize = 36;
 /// 看一眼布局，告诉用图层的插件
 pub const T_LAYER: usize = 39;
+/// 音柱两次重画至少隔这么久：高刷新率的屏幕上也只画每秒 60 到 80 次，60 Hz 的屏幕还是逐帧
+const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 pub const T_UPDATE: usize = 40;
 pub const T_SAVE: usize = 42;
 /// 收起滚轮调音量时的音量条，见 osd.rs
@@ -260,17 +262,21 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
+        let (t, max_dim) = self.pic_stamp(file);
+        let size = size.min(max_dim);
+        self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
+    }
+    /// 图片文件的修改时间和原本的大小，一秒内不重复查
+    pub fn pic_stamp(&self, file: &str) -> (u128, i32) {
         let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
-        let (t, max_dim) = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
             let mut s = self.stamp.borrow_mut();
             let max_dim = s.get(file).filter(|s| s.1 == t).map_or_else(|| png_max_dim(file), |s| s.2);
             if s.len() > 256 { s.clear(); }
             s.insert(file.into(), (Instant::now(), t, max_dim));
             (t, max_dim)
-        });
-        let size = size.min(max_dim);
-        self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
+        })
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
     pub fn note(&self, id: u32) -> Option<(ID2D1Bitmap, bool)> {
@@ -1948,14 +1954,19 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool {
+    pub fn animating(&self) -> bool { self.beating || self.lively() }
+    /// 只有音柱在跳，而且还没到画下一次的时候：主循环接着等，不用每个显示帧都走一遍
+    pub fn beat_rests(&self) -> bool { !self.beat_due() && !self.lively() }
+    fn beat_due(&self) -> bool { self.beat_at.elapsed() >= BEAT }
+    /// 音柱以外，有没有东西在动
+    fn lively(&self) -> bool {
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
                 let c = self.cfg.view_bar_opts(&v.id);
                 let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
-        self.fanning || self.relay || self.relay_dock || self.layer_due || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.beating || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
+        self.fanning || self.relay || self.relay_dock || self.layer_due || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
     }
 
     /// 开着的各个面板
@@ -1988,7 +1999,8 @@ impl App {
         if std::mem::take(&mut self.relay) { self.each(|a| { a.layout_dock(); a.bar.dirty = true; }); }
         else if dock { self.each(|a| { let was = a.bar.dirty; a.layout_dock(); a.bar.dirty = was; }); }
         if self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) { self.island_tick(); }
-        if self.beating { self.beat_tick(); }
+        // 顶栏、灵动岛自己在动时，音柱要逐帧跟着
+        if self.beating && (self.beat_due() || self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy()) || self.island.as_ref().is_some_and(|i| i.moving() || i.turning())) { self.beat_tick(); }
         if self.fanning { self.fanning = self.on_pop(|a| a.fan_tick()); }
         self.each(|a| a.drag_check());
         self.on_pop(|a| { a.lift_tick(); a.apps_drag_tick(); });
