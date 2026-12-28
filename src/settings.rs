@@ -2437,6 +2437,8 @@ impl App {
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
         if x.id == plugin::ISLE {
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            let smart = self.cfg.val(plugin::ISLE, plugin::ISLE_SMART) != Some("0");
+            r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
         }

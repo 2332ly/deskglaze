@@ -1373,6 +1373,29 @@ pub fn run() {
                 let _ = OpenClipboard(None);
                 if let Ok(h) = GetClipboardData(15) { let d = HDROP(h.0); for i in 0..DragQueryFileW(d, u32::MAX, None) { let mut b = [0u16; 260]; let k = DragQueryFileW(d, i, Some(&mut b)); v.push(String::from_utf16_lossy(&b[..k as usize])); } }
                 let _ = CloseClipboard();
+                // 标了「不要记录」的网址不能读出来
+                tasks::copy_text("https://example.com/secret");
+                let seen = tasks::clip_note();
+                let _ = OpenClipboard(None);
+                let m = windows::Win32::System::Memory::GlobalAlloc(windows::Win32::System::Memory::GMEM_MOVEABLE, 4).unwrap();
+                let _ = SetClipboardData(RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing")), Some(HANDLE(m.0)));
+                let _ = CloseClipboard();
+                let barred = tasks::clip_note();
+                // 别的线程占着时复制要报失败，放开后能成功
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let (up, ready) = std::sync::mpsc::channel::<bool>();
+                let t = std::thread::spawn(move || {
+                    // 同一个进程不带窗口去占是拦不住的：在隔离的窗口站里开一张桌面、建一个窗口来占
+                    #[link(name = "user32")]
+                    unsafe extern "system" { fn CreateDesktopW(n: *const u16, a: *const u8, b: *const u8, f: u32, m: u32, s: *const u8) -> isize; fn SetThreadDesktop(d: isize) -> i32; }
+                    SetThreadDesktop(CreateDesktopW(windows::core::w!("hold").as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1FF, std::ptr::null()));
+                    let h = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).ok();
+                    let ok = h.is_some() && OpenClipboard(h).is_ok(); let _ = up.send(ok); let _ = rx.recv(); let _ = CloseClipboard(); });
+                let held = ready.recv();
+                let busy = (tasks::copy_text("x"), tasks::copy_files(&["C:\\x".into()]));
+                let _ = tx.send(());
+                let _ = t.join();
+                say(format!("普通网址 {seen:?}；标记后 {barred:?}；被占用 {held:?} 时复制 {busy:?}；放开后 {}", tasks::copy_text("x")));
                 SetProcessWindowStation(old);
                 say(format!("文字往返 {a:?}；放文件后文字 {b:?}；文件往返 {v:?}"));
             },
@@ -1394,7 +1417,7 @@ pub fn run() {
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
             }
-            "clips" => { with(|a| { a.isle.clips = vec!["https://example.com/a/very/long/path?query=1".into(), "第一行\n    第二行，带缩进".into(), "短".into(), "四".into(), "五".into()]; if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             "mon" => {
                 let s = monitor::SNAP.lock().unwrap().clone().unwrap_or_default();
@@ -1546,6 +1569,10 @@ pub fn run() {
             }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
+            // 后台查中转站里的文件还在不在，走真实的消息
+            "islegone" => { with(|a| { island::gone_for(a, true); }); pump(1500); with(|a| say(format!("不在的文件 {} 个，应为 1", island::gone_for(a, false)))); }
+            // 岛的操作逐条核对
+            "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
             // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面

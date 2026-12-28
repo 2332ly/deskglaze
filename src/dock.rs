@@ -1588,7 +1588,7 @@ impl App {
                 None => None,
             };
             if hit != self.bar.hover { self.bar.hover = hit; self.draw_bar(); }
-        } else { self.on_move(h, x, y); }
+        } else if self.is_isle(h) { self.isle_over(x, y); } else { self.on_move(h, x, y); }
         let on = on.filter(|o| !o.1.is_empty());
         if self.spring.as_ref().map(|s| &s.id) == on.as_ref().map(|o| &o.0) { return; }
         match on {
@@ -1599,6 +1599,7 @@ impl App {
     pub fn drag_out(&mut self, h: isize) {
         self.spring = None;
         self.untimer(T_SPRING);
+        if self.is_isle(h) { return self.isle_over_out(); }
         self.on_leave(h);
     }
     /// 停够了：把窗口切到前面。不能走 step_out，它按的 Esc 会取消拖放

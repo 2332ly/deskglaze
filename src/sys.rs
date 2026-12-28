@@ -199,14 +199,28 @@ unsafe trait IPolicyConfig: IUnknown {
     fn m6(&self) -> HRESULT; fn m7(&self) -> HRESULT; fn m8(&self) -> HRESULT; fn m9(&self) -> HRESULT; fn m10(&self) -> HRESULT;
     fn set_default(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
-pub fn set_output(id: &str) {
+/// 默认麦克风的系统静音：给了值就先设上，返回现在是不是静音。没有麦克风时返回 None
+pub fn mic_mute(set: Option<bool>) -> Option<bool> {
+    unsafe {
+        let e: IAudioEndpointVolume = enumerator()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+        if let Some(m) = set { e.SetMute(m, std::ptr::null()).ok()?; }
+        Some(e.GetMute().ok()?.as_bool())
+    }
+}
+/// 麦克风是我们静音的：用完、退出时要还原
+pub static MIC_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 返回有没有真的还原
+pub fn mic_restore() -> bool { MIC_OURS.swap(false, std::sync::atomic::Ordering::Relaxed) && mic_mute(Some(false)) == Some(false) }
+/// 返回系统是否接受
+pub fn set_output(id: &str) -> bool {
     const CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     unsafe {
         if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&CLSID, None, CLSCTX_ALL) {
             let s = HSTRING::from(id);
-            for r in [eConsole, eMultimedia, eCommunications] { let _ = p.set_default(PCWSTR(s.as_ptr()), r); }
+            return [eConsole, eMultimedia, eCommunications].map(|r| p.set_default(PCWSTR(s.as_ptr()), r).is_ok())[0];
         }
     }
+    false
 }
 
 // ---------- 亮度（内置屏） ----------

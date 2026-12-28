@@ -1026,7 +1026,7 @@ impl App {
 
     pub fn next_toast(&mut self) {
         if self.away() { return self.home(|a| a.next_toast()); }
-        if self.toast.is_some() || self.island.as_ref().is_some_and(|i| i.flash.is_some()) && self.feat_note() { return; }
+        if self.toast.is_some() || self.island.as_ref().is_some_and(|i| i.busy()) && self.feat_note() { return; }
         // 插件的提醒单独排队，与「用 Dock 样式显示通知」无关。勿扰时不弹；全屏时留着，退出后再弹
         if self.cfg.dnd { self.plugins.hush(); }
         if let Some(n) = (!self.full).then(|| self.plugins.say()).flatten() { return self.show_note(n); }
@@ -2929,7 +2929,7 @@ impl App {
             Act::Ungroup(k) => self.ungroup(&k),
             Act::PinApp(n, t) => { self.cfg.pins.push(Pin { name: n, target: tasks::steady(&t).into_owned(), ..Default::default() }); self.cfg.save(); self.sync_dock(); }
             Act::PlugAct(id, x) => self.plugins.act(self.ctl, &id, &x, ""),
-            Act::Copy(t) => tasks::copy_text(&t),
+            Act::Copy(t) => { tasks::copy_text(&t); }
             Act::PlugRun(id) => { self.plugins.refresh(&id); self.plug_tick(); }
             Act::AppsView(i) => {
                 // 用快捷键指定了样式的，只换这一次，不改设置

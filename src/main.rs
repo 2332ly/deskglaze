@@ -62,6 +62,7 @@ mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
 mod shot;
+mod smart;
 mod sys;
 mod taskbar;
 mod tile;
@@ -166,6 +167,8 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
+/// 中转站里哪些文件已经不在了，查好了
+pub const NOTE_SHELF: usize = 64;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
@@ -342,8 +345,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
-        WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(false); } }
+        WM_ENDSESSION => { if wp.0 != 0 { sys::mic_restore(); shutdown_clean(false); } }
         WM_CLOSE => {
+            sys::mic_restore();
             shutdown_clean(true);
             // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
             if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }

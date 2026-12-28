@@ -1031,13 +1031,13 @@ pub fn aumid_exe(aumid: &str) -> Option<String> {
 
 // ---------- 启动 ----------
 
-/// 把文件放进剪贴板，可在资源管理器里粘贴
-pub fn copy_files(v: &[String]) {
+/// 把文件放进剪贴板，可在资源管理器里粘贴；返回是否真的放进去了
+pub fn copy_files(v: &[String]) -> bool {
     let mut w: Vec<u16> = v.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     w.push(0);
     let d = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
     // 15 = CF_HDROP
-    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
+    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()) }
 }
 /// 剪贴板里复制的文件
 pub fn clip_files() -> Vec<String> {
@@ -1074,22 +1074,31 @@ pub fn drag_files(v: &[String]) -> bool {
         r.unwrap_or(false)
     }
 }
-pub fn copy_text(s: &str) {
+/// 返回是否真的放进去了
+pub fn copy_text(s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)); }
+    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
 }
-unsafe fn put_clip(kind: u32, data: &[u8]) {
+unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return };
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { let _ = GlobalFree(Some(m)); return; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return false; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
-    if OpenClipboard(None).is_err() { let _ = GlobalFree(Some(m)); return; }
+    // 别的程序可能正占着剪贴板，稍等几次
+    let mut n = 0;
+    while OpenClipboard(None).is_err() {
+        n += 1;
+        if n > 5 { let _ = GlobalFree(Some(m)); return false; }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
     let _ = EmptyClipboard();
     // 成功后内存归系统；没交出去的自己释放
-    if SetClipboardData(kind, Some(HANDLE(m.0))).is_err() { let _ = GlobalFree(Some(m)); }
+    let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
+    if !ok { let _ = GlobalFree(Some(m)); }
     let _ = CloseClipboard();
+    ok
 }
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
 pub fn clip_note() -> Option<String> {

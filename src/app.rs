@@ -2053,12 +2053,7 @@ impl App {
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
                 self.untimer(T_FLASH);
-                if let Some(i) = &mut self.island { i.flash = None; }
-                // 岛上还排着通知就接着显示
-                self.next_toast();
-                self.island_update();
-                self.draw_bar();
-                self.anim();
+                self.isle_flash_end();
             }
             Ev::Timer(T_BACK) => {
                 self.untimer(T_BACK);
@@ -2495,6 +2490,7 @@ impl App {
                 if changed { self.dirty_docks(); }
             }
             NOTE_CLIP => self.isle_clip(),
+            NOTE_SHELF => self.isle_gone(),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
             NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
