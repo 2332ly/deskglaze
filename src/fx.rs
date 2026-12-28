@@ -982,6 +982,18 @@ pub fn prep_exe(exe: &str) -> bool {
     for pid in pids { touched |= prep_pid(pid); }
     touched
 }
+/// 几个候选窗口里最像主窗口的：最大的那个，一样大时取排在最前的。
+/// 遮罩全局只有一块，谁都铺的话后面的会抢走前面的：微信另有一个 190×212、从不显示的辅助窗口，
+/// 遮罩落在它那里，主窗口露面后中央就盖着一小块背景，自己的动画也没了
+fn lead_of(v: &[(isize, i64)]) -> Option<isize> { v.iter().rev().max_by_key(|x| x.1).map(|x| x.0) }
+/// 窗口 id 露面了，遮罩却是替同一程序另一个还没露面的窗口预备的：猜错了，马上撤，不能盖在它上面
+fn shield_yield(id: isize) {
+    let t = { let s = SHIELD.lock().unwrap(); if s.until.is_some() { s.target } else { 0 } };
+    if t == 0 || t == id { return; }
+    // 正在播动画的窗口已经不在 PREP 里，它的遮罩不能动
+    if !PREP.lock().unwrap().iter().any(|x| x.0 == t) || shown(hw(t)) && !unsafe { IsIconic(hw(t)) }.as_bool() { return; }
+    if crate::taskbar::pid_of(hw(t)) == crate::taskbar::pid_of(hw(id)) && maybe_main(hw(id)) { shield_down(t, false); }
+}
 fn prep_pid(pid: u32) -> bool {
     let mut targets: Vec<isize> = Vec::new();
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
@@ -996,12 +1008,13 @@ fn prep_pid(pid: u32) -> bool {
     let mut ctx = (pid, std::mem::take(&mut targets));
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize)); }
     let targets = ctx.1;
+    let lead = lead_of(&targets.iter().map(|id| (*id, expected_rect(hw(*id)).map_or(0, |r| (r.right - r.left) as i64 * (r.bottom - r.top) as i64))).collect::<Vec<_>>());
     let mut touched = false;
     for id in targets {
         let h = hw(id);
         let already_faded = PREP.lock().unwrap().iter().find(|x| x.0 == id).is_some_and(|x| x.3);
         // 有画面在飞时拍背景遮罩会把它们拍进去：藏得住的窗口就只藏、不铺遮罩
-        let shielded = if needs_shield(h) && (FLYING.load(Ordering::Relaxed) == 0 || stripper(h) || layered(h)) { shield_up(id) } else { false };
+        let shielded = if lead == Some(id) && needs_shield(h) && (FLYING.load(Ordering::Relaxed) == 0 || stripper(h) || layered(h)) { shield_up(id) } else { false };
         let is_strip = stripper(h);
         let mut faded = already_faded && veiled(h);
         if shielded || faded {
@@ -1123,6 +1136,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     }
     // 显示了却还遮着：留着，等揭开时再接手。没显示就揭开的不管
     if ev == EVENT_OBJECT_SHOW && tasks::cloaked(h) != 0 || ev == EVENT_OBJECT_UNCLOAKED && !IsWindowVisible(h).as_bool() { return; }
+    shield_yield(id);
     // 「即将还原」的通知可能比窗口真正还原早到一点：我们藏着的窗口等它一下，否则会被当成没露面而放掉
     if ev == EVENT_SYSTEM_MINIMIZEEND && prepped(h) {
         let t = Instant::now();
@@ -2838,6 +2852,47 @@ mod tests {
         assert!(press_allowed((10, 1000), 10, 1250));
         assert!(press_allowed((10, 1000), 20, 1005));
         assert!(allow_press(99, 5000) && !allow_press(99, 5050) && allow_press(99, 5300));
+    }
+    #[test]
+    fn one_shield_per_app() {
+        // 辅助窗口排在前面还是后面，都归主窗口
+        assert_eq!((lead_of(&[(1, 700_000), (2, 40_000)]), lead_of(&[(2, 40_000), (1, 700_000)])), (Some(1), Some(1)));
+        assert_eq!((lead_of(&[(3, 5), (4, 5)]), lead_of(&[])), (Some(3), None));
+    }
+    /// 真的建两个窗口，结构和微信一样：cargo test live_shield -- --ignored
+    #[test] #[ignore]
+    fn live_shield() {
+        unsafe {
+            unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: w!("DGShield"), ..Default::default() });
+            eye(HWND(1 as _));
+            std::thread::sleep(Duration::from_millis(500));
+            for main_top in [true, false] {
+                let mk = |main: bool| {
+                    let (t, x, y, w, h) = if main { (w!("main"), 500, 250, 1000, 700) } else { (w!("helper"), 937, 502, 190, 212) };
+                    let h = CreateWindowExW(WS_EX_LAYERED, w!("DGShield"), t, WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, None, None).unwrap();
+                    let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                    h
+                };
+                // 后建的排在前面，先被枚举到
+                let (m, a) = if main_top { let a = mk(false); (mk(true), a) } else { let m = mk(true); (m, mk(false)) };
+                let (main, helper) = (m.0 as isize, a.0 as isize);
+                assert!(prep_candidate(m) && prep_candidate(a) && prep_pid(std::process::id()));
+                assert!(shield_active(main) && !shield_active(helper));
+                assert_eq!(hold_action(true, veiled(m), shield_active(main), layered(m), 0), HoldAct::ShieldedUse);
+                // 自己露面不撤；另一个先露面就撤
+                shield_yield(main);
+                assert!(shield_active(main));
+                shield_yield(helper);
+                std::thread::sleep(Duration::from_millis(200));
+                let s = SHIELD.lock().unwrap();
+                assert!(s.target == 0 && !s.visible && !IsWindowVisible(hw(s.hwnd)).as_bool());
+                drop(s);
+                PREP.lock().unwrap().clear();
+                let _ = DestroyWindow(m);
+                let _ = DestroyWindow(a);
+            }
+        }
     }
     #[test]
     fn prep_states() {
