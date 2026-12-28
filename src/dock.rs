@@ -55,6 +55,8 @@ impl Item {
     pub fn hosted(&self) -> bool { self.key.contains('|') && tasks::host(&self.target).is_some() }
     /// 找图标用的名字：应用名、程序名、应用标识
     fn names(&self) -> Vec<String> {
+        // Java / Python 代为启动的（如 FinalShell），程序名都是 java、python：照它找会换成 Java、Python 的图标，盖住窗口上自己的
+        if self.hosted() { return vec![self.name.clone(), self.aumid.clone()]; }
         // 没在运行的固定项不知道程序在哪，归组键里常常有
         let k = self.key.split('|').next().unwrap_or("");
         let exe = if !self.exe.is_empty() { &self.exe } else if k.contains(":\\") { k } else { &self.target };
@@ -1314,7 +1316,11 @@ impl App {
     }
     /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
     pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
-        let own = if self.arts.is_empty() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || vec![crate::iconset::prog(&i.exe), i.aumid.clone()]) };
+        let own = if self.arts.is_empty() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || {
+            // 和 Item::names 一样，不照 java、python 找
+            let exe = if tasks::host(&i.exe).is_some() { String::new() } else { crate::iconset::prog(&i.exe) };
+            vec![exe, i.aumid.clone()]
+        }) };
         // 照托盘的大小读：大图直接缩到这么小有锯齿
         let n = ((self.cfg.bar_icon + 1.0) * self.scale * 2.0).round() as i32;
         own.and_then(|f| self.icons.get(&format!("file:{n}:{f}"), f, 0, n)).or_else(|| self.bar.tray.borrow().get(&i.rev).cloned().flatten())
@@ -1662,6 +1668,16 @@ pub fn apps_icon(g: &Gfx, r: R) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hosted_apps_are_not_named_after_the_runtime() {
+        let it = |key: &str, exe: &str| Item { k: K::App, key: key.into(), name: "FinalShell 4.6.5".into(), target: exe.into(), args: String::new(), icon: String::new(), pinned: false, wins: vec![1], exe: exe.into(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
+        let java = "D:\\soft\\finalshell\\jre\\bin\\java.exe";
+        assert_eq!(it("java|finalshell.jar", java).names(), ["FinalShell 4.6.5", ""]);
+        assert!(!it("python|d:\\a.py", "D:\\py\\python.exe").names().contains(&"python".into()));
+        // 直接打开的解释器、网页应用照旧
+        assert!(it(&java.to_lowercase(), java).names().contains(&"java".into()));
+        assert!(it("c:\\chrome.exe|x_crx_y", "C:\\chrome.exe").names().contains(&"chrome".into()));
+    }
     #[test]
     fn overlap() {
         let r = |a, b, c, d| RECT { left: a, top: b, right: c, bottom: d };

@@ -118,11 +118,43 @@ fn cmd_of(pid: u32) -> Option<String> {
     }
 }
 
+/// 自带 Java 的软件常用相对路径启动（FinalShell 是 .\jre\bin\java.exe -jar finalshell.jar）。
+/// 拿命令行里的 exe 和它的完整路径对照，去掉相同的结尾，剩下的就是启动时的文件夹。
+/// 只写了 java 的是从 PATH 里找到的，看不出来
+fn start_dir<'a>(exe: &'a str, a: &str) -> Option<&'a str> {
+    let a = a.replace('/', "\\").to_ascii_lowercase();
+    if !a.contains('\\') || a.contains(':') || a.starts_with('\\') || a.split('\\').any(|p| p == "..") { return None; }
+    let a = a.trim_start_matches(".\\");
+    let tail = if a.ends_with(".exe") { format!("\\{a}") } else { format!("\\{a}.exe") };
+    // 只改 ASCII 的大小写，长度不变，截出来的位置才对得上
+    exe.to_ascii_lowercase().ends_with(&tail).then(|| &exe[..exe.len() - tail.len()])
+}
+/// 把最后那个相对路径的 jar 或脚本补成完整的。v 是整条命令行；补完仍不能放心再次打开的返回 None
+fn whole(exe: &str, v: &[String]) -> Option<(Prog, String)> {
+    let (a, args) = v.split_first()?;
+    let (last, rest) = args.split_last()?;
+    let rel = last.replace('/', "\\");
+    let rel = rel.trim_start_matches(".\\");
+    if rel.is_empty() || rel.contains(':') || rel.starts_with('\\') || rel.split('\\').any(|p| p == "..") { return None; }
+    let file = format!("{}\\{rel}", start_dir(exe, a)?);
+    let args: Vec<String> = rest.iter().cloned().chain([file.clone()]).collect();
+    Some((prog(exe, &args).filter(|p| !p.args.is_empty())?, file))
+}
+
 /// 这个进程在运行哪个 Java / Python 程序，以及用什么再次打开
 fn prog_of(pid: u32, exe: &str) -> Option<(Prog, String)> {
     host(exe)?;
     let v = split_cmd(&cmd_of(pid)?);
     let p = prog(exe, v.get(1..)?)?;
+    if p.args.is_empty() {
+        // 启动它的程序可能另外指定了文件夹，所以要看文件在不在
+        if let Some((p, _)) = whole(exe, &v).filter(|w| std::path::Path::new(&w.1).is_file()) {
+            // 直接打开 java.exe 会多出一个控制台窗口，旁边有 javaw.exe 就用它
+            let quiet = std::path::Path::new(exe).with_file_name("javaw.exe");
+            let java = exe.to_ascii_lowercase().ends_with("\\java.exe") && quiet.is_file();
+            return Some((p, if java { quiet.to_string_lossy().into_owned() } else { exe.into() }));
+        }
+    }
     // 虚拟环境里的 python 会转去运行原版，命令行里留着的才是虚拟环境的那个
     let a = &v[0];
     let via = a.contains(":\\") && host(a) == host(exe) && std::path::Path::new(a).is_file();
@@ -2186,6 +2218,30 @@ mod prog_tests {
         assert_eq!(p("python.exe", "-m idlelib").unwrap(), Prog { key: "python|idlelib".into(), args: String::new() });
         for a in ["", "-c print(1)", "-jar"] { assert!(p(JW, a).is_none() || a.starts_with("-c"), "{a}"); }
         assert!(p("python.exe", "-c print(1)").is_none() && p("notepad.exe", "D:\\a.py").is_none());
+    }
+
+    #[test]
+    fn relative_programs_are_completed() {
+        const FS: &str = "D:\\soft\\finalshell\\jre\\bin\\java.exe";
+        for a in [".\\jre\\bin\\java.exe", "jre/bin/java", ".\\JRE\\bin\\java"] { assert_eq!(start_dir(FS, a), Some("D:\\soft\\finalshell"), "{a}"); }
+        assert_eq!(start_dir(FS, ".\\java.exe"), Some("D:\\soft\\finalshell\\jre\\bin"));
+        // 从 PATH 找到的、完整路径、往上走的、对不上的
+        for a in ["java", "java.exe", "", FS, "..\\bin\\java.exe", "\\jre\\bin\\java.exe", "e\\bin\\java.exe"] { assert_eq!(start_dir(FS, a), None, "{a}"); }
+        let w = |s: &str| whole(FS, &split_cmd(s));
+        let (p, f) = w(".\\jre\\bin\\java.exe -Dsun.java2d.opengl=false -XX:MinHeapFreeRatio=20 -jar finalshell.jar").unwrap();
+        assert_eq!(f, "D:\\soft\\finalshell\\finalshell.jar");
+        assert_eq!(p, Prog { key: "java|d:\\soft\\finalshell\\finalshell.jar".into(), args: "-Dsun.java2d.opengl=false -XX:MinHeapFreeRatio=20 -jar D:\\soft\\finalshell\\finalshell.jar".into() });
+        // 固定以后还是同一个程序
+        assert_eq!(pin_key("D:\\soft\\finalshell\\jre\\bin\\javaw.exe", &p.args), p.key);
+        // 可能带令牌的、没有 jar 的，照旧不给
+        for a in ["-jar a.jar --token SECRET", "-Dpassword=SECRET -jar a.jar", "-cp a.jar Main", "-jar ..\\a.jar", ""] { assert!(w(&format!(".\\jre\\bin\\java.exe {a}")).is_none(), "{a}"); }
+    }
+    /// 实机：列出开着的 Java / Python 程序和再次打开的办法
+    #[test]
+    #[ignore]
+    fn live_hosted_windows() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }
     }
 
     #[test]
