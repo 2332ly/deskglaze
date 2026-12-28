@@ -1428,7 +1428,14 @@ fn places(h: HWND, last: Option<Box4>) -> (Vec<Box4>, bool) {
     (last.into_iter().chain([full, free]).collect(), p.flags.contains(WPF_RESTORETOMAXIMIZED))
 }
 /// 最小化的窗口还原后会在哪；size 是系统留下的画面的大小
-pub fn rest_box(h: HWND, last: Option<Box4>, size: (i32, i32)) -> Option<Box4> { pick_box(&places(h, last).0, size) }
+pub fn rest_box(h: HWND, last: Option<Box4>, size: (i32, i32)) -> Option<Box4> { pick_box(&places(h, last).0, size).map(|b| exact(b, size)) }
+/// 看不见的边框只能估个大概，有的窗口还没有：宽高以画面为准，差一两个像素画面就会被缩放，字发糊。
+/// 左右边框一样宽，中线不变；上面没有边框，顶边不变
+fn exact(b: Box4, (w, h): (i32, i32)) -> Box4 {
+    let l = ((b.l + b.r - w as f32) / 2.0).round();
+    let t = b.t.round();
+    Box4 { l, t, r: l + w as f32, b: t + h as f32 }
+}
 /// 窗口开始最小化
 unsafe extern "system" fn shrunk(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != 0 || h.0.is_null() || !ARMED.load(Ordering::Relaxed) { return; }
@@ -2843,6 +2850,14 @@ mod tests {
         assert_eq!(pick_box(&[W, snapped], (960, 1040)), Some(snapped));
         assert_eq!(pick_box(&[W, snapped], (802, 599)), Some(W));
         assert_eq!(pick_box(&[W, snapped], (300, 200)), None);
+    }
+    #[test]
+    fn rest_box_keeps_picture_size() {
+        // 125% 缩放，普通位置 (100, 50)-(1563, 892)：边框估成 8.75，实际是 8
+        let b = Box4 { l: 108.75, t: 50.0, r: 1554.25, b: 883.25 };
+        assert_eq!(exact(b, (1447, 834)), Box4 { l: 108.0, t: 50.0, r: 1555.0, b: 884.0 });
+        // 没有隐形边框的窗口：就是普通位置
+        assert_eq!(exact(b, (1463, 842)), Box4 { l: 100.0, t: 50.0, r: 1563.0, b: 892.0 });
     }
     #[test]
     fn genie_survives_overlap() {

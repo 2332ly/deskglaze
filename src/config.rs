@@ -232,6 +232,8 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
+    /// 底边的 Dock 会把壁纸折射进玻璃边缘（真玻璃没开时）
+    pub fn dock_bends(&self) -> bool { self.dock_on() && self.dock_pos == 0 && self.style == LIQUID }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
     /// 任务栏按窗口显示带标题的按钮

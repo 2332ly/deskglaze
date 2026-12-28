@@ -281,6 +281,8 @@ pub struct Dock {
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
+    /// 后面垫着窗口，不是桌面：玻璃边缘不能再折射壁纸
+    pub over_win: bool,
     /// 开始菜单压在上面，先收起
     pub duck: bool,
     /// 有窗口正往图标里收：收起着的先探出来接
@@ -334,7 +336,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -866,7 +868,7 @@ impl App {
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, .. } = &mut self.dock;
+        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
@@ -885,7 +887,7 @@ impl App {
             }
             if slide > h { return tags; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
-            if pos == 0 { g.origin.set(Some((ox, oy, s))); }
+            if pos == 0 && !*over_win { g.origin.set(Some((ox, oy, s))); }
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
             let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
             let pad_x = c.icon * 0.5;

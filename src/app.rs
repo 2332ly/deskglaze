@@ -1494,6 +1494,7 @@ impl App {
         let mut on = self.cfg.bar_max != 0;
         self.each(|a| {
             if a.cfg.dodge() { on = true } else { a.dock.blocked = false }
+            if a.cfg.dock_bends() && !crate::lens::on() { on = true } else { a.dock.over_win = false }
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
         });
@@ -1545,8 +1546,14 @@ impl App {
             let on = if self.cfg.bar_hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, b)) } else { self.maxed() };
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
-        if !self.cfg.dodge() { return; }
+        let bends = self.cfg.dock_bends() && !crate::lens::on();
+        if !bends && !self.cfg.dodge() { return; }
         let d = self.dock_area();
+        if bends {
+            let on = self.any_win(|_, r| crate::dock::meets(r, d));
+            if on != self.dock.over_win { self.dock.over_win = on; self.dock.dirty = true; }
+        }
+        if !self.cfg.dodge() { return; }
         let on = if self.cfg.hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, d)) } else { self.maxed() };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
