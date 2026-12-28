@@ -332,7 +332,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_OPEN => emit(Ev::Open(wp.0)),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP { emit(Ev::FullScreen) }
-            if wp.0 as u32 == ABN_STATECHANGE { emit(Ev::TaskbarState) }
+            // Explorer 重排 AppBar 时可能只通知位置变化。延迟核对工作区，不在回调里重新登记。
+            if matches!(wp.0 as u32, ABN_STATECHANGE | ABN_POSCHANGED) { emit(Ev::TaskbarState) }
         }
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),

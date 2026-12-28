@@ -1205,6 +1205,8 @@ impl App {
             crate::desk::before_change();
             self.timer(T_DESK, 3000);
         }
+        // 改变占位后 Explorer 可能异步重排，不能只凭 AppBar 缓存判断登记成功。
+        if room != self.room { self.timer(T_RESERVE, 500); }
         self.room = room;
         self.each(|a| a.arrange_one());
     }
@@ -1640,6 +1642,8 @@ impl App {
             if full == a.full { return; }
             any = true;
             a.full = full;
+            // check_reserve 跳过全屏的显示器，副屏单独退出全屏也要补查。
+            if !full { a.timer(T_RESERVE, 500); }
             if full {
                 a.close_pop();
                 a.bar.mouse = false;
