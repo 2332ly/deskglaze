@@ -120,6 +120,7 @@ pub fn set(want: bool, ui: HWND) -> bool {
             let ok = std::thread::Builder::new().name("lens".into()).spawn(move || {
                 let dev = dev;
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+                if !cfg!(feature = "shot") { guard(&mark()); }
                 let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
                 let gone = || unsafe { dev.0.GetDeviceRemovedReason() }.is_err();
                 let nap = |d: Duration| { let t = Instant::now(); while alive() && t.elapsed() < d { std::thread::sleep(Duration::from_millis(50)); } };
@@ -131,6 +132,7 @@ pub fn set(want: bool, ui: HWND) -> bool {
                         unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LENS), LPARAM(0)); }
                     }
                 }
+                spared();
                 unsafe { let _ = CloseHandle(HANDLE(ev as _)); }
             }).is_ok();
             if !ok { *CORE.lock().unwrap() = None; }
@@ -159,6 +161,57 @@ fn keep(mut run: impl FnMut() -> Result<()>, alive: impl Fn() -> bool, gone: imp
         nap(*d);
         if !alive() { return Ok(()); }
     }
+}
+
+// ---------- 系统组件崩溃 ----------
+// 取景要用系统的放大镜接口，有的电脑上它会在自己内部访问非法地址，把我们一起带走（#116），我们拦不住。
+// 能做的是留个记号：下次启动先关掉液态玻璃，不然每次一启动就崩，连设置都打不开。
+
+fn mark() -> std::path::PathBuf { crate::config::dir().join("lens.crash") }
+/// 记号文件的路径，提前备好：崩溃途中不能再分配内存
+static MARK: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+thread_local! {
+    /// 是不是取景的线程；刚才有没有留过记号
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// 异常一发生就会来这里，这时还不知道有没有人接得住。接住了的由 spared 撤掉记号
+unsafe extern "system" fn fault(p: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows::Win32::Storage::FileSystem::*;
+    let bad = !p.is_null() && !(*p).ExceptionRecord.is_null() && matches!((*(*p).ExceptionRecord).ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR | EXCEPTION_ILLEGAL_INSTRUCTION);
+    if bad && MINE.try_with(|m| m.get()).unwrap_or(false) {
+        if let Some(f) = MARK.get() {
+            if let Ok(h) = CreateFileW(windows::core::PCWSTR(f.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_READ, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) { let _ = CloseHandle(h); }
+            let _ = HIT.try_with(|h| h.set(true));
+        }
+    }
+    // 接着按原来的办法处理
+    0
+}
+/// 看住当前这个线程
+fn guard(f: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let _ = MARK.set(f.as_os_str().encode_wide().chain([0]).collect());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(0, Some(fault)); });
+    MINE.set(true);
+}
+/// 还活着：刚才的异常有人接住了，不算
+fn spared() { if HIT.replace(false) { let _ = std::fs::remove_file(mark()); } }
+
+/// 液态玻璃让程序崩溃过，还没处理
+pub fn fell() -> bool { mark().exists() }
+/// 这次启动时因为崩溃过而关掉了
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn was_off() -> bool { OFF.load(Relaxed) }
+/// 启动时、开玻璃之前：上次是它崩的就关掉。没存下来就留着记号，下次照样先关
+pub fn recover(c: &mut crate::config::Config) -> bool {
+    if cfg!(feature = "shot") || !fell() { return false; }
+    let was = std::mem::replace(&mut c.lens, false);
+    if !was || c.save() { let _ = std::fs::remove_file(mark()); }
+    if was { log("上次液态玻璃取景时系统组件崩溃，已关闭液态玻璃"); }
+    OFF.store(was, Relaxed);
+    was
 }
 
 /// 界面线程持有的一块玻璃
@@ -499,6 +552,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+            spared();
             if !alive() { return Ok(()); }
             // 不超过屏幕的刷新率；省电时最多每秒 60 次
             let (gap, least) = (drawn.elapsed(), least_gap(HZ.load(Relaxed), crate::sys::saver()));
@@ -719,6 +773,62 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    unsafe extern "system" fn broken(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_USER { std::ptr::read_volatile(std::hint::black_box(16usize) as *const u8); }
+        DefWindowProcW(h, m, w, l)
+    }
+    /// 会崩的那一方，和 #116 一样崩在窗口过程里。只由下面的测试带着环境变量启动
+    #[test]
+    fn falling_child() {
+        let Some(f) = std::env::var_os("DESKGLAZE_TEST_FALL") else { return };
+        use windows::Win32::System::Diagnostics::Debug::*;
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            guard(std::path::Path::new(&f));
+            // 别的线程崩了不关玻璃的事
+            if std::env::var_os("DESKGLAZE_TEST_OTHER").is_some() { MINE.set(false); }
+            let c = windows::core::w!("DeskGlazeFallTest");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(broken), lpszClassName: c, ..Default::default() });
+            let h = CreateWindowExW(Default::default(), c, None, WS_POPUP, 0, 0, 8, 8, None, None, None, None).unwrap();
+            SendMessageW(h, WM_USER, None, None);
+        }
+    }
+    #[test]
+    fn crash_leaves_a_mark() {
+        let f = std::env::temp_dir().join(format!("deskglaze-fall-{}", std::process::id()));
+        for other in [false, true] {
+            let _ = std::fs::remove_file(&f);
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "lens::tests::falling_child"]).env("DESKGLAZE_TEST_FALL", &f);
+            if other { c.env("DESKGLAZE_TEST_OTHER", "1"); }
+            let code = c.output().unwrap().status.code().unwrap() as u32;
+            assert!(crate::taskbar::crashed(code), "{code:x}");
+            assert_eq!(f.exists(), !other);
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+    /// 用自己的配置文件夹，所以要单独一个进程。只由下面的测试带着环境变量启动
+    #[test]
+    fn recover_child() {
+        if std::env::var_os("DESKGLAZE_TEST_RECOVER").is_none() { return; }
+        let mut c = crate::config::Config::load();
+        c.lens = true;
+        assert!(!recover(&mut c) && c.lens, "没崩过就不动");
+        std::fs::write(mark(), "").unwrap();
+        assert!(recover(&mut c) && !c.lens && was_off() && !fell());
+        assert!(!crate::config::Config::load().lens, "要存下来");
+        // 用户又打开了：听用户的
+        c.lens = true;
+        assert!(!recover(&mut c) && c.lens);
+    }
+    #[test]
+    fn turns_off_after_a_crash() {
+        let d = std::env::temp_dir().join(format!("deskglaze-recover-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "lens::tests::recover_child"]).env("DESKGLAZE_TEST_RECOVER", "1").env("APPDATA", &d).output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
     #[test]
     fn retries_after_a_passing_error() {
         let bad = || Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070032u32 as i32)));

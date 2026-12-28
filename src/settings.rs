@@ -41,6 +41,8 @@ const TABS: [(&str, u32, u32); 13] = [
 ];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
 pub const APPS: usize = 3;
+/// 外观里放「真正的液态玻璃」的那一节
+pub const GLASS: usize = 300;
 pub const SWITCHER: usize = 4;
 const PANELS: usize = 5;
 const ICONS: usize = 6;
@@ -1099,6 +1101,7 @@ impl App {
         r.slide(t!("set.tint"), "alpha", pc);
         r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
         if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
+        else if !self.cfg.lens && crate::lens::was_off() { r.note(t!("lens.fell.note")); }
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }

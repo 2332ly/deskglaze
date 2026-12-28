@@ -28,6 +28,7 @@ mod fx;
 mod gear;
 mod glance;
 mod gfx;
+mod hang;
 mod glide;
 mod helper;
 mod iconset;

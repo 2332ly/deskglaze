@@ -831,6 +831,8 @@ fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         let mut cfg = Config::load();
+        // 要赶在开玻璃之前
+        let fell = crate::lens::recover(&mut cfg);
         if cfg.first_run {
             cfg.pins = import_pins();
             cfg.save();
@@ -899,6 +901,10 @@ impl App {
         if !a.cfg.plugins.is_empty() {
             a.sync_dock();
             a.plug_sync();
+        }
+        if fell {
+            notify::FRESH.lock().unwrap().push(notify::Note { id: crate::update::NOTE_LENS, app: "DeskGlaze".into(), aumid: String::new(), title: t!("lens.fell").into(), body: t!("lens.fell.sub").into(), time: 0 });
+            a.timer(T_TOAST, 4000);
         }
         Ok(a)
     }
@@ -2848,9 +2854,10 @@ impl App {
     pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
-        // 未走神奇动画时，最小化前同步留一帧最新预览，避免异步抓帧与最小化竞态
+        // 未走神奇动画时，最小化前留一帧最新预览
         if self.cfg.previews && (!tasks::has_shot(h) || self.shots.get(&h).is_none_or(|t| t.elapsed().as_millis() >= 3000)) {
-            if tasks::capture_now(h) { self.shots.insert(h, Instant::now()); }
+            self.shots.insert(h, Instant::now());
+            return tasks::minimize_shot(h);
         }
         tasks::minimize(h);
     }

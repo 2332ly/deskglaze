@@ -2942,12 +2942,9 @@ impl App {
             Act::Min(h) => self.win_min(h),
             Act::Zoom(h) => tasks::zoom(h),
             Act::MinAll(v) => {
-                if self.cfg.previews {
-                    for &h in v.iter().take(6) {
-                        if !tasks::has_shot(h) && tasks::capture_now(h) { self.shots.insert(h, Instant::now()); }
-                    }
+                for (i, h) in v.into_iter().enumerate() {
+                    if self.cfg.previews && i < 6 && !tasks::has_shot(h) { self.shots.insert(h, Instant::now()); tasks::minimize_shot(h); } else { tasks::minimize(h); }
                 }
-                v.into_iter().for_each(tasks::minimize);
             }
             Act::Cmd(h, id) => unsafe { let _ = PostMessageW(Some(tasks::hw(h)), WM_COMMAND, WPARAM(id as usize), LPARAM(0)); },
             Act::Pin(k) => {
