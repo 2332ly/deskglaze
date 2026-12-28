@@ -43,14 +43,18 @@ pub fn set(on: bool) {
     *SEEN.lock().unwrap() = None;
 }
 
-/// 卸载时清掉所有开机自启动项（计划任务 + 注册表 Run，含旧名）
-pub fn clear_all() {
+/// 卸载 own 时清掉它的自启动（计划任务 + 注册表 Run，含旧名）。指向另一份程序（比如便携版）的留着。返回有没有清理干净
+pub fn clear(own: &str) -> bool {
     let _l = LOCK.lock().unwrap();
-    run_del(NAME);
-    run_del(OLD);
-    if let Err(e) = task_del() { log(&format!("删除自启动任务失败: {e}")); }
+    let ours = |e: Option<&str>| ours(e, own, |e| std::path::Path::new(e).exists());
+    for n in [NAME, OLD] { if run_get(n).is_none_or(|v| ours(exe_of(&v))) { run_del(n); } }
+    let r = if task_info().is_some_and(|t| !ours(t.1.as_deref())) { Ok(()) } else { task_del() };
+    if let Err(e) = &r { log(&format!("删除自启动任务失败: {e}")); }
     *SEEN.lock().unwrap() = None;
+    r.is_ok()
 }
+/// 这一项是 own 的，或者指向的程序已经不在了
+fn ours(e: Option<&str>, own: &str, exists: impl Fn(&str) -> bool) -> bool { e.is_none_or(|e| crate::install::same_path(e, own) || !exists(e)) }
 
 /// 把旧版本写在 Run 里的自启动换成计划任务；安装版启动时顺便把仍指向便携版的自启动切过来。
 /// 被用户在任务管理器或计划任务里禁用的不动
@@ -180,16 +184,16 @@ fn task_on() -> bool {
     let f = || unsafe { folder()?.GetTask(&task_name(&sid()?))?.Enabled() };
     f().is_ok_and(|v: windows::Win32::Foundation::VARIANT_BOOL| v.as_bool())
 }
-/// 已启用且登录触发器未禁用的自启动任务所指向的程序路径
-fn task_exe() -> Option<String> {
+/// 自启动任务：（登录时会不会启动，指向的程序路径）
+fn task_info() -> Option<(bool, Option<String>)> {
     unsafe {
         let task = folder().ok()?.GetTask(&task_name(&sid().ok()?)).ok()?;
-        if !task.Enabled().ok()?.as_bool() { return None; }
         let xml = task.Xml().ok()?.to_string();
-        if !logon_trigger_enabled(&xml) { return None; }
-        command_from_xml(&xml)
+        Some((task.Enabled().ok()?.as_bool() && logon_trigger_enabled(&xml), command_from_xml(&xml)))
     }
 }
+/// 已启用且登录触发器未禁用的自启动任务所指向的程序路径
+fn task_exe() -> Option<String> { task_info().filter(|t| t.0)?.1 }
 /// 计划任务里存在且未禁用的登录触发器（XML 默认缺省 Enabled 为 true）
 fn logon_trigger_enabled(xml: &str) -> bool {
     let mut rest = xml;
@@ -269,6 +273,14 @@ mod tests {
         assert_eq!(exe_of(r"D:\a b\x.exe"), Some(r"D:\a b\x.exe"));
         assert_eq!(exe_of("\"\""), None);
         assert_eq!(exe_of(" "), None);
+    }
+    #[test]
+    fn clears_only_its_own() {
+        let own = r"C:\Users\a\AppData\Local\Programs\DeskGlaze\deskglaze.exe";
+        assert!(ours(Some(&own.to_uppercase()), own, |_| true));
+        assert!(!ours(Some(r"D:\soft\DeskGlaze\deskglaze.exe"), own, |_| true));
+        assert!(ours(Some(r"D:\gone\deskglaze.exe"), own, |_| false));
+        assert!(ours(None, own, |_| true));
     }
     #[test]
     fn command_from_task_xml() {

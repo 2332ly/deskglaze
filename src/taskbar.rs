@@ -275,7 +275,7 @@ fn watch(main: HWND) {
 }
 
 /// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
-fn alive(pid: u32, class: PCWSTR) -> bool {
+pub(crate) fn alive(pid: u32, class: PCWSTR) -> bool {
     let mut after: Option<HWND> = None;
     for _ in 0..64 {
         let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { return true };

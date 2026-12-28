@@ -362,7 +362,7 @@ fn extras(dir: &Path, files: &[(String, Vec<u8>)]) {
     }
 }
 /// 清掉上次更新留下的文件；看护还没退出时删不掉，下个小时再来
-fn tidy() {
+pub(crate) fn tidy() {
     let Ok(exe) = std::env::current_exe() else { return };
     for k in ["old", "new"] { let p = side(&exe, k); if p.exists() { let _ = std::fs::remove_file(p); } }
     if tmp_dir().exists() { let _ = std::fs::remove_dir_all(tmp_dir()); }

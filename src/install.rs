@@ -5,6 +5,7 @@
 //! - 仅当前用户安装（HKCU），64 位安装模式，AppId = DeskGlaze
 //! - 卸载注册表键为 HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskGlaze_is1
 //! - UninstallDisplayName 固定为 DeskGlaze，版本由 DisplayVersion 承载
+//! - `--uninstall` 的退出码是这几项相加，0 是全部清理干净：1 程序没有全部退出，2 自启动没删掉，4 管理员助手没删掉（含 UAC 被取消）
 use crate::config::log;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -184,7 +185,20 @@ fn pids_of_exes(targets: &[String], session: Option<u32>) -> Vec<u32> {
         .filter(|&pid| pid != 0 && pid != me)
         .filter(|&pid| session.is_none_or(|s| session_of(pid) == Some(s)))
         .filter(|&pid| crate::update::image(pid).is_some_and(|p| targets.contains(&norm_path(&p.to_string_lossy()))))
+        // 同样在做收尾的不用等，更不能结束它
+        .filter(|&pid| mutex_free(PCWSTR(stopper(pid).as_ptr())))
         .collect()
+}
+
+/// 正在收尾（--restore / --uninstall）的进程各自占着的名字
+fn stopper(pid: u32) -> windows::core::HSTRING { format!("Local\\DeskGlazeStop-{pid}").into() }
+/// 一次只让一个进程收尾，另一个最多等 ms 毫秒；等不到返回 None。句柄留到进程结束
+fn alone(ms: u32) -> Option<()> {
+    unsafe {
+        let _ = CreateMutexW(None, false, &stopper(std::process::id()));
+        let Ok(h) = CreateMutexW(None, false, w!("Local\\DeskGlazeStop")) else { return Some(()) };
+        (WaitForSingleObject(h, ms) != WAIT_TIMEOUT).then_some(())
+    }
 }
 
 fn mutex_free(name: PCWSTR) -> bool {
@@ -228,9 +242,10 @@ fn wait_pids(pids: &[u32], timeout: Duration, kill_targets: Option<&[String]>) {
 }
 
 /// 请正在运行的 DeskGlaze（含旧版 Perfree Dock）退出，等到主进程、守护进程和子进程全部结束，
-/// 再兜底还原任务栏、窗口特效、系统横幅和桌面图标。
-/// cross_session：卸载时覆盖所有会话以释放文件锁；手动恢复时仅限当前登录会话。
-pub fn stop_and_restore(cross_session: bool, include_update_old: bool) {
+/// 再兜底还原任务栏、窗口特效、系统横幅和桌面图标。返回是不是全部退出了。
+/// cross_session：卸载时覆盖所有会话以释放文件锁；手动恢复时仅限当前登录会话，主人正等着任务栏回来，卡死的主程序不多等。
+/// 要等它结束了才能还原：它的托盘窗口还在时，系统的任务栏接口会一直等它回应
+fn stop_and_restore(cross_session: bool, include_update_old: bool) -> bool {
     let me = std::env::current_exe().ok();
     let session = if cross_session { None } else { session_of(std::process::id()) };
     let mut targets = vec![];
@@ -257,6 +272,11 @@ pub fn stop_and_restore(cross_session: bool, include_update_old: bool) {
             closed.push(h.0 as isize);
             unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
         }
+    }
+    if !cross_session && !main_pids.is_empty() {
+        wait_pids(&main_pids, Duration::from_secs(3), None);
+        let hung: Vec<u32> = main_pids.iter().copied().filter(|p| !crate::taskbar::alive(*p, crate::CTL_CLASS)).collect();
+        wait_pids(&hung, Duration::ZERO, Some(&targets));
     }
     wait_pids(&main_pids, Duration::from_secs(15), Some(&targets));
 
@@ -307,24 +327,30 @@ pub fn stop_and_restore(cross_session: bool, include_update_old: bool) {
         std::thread::sleep(Duration::from_millis(500));
     }
     crate::desk::restore();
+    main_windows().is_empty() && pids_of_exes(&targets, session).is_empty()
 }
 
 /// 供 --restore / 恢复脚本调用：关闭当前会话运行中的实例并还原桌面
 pub fn restore() {
+    // 连点了几次：前一个正在做
+    if alone(0).is_none() { return; }
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     stop_and_restore(false, false);
     if com { unsafe { CoUninitialize(); } }
 }
 
-/// 供安装包卸载阶段调用：彻底退出并还原桌面、清理自启动、按需卸载管理员助手
-pub fn uninstall() {
+/// 供安装包卸载阶段调用：彻底退出并还原桌面、清理自启动、按需卸载管理员助手。返回退出码，见文件开头
+pub fn uninstall() -> i32 {
+    alone(40_000);
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    stop_and_restore(true, true);
-    crate::autostart::clear_all();
-    if crate::admin::needs_uninstall() && !crate::admin::remove() {
-        log("卸载管理员助手未完成：可能被取消或失败");
-    }
+    let mut code = 0;
+    if !stop_and_restore(true, true) { code |= 1; }
+    crate::update::tidy();
+    if !std::env::current_exe().is_ok_and(|e| crate::autostart::clear(&e.to_string_lossy())) { code |= 2; }
+    if crate::admin::needs_uninstall() && !crate::admin::remove() { code |= 4; }
     if com { unsafe { CoUninitialize(); } }
+    if code != 0 { log(&format!("卸载清理没有全部完成: {code}")); }
+    code
 }
 
 #[cfg(test)]
@@ -357,6 +383,16 @@ mod tests {
         assert!(!is_known_exe(Path::new(r"C:\Windows\System32\notepad.exe"), Some(me)));
         assert!(!is_known_exe(Path::new(r"C:\Program Files\Office\EXCEL.EXE"), Some(me)));
         assert!(!is_known_exe(Path::new(r"D:\deskglaze.txt"), None));
+    }
+
+    #[test]
+    fn stopping_process_is_marked() {
+        let n = stopper(u32::MAX);
+        assert!(mutex_free(PCWSTR(n.as_ptr())));
+        let h = unsafe { CreateMutexW(None, false, &n) }.unwrap();
+        assert!(!mutex_free(PCWSTR(n.as_ptr())));
+        unsafe { let _ = CloseHandle(h); }
+        assert!(mutex_free(PCWSTR(n.as_ptr())));
     }
 
     #[test]
