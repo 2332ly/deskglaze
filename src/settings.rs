@@ -1011,6 +1011,7 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
             r.head(t!("set.ui"));
             r.slide(t!("set.ui.scale"), "ui_scale", pc);
             r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
@@ -1031,11 +1032,15 @@ impl App {
         r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
         if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
+        if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.edge"));
         r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);
         r.slide(t!("set.border"), "edge", pc);
         r.slide(t!("set.shadow"), "shadow", pc);
+        r.slide(t!("set.shadow.dist"), "shadow_dist", pc);
+        r.slide(t!("set.shadow.angle"), "shadow_angle", |v| format!("{v:.0}°"));
+        r.note(t!("set.shadow.note"));
         r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
     }
 
@@ -1277,6 +1282,7 @@ impl App {
         r.flip(t!("set.running"), "show_running");
         r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here"));
         r.flip(t!("set.bin"), "show_bin");
+        r.switch(t!("set.dock.tray"), t!("set.dock.tray.sub"), self.cfg.dock_tray, Act::Toggle("dock_tray"));
         r.note(t!("set.dock.note"));
     }
 
@@ -2358,7 +2364,11 @@ impl App {
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
-        if x.id == plugin::ISLE { self.isle_order(r); self.isle_hush(r); }
+        if x.id == plugin::ISLE {
+            r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            self.isle_order(r);
+            self.isle_hush(r);
+        }
         if let Some(cur) = &x.nic {
             let set = |n: &str| Act::PlugSet(plugin::NIC.into(), n.into());
             let all = sys::NICS.lock().unwrap();

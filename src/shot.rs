@@ -9,6 +9,8 @@ pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// 插件定时器、面板定时器各响了几次
 static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// 拖桌面小组件时假装鼠标在哪
+pub static CURSOR: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 /// 假装每块屏都有全屏程序
 pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 假装在别的虚拟桌面上的窗口
@@ -513,6 +515,32 @@ pub fn run() {
             }
             // 插件的图层都在哪、多大
             "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            // 拖桌面小组件：laydrag:插件/横,竖（逻辑像素）；laypick:插件,插件 选中；layalign:方式 对齐
+            "laydrag" => {
+                let (id, d) = v.split_once('/').unwrap_or((v, "0,0"));
+                let (dx, dy) = d.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0f32), y.parse().unwrap_or(0.0f32))).unwrap_or_default();
+                let mut at = None;
+                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2, a.scale)));
+                let Some((h, x, y, k)) = at else { say(format!("没有图层 {id}")); continue };
+                for i in 0..=14 {
+                    let t = (i as f32 / 12.0).min(1.0) * k;
+                    *CURSOR.lock().unwrap() = Some((x + (dx * t) as i32, y + (dy * t) as i32));
+                    with(|a| { a.layer_mouse(h, if i == 0 { "down" } else if i == 14 { "up" } else { "move" }, 0); });
+                    // 键没有真的按着，拖太久会被当成漏了松开
+                    pump(13);
+                }
+                *CURSOR.lock().unwrap() = None;
+                pump(400);
+            }
+            "laypick" => with(|a| for id in v.split(',') { if let Some(k) = a.layers.iter().position(|l| l.plug == id) { a.layer_pick(k); } }),
+            "layalign" => { with(|a| a.run(popup::Act::LayerAlign(v.parse().unwrap_or(0)))); pump(400); }
+            // 没有顶栏时 Dock 上的托盘。只改开关，不接管系统托盘
+            "docktray" => {
+                with(|a| { (a.cfg.tray_host, a.cfg.dock_tray) = (true, true); a.sync_dock(); });
+                pump(300);
+                with(|a| { say(format!("Dock {:?}", a.dock.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>())); if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::Tray) { a.dock_click(i); } });
+                pump(300);
+            }
             // 对插件做一个动作：plugact:标识/动作
             "plugact" => { let (id, x) = v.split_once('/').unwrap_or((v, "")); with(|a| a.plugins.act(a.ctl, id, x, "")); pump(900); }
             // 图层收滚轮：layerwheel:名字/格数

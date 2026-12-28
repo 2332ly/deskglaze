@@ -141,6 +141,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
+        desk_ink = false, isle_multi = false, dock_tray = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -152,7 +153,7 @@ opts! {
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
         group_icon = 48.0, 32.0, 80.0; group_gap = 12.0, 0.0, 36.0; group_radius = 0.45, 0.0, 1.0; group_alpha = 0.82, 0.0, 1.0;
         switcher_w = 208.0, 140.0, 320.0; switcher_cols = 5.0, 2.0, 8.0; switcher_rows = 3.0, 1.0, 6.0; switcher_gap = 10.0, 4.0, 24.0; switcher_alpha = 0.80, 0.0, 1.0; switcher_radius = 0.0, 0.0, 32.0; switcher_delay = 180.0, 50.0, 500.0;
-        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
+        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; shadow_dist = 1.0, 0.0, 3.0; shadow_angle = 90.0, 0.0, 360.0; lens_power = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;

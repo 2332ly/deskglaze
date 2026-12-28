@@ -125,6 +125,8 @@ pub struct Gfx {
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
     pub shadow: f32,
+    /// 阴影往哪边偏、偏多远：(1, 0) 往右，(0, 1) 往下，长度 1 是原来的距离
+    pub cast: (f32, f32),
     /// 底板的画法，见 config::FINISHES
     pub finish: std::cell::Cell<u8>,
     font: u8,
@@ -188,7 +190,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -707,7 +709,8 @@ impl Gfx {
         let t = self.wear(r, self.tint(style, alpha));
         let halo = |n: usize, step: f32, dy: f32, c: C| for i in 0..n {
             let (d, k) = (i as f32 * step + 0.6, 1.0 - i as f32 / n as f32);
-            self.stroke(R::new(r.x - d, r.y - d + dy, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, C { a: (c.a * k * k * self.shadow).min(1.0), ..c }, step + 0.15);
+            let (x, y, more) = lean(self.cast, i as f32 / (n - 1) as f32);
+            self.stroke(R::new(r.x - d + dy * x, r.y - d + dy * y, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, C { a: (c.a * k * k * self.shadow).min(1.0), ..c }, step + 0.15 + dy * more / (n - 1) as f32);
         };
         match self.finish.get() {
             BOLD => {
@@ -756,13 +759,30 @@ impl Gfx {
         for i in 0..8 {
             let d = i as f32 * 1.35 + 0.6;
             let k = 1.0 - i as f32 / 8.0;
-            self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5);
+            let (x, y, more) = lean(self.cast, i as f32 / 7.0);
+            self.stroke(R::new(r.x - d + 1.2 * x, r.y - d + 1.2 * y, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5 + 1.2 * more / 7.0);
         }
         self.fill(r, rad, self.wear(r, self.tint(style, alpha)));
         if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
         self.stroke(r.inset(0.5), rad - 0.5, rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
         self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.45 } else { 0.14 } * self.edge).min(1.0)), 0.8);
     }
+}
+
+/// 阴影的偏移：dist 是距离的倍数，deg 是方向，0 朝右、90 朝下。正好朝着四边时不留零头
+pub fn cast(dist: f32, deg: f32) -> (f32, f32) {
+    let (s, c) = deg.to_radians().sin_cos();
+    let f = |v: f32| if v.abs() < 1e-5 { 0.0 } else if v.abs() > 1.0 - 1e-5 { v.signum() } else { v };
+    (dist * f(c), dist * f(s))
+}
+
+/// 阴影一圈圈往外画，t 从里圈 0 到外圈 1。距离比原来远时只有外圈多偏一些，里圈还贴着底板，中间不会露出缝。
+/// 返回 (横, 竖, 多出来的距离)
+fn lean(c: (f32, f32), t: f32) -> (f32, f32, f32) {
+    let len = c.0.hypot(c.1);
+    if len <= 1.0 { return (c.0, c.1, 0.0); }
+    let k = (1.0 + (len - 1.0) * t) / len;
+    (c.0 * k, c.1 * k, len - 1.0)
 }
 
 /// 提高模糊背景的饱和度：macOS 毛玻璃鲜亮通透的关键。由系统合成器在显卡上完成
@@ -1633,6 +1653,17 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shadow_default_is_straight_down() {
+        // 默认值必须和加这两个选项之前一模一样
+        let o = crate::config::Opts::default();
+        assert_eq!(cast(o.shadow_dist, o.shadow_angle), (0.0, 1.0));
+        assert_eq!((cast(2.0, 0.0), cast(1.0, 180.0), cast(1.0, 270.0), cast(0.0, 45.0)), ((2.0, 0.0), (-1.0, 0.0), (0.0, -1.0), (0.0, 0.0)));
+        assert_eq!((lean((0.0, 1.0), 0.0), lean((0.0, 1.0), 1.0), lean((0.3, 0.0), 1.0)), ((0.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.3, 0.0, 0.0)));
+        assert_eq!((lean((3.0, 0.0), 0.0), lean((3.0, 0.0), 1.0)), ((1.0, 0.0, 2.0), (3.0, 0.0, 2.0)));
+        assert_eq!(o.lens_power, 1.0);
+        assert!(!o.desk_ink && !o.isle_multi && !o.dock_tray);
+    }
 
     fn scan<T: Copy>(windows: impl Iterator<Item = T>, relevant: impl Fn(T) -> bool, temporary: impl Fn(T) -> bool) -> Coverage {
         scan_above(windows.map(Ok), |h| relevant(h).then(RECT::default), temporary, |_, _| true)

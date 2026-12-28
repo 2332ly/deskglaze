@@ -62,6 +62,8 @@ pub fn get() -> Option<Arc<Wall>> { WALL.lock().unwrap().as_ref()?.get(&CUR.load
 pub fn lum(b: f32, g: f32, r: f32) -> f32 { b * 0.0722 + g * 0.7152 + r * 0.2126 }
 
 impl Wall {
+    /// 一块地方的平均亮度 0..1；四个数是左、上、右、下占整屏的比例
+    pub fn shade(&self, r: [f32; 4]) -> Option<f32> { shade(&self.mini, r) }
     /// 屏幕物理坐标（全桌面）处的颜色，双线性
     pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x, y) = (x - self.org.0 as f32, y - self.org.1 as f32);
@@ -71,6 +73,17 @@ impl Wall {
         let p = |i: i32, j: i32, c: usize| self.px[((j * self.w + i) * 4) as usize + c] as f32;
         std::array::from_fn(|c| (p(i, j, c) * (1.0 - u) + p(i + 1, j, c) * u) * (1.0 - v) + (p(i, j + 1, c) * (1.0 - u) + p(i + 1, j + 1, c) * u) * v)
     }
+}
+
+fn shade((w, h, px): &Pic, r: [f32; 4]) -> Option<f32> {
+    let (w, h) = (*w as usize, *h as usize);
+    if w == 0 || h == 0 || px.len() < w * h * 4 { return None; }
+    // 再小也至少看一个点
+    let span = |a: f32, b: f32, n: usize| { let i = ((a.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1); i..((b.clamp(0.0, 1.0) * n as f32).ceil() as usize).clamp(i + 1, n) };
+    let (xs, ys) = (span(r[0], r[2], w), span(r[1], r[3], h));
+    let n = (xs.len() * ys.len()) as f32;
+    let sum: f32 = ys.flat_map(|y| xs.clone().map(move |x| (y * w + x) * 4)).map(|i| lum(px[i] as f32, px[i + 1] as f32, px[i + 2] as f32) / 255.0).sum();
+    Some(sum / n)
 }
 
 /// 玻璃边缘折射的几何，单位是物理像素；o 是位图左上角在屏幕上的位置
@@ -85,7 +98,7 @@ impl Edge {
         if d <= -0.5 || d >= self.band { return [0; 4]; }
         let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
         let e = 1.0 - (d / self.band).clamp(0.0, 1.0);
-        let m = 34.0 * self.s * e * e;
+        let m = 34.0 * self.s * e * e * crate::lens::power();
         let p = w.at(x as f32 + self.o.0 - nx * dx.signum() * m, y as f32 + self.o.1 - ny * dy.signum() * m);
         let l = lum(p[0], p[1], p[2]);
         let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
@@ -99,7 +112,7 @@ impl Edge {
 #[derive(Default)]
 pub struct Bend {
     /// 除了左右位置和宽度，其余都没变才能接着用
-    key: [u32; 7],
+    key: [u32; 8],
     /// 留着的第一列在屏幕上的横坐标
     from: i32,
     /// 上下两条边，一行一条
@@ -138,7 +151,7 @@ impl Bend {
     /// 让留着的列盖住屏幕上的 [a, b)，只算缺的
     fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: Vec<i32>, (a, b): (i32, i32)) {
         let p = Arc::as_ptr(w) as usize as u64;
-        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32];
+        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32, crate::lens::power().to_bits()];
         let end = self.from + self.rows.first().map_or(0, |v| v.len() as i32 / 4);
         // 换了形状、壁纸，或者离得太远接不上：重来
         let fresh = self.key != key || self.rows.len() != ys.len() || a > end || b < self.from;
@@ -295,6 +308,16 @@ pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shades_by_place() {
+        // 左半黑右半白
+        let p: Pic = (4, 2, (0..8).flat_map(|i| [if i % 4 < 2 { 0u8 } else { 255 }; 4]).collect());
+        let near = |a: Option<f32>, b: f32| (a.unwrap() - b).abs() < 0.01;
+        assert!(near(shade(&p, [0.0, 0.0, 0.5, 1.0]), 0.0) && near(shade(&p, [0.5, 0.0, 1.0, 1.0]), 1.0) && near(shade(&p, [0.0, 0.0, 1.0, 1.0]), 0.5));
+        // 伸到屏幕外、一点点大也不出错
+        assert!(near(shade(&p, [1.2, 1.5, 1.4, 1.9]), 1.0) && near(shade(&p, [0.1, 0.1, 0.1, 0.1]), 0.0));
+        assert!(shade(&(0, 0, vec![]), [0.0, 0.0, 1.0, 1.0]).is_none());
+    }
     #[test]
     fn accent() {
         // 大片灰色里有一块暗橙：取橙色并提亮

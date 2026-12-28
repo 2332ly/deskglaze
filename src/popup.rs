@@ -64,7 +64,7 @@ pub enum Act {
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
-    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
+    Goto(usize), /** 对齐选中的桌面小组件，见 App::layer_align */ LayerAlign(u8), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
     /** Alt+Tab 窗口切换器 */ SwitchPick(usize), SwitchClose(usize), SwitchReset, SwitcherKey(bool),
@@ -496,7 +496,7 @@ impl App {
                 v
             }
             K::Bin => vec![mi(t!("menu.open"), l("shell:RecycleBinFolder")), sep(), Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }],
-            K::Apps | K::Sep | K::Prefs => self.dock_self_menu(),
+            K::Apps | K::Sep | K::Prefs | K::Tray => self.dock_self_menu(),
             K::Plug => self.plugins.list.iter().position(|p| p.id == it.target).map(|i| self.plugin_menu(i)).unwrap_or_default(),
             K::App => {
                 let mut v = vec![];
@@ -1349,8 +1349,10 @@ impl App {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
                 let ic = tray::snap(|_| true);
                 let (show, rest) = self.cfg.tray_view(&ic);
-                let edit = p.tab == 1;
-                let v: Vec<usize> = if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
+                // 没有顶栏、从 Dock 上打开的：全都列在这里，也就没有常驻不常驻
+                let all = self.dock_fill();
+                let edit = p.tab == 1 && !all;
+                let v: Vec<usize> = if all { [show.clone(), rest].concat() } else if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
                 let drag = (!edit).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
                 let cell = |k: usize| R::new(M + 10.0 + (k % 6) as f32 * 42.0, M + 10.0 + (k / 6) as f32 * 42.0, 40.0, 40.0);
                 let mut tip = if edit {
@@ -1364,6 +1366,8 @@ impl App {
                     }.into()
                 } else if v.is_empty() {
                     t!("tray.none").into()
+                } else if all {
+                    t!("mod.tray").into()
                 } else if self.cfg.tray_drag {
                     t!("tray.hint").into()
                 } else {
@@ -1408,7 +1412,8 @@ impl App {
                 }
                 let h = 14.0 + v.len().max(1).div_ceil(6) as f32 * 42.0;
                 let w = 18.0 + 6.0 * 42.0;
-                g.text(&tip, R::new(M + 14.0, M + h, w - 100.0, 26.0), 11.5, false, Al::L, fg2);
+                g.text(&tip, R::new(M + 14.0, M + h, w - if all { 28.0 } else { 100.0 }, 26.0), 11.5, false, Al::L, fg2);
+                if all { return (w, h + 36.0, 0.0); }
                 let b = R::new(M + w - 82.0, M + h, 72.0, 26.0);
                 g.fill(b, 13.0, if b.has(mx, my) { g.hover() } else { g.track() });
                 g.text(if edit { t!("tray.done") } else { t!("tray.edit") }, b, 11.5, false, Al::C, g.fg());
@@ -1922,6 +1927,7 @@ impl App {
         let mut tray_start = None;
         let mut item_drag = None;
         let mut clear_tip = false;
+        let fill = self.dock_fill();
         if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
             p.mouse = p.surf.to_logical(x, y);
             if matches!(p.kind, Kind::Switcher) {
@@ -1945,7 +1951,7 @@ impl App {
                 }
             }
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
-                if b == 0 && self.cfg.tray_drag && self.at.is_none() && matches!(p.kind, Kind::Tray) && p.tab == 0 {
+                if b == 0 && self.cfg.tray_drag && self.at.is_none() && !fill && matches!(p.kind, Kind::Tray) && p.tab == 0 {
                     if let Act::Tray(hw, u) = a {
                         tray_start = Some((hw, u, p.surf.hwnd, p.surf.x + x, p.surf.y + y));
                     }
@@ -2697,7 +2703,8 @@ impl App {
                     return;
                 }
                 let v = vec![head(t), mi(t!("menu.ok"), (**x).clone()), mi(t!("island.cancel"), Act::Keys(vec![]))];
-                if let Some(p) = &mut self.pop { p.kind = Kind::Menu(v); p.sel = 0; }
+                // 面板变成了确认框，资源监视就不用再采样
+                if let Some(p) = &mut self.pop { if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); } p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
             }
             Act::CloseWin(h) => { self.win_close(*h); return; }
@@ -2724,6 +2731,7 @@ impl App {
                 std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(90)); tasks::keys(&k); });
             }
             Act::Activate(h) => self.win_show(h),
+            Act::LayerAlign(how) => self.layer_align(how),
             Act::End(n, v) => {
                 let left = crate::end::kill(&v);
                 if left > 0 {

@@ -573,7 +573,8 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
     g.accent = rgba(accent, 1.0);
-    (g.edge, g.shadow) = (c.edge, c.shadow);
+    (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
+    crate::lens::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font);
     fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
@@ -892,7 +893,8 @@ impl App {
     pub fn plug_tick(&mut self) {
         if self.away() { return self.home(|a| a.plug_tick()); }
         if self.all_full() { return self.untimer(T_PLUG); }
-        let bar = self.shows_plugs();
+        let fill = self.dock_fill();
+        let bar = self.shows_plugs() || fill;
         self.plugins.theme(self.g.dark);
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar, self.cfg.tray_host);
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
@@ -900,7 +902,14 @@ impl App {
         // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
         let page = self.isle_plug().and_then(|id| self.plugins.view(&id));
         if i || c[2] || page.is_some() { self.island_update(); }
-        if b || c[0] { self.draw_bars(); }
+        if b || c[0] {
+            self.draw_bars();
+            // 顶栏的插件正放在 Dock 上：有了内容才占位置，没有了就拿走
+            if fill {
+                let now = self.dock.items.iter().filter_map(|i| i.key.strip_prefix(crate::dock::FILL));
+                if now.eq(self.fill_plugs().iter().map(|i| self.plugins.list[*i].id.as_str())) { self.dirty_docks(); } else { self.sync_dock(); }
+            }
+        }
         if d || c[1] { self.dirty_docks(); }
         match self.plugins.wait(bar, self.cfg.tray_host, seen).into_iter().chain(page).min() { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
     }
@@ -908,7 +917,7 @@ impl App {
     /// 哪些位置的插件现在看得见：[顶栏, Dock, 灵动岛]。看不见的倒计时不必每秒刷新
     fn plug_seen(&mut self) -> [bool; 3] {
         let mut s = [false, false, !self.full && self.island.as_ref().is_some_and(|i| i.visible())];
-        self.each(|a| if !a.full { s[0] |= a.cfg.bar_on() && !a.bar.hidden(); s[1] |= a.cfg.dock_on() && !a.dock.hidden(); });
+        self.each(|a| if !a.full { s[0] |= a.cfg.bar_on() && !a.bar.hidden() || a.dock_fill() && !a.dock.hidden(); s[1] |= a.cfg.dock_on() && !a.dock.hidden(); });
         s
     }
 
@@ -1056,6 +1065,8 @@ impl App {
         self.arts_sync();
         self.sync_dock();
         self.plug_sync();
+        if n.isle_multi != old.isle_multi { self.island_update(); }
+        if n.desk_ink != old.desk_ink { self.layer_redraw(); }
         if glass != (self.g.has_glass(), crate::lens::on()) {
             self.tray_drag_cancel();
             self.toast = None;
@@ -2275,6 +2286,7 @@ impl App {
                 self.draw_prefs();
                 self.draw_bars();
                 self.dirty_docks();
+                if self.cfg.desk_ink { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
                 self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }

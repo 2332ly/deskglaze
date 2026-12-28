@@ -79,6 +79,16 @@ pub fn on() -> bool { CORE.lock().unwrap().is_some() }
 static HUSH: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn hush() { if on() { *HUSH.lock().unwrap() = Some(Instant::now() + Duration::from_millis(90)); } }
 fn hushed() -> bool { HUSH.lock().unwrap().is_some_and(|t| Instant::now() < t) }
+/// 折射强度，百分之几；100 是原来的样子
+static POWER: AtomicU32 = AtomicU32::new(100);
+pub fn power() -> f32 { POWER.load(Relaxed) as f32 / 100.0 }
+pub fn set_power(v: f32) {
+    let v = (v * 100.0).round() as u32;
+    if POWER.swap(v, Relaxed) == v { return; }
+    // 窗口后面的画面没变也要重画一遍
+    SLOTS.lock().unwrap().iter_mut().for_each(|s| s.dirty = true);
+    wake();
+}
 fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } } }
 
 /// 开关；返回是否成功
@@ -633,7 +643,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if r[2] <= 1.0 || r[3] <= 1.0 { continue; }
                     let short = r[2].min(r[3]);
                     let band = (short * 0.42).min(26.0 * q.scale).max(2.0);
-                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7, lod: q.blur * 3.6 };
+                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7 * power(), lod: q.blur * 3.6 };
                     ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as _, 0, 0);
                     ctx.RSSetScissorRects(Some(&[RECT { left: r[0] as i32 - 1, top: r[1] as i32 - 1, right: (r[0] + r[2]) as i32 + 2, bottom: (r[1] + r[3]) as i32 + 2 }]));
                     ctx.Draw(3, 0);

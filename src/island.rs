@@ -28,7 +28,7 @@ const RED: u32 = 0xFF453A;
 
 /// 岛上的操作
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(A), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Go, /** 固定展开 */ Keep, Prefs, /** 切到播放器窗口 */ Player, Seek, Mute, Quick(u8), /** 插件页里的按钮，见 Island::acts */ El(usize), /** 打开插件自己的面板 */ Panel(usize) }
+pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(A), /** 收起时并排显示的一段：停留或点击都展开它 */ Side(A), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Go, /** 固定展开 */ Keep, Prefs, /** 切到播放器窗口 */ Player, Seek, Mute, Quick(u8), /** 插件页里的按钮，见 Island::acts */ El(usize), /** 打开插件自己的面板 */ Panel(usize) }
 
 /// 短暂提示
 #[derive(Clone)]
@@ -173,6 +173,20 @@ pub fn bars_px(px: &mut [u8], (w, h): (i32, i32), r: R, s: f32, v: &[f32; crate:
     }
 }
 
+/// 并排显示几个活动时，两段之间的空隙
+const SIDE_GAP: f32 = 11.0;
+/// 并排时挑哪几段：v 是 (宽度, 是不是主活动)，重要的在前。主活动一定在，其余放得下就放，最多 most 段；返回选中的下标，顺序不变
+fn beside(v: &[(f32, bool)], room: f32, most: usize) -> Vec<usize> {
+    let mut left = room - v.iter().find(|x| x.1).map_or(0.0, |x| x.0);
+    let mut n = 1;
+    (0..v.len()).filter(|i| {
+        if v[*i].1 { return true; }
+        let w = v[*i].0 + SIDE_GAP;
+        let ok = n < most && w <= left;
+        if ok { (left, n) = (left - w, n + 1); }
+        ok
+    }).collect()
+}
 /// 关掉「平常也显示」后留在屏幕上沿的细线：(宽, 高)
 const LINE_BOX: (f32, f32) = (120.0, 6.0);
 /// 平常显示的一格里，图标占的宽度
@@ -387,16 +401,38 @@ impl App {
     fn island_compact(&self) -> Option<(f32, f32)> {
         let i = self.island.as_ref()?;
         let h = self.isle_h();
-        let bold = self.cfg.bar_bold;
-        let tw = |s: &str, step: f32| (self.g.width(s, 12.5, bold) / step).ceil() * step;
         match &i.flash {
             Some((Flash::Msg(_, _, t, s, _), _)) => return Some((64.0 + ((self.g.width(t, 12.5, true) / 8.0).ceil() * 8.0).max(self.g.width(s, 11.5, false)).clamp(90.0, 300.0), if s.is_empty() { h } else { h.max(46.0) })),
             Some(_) => return Some((232.0, h)),
             None => {}
         }
         if self.isle_line() { return Some(LINE_BOX); }
-        let (a, _) = self.stage();
-        let w = match a {
+        let v = self.isle_side();
+        if !v.is_empty() { return Some((v.iter().map(|x| x.1).sum::<f32>() + (v.len() - 1) as f32 * SIDE_GAP, h)); }
+        Some((self.isle_item_w(self.stage().0), h))
+    }
+    /// 收起时并排显示的活动和各自的宽度；没开这个功能、只有一个活动时是空的
+    fn isle_side(&self) -> Vec<(A, f32)> {
+        if !self.cfg.isle_multi || self.island.as_ref().is_none_or(|i| i.open || i.flash.is_some()) || self.resting() { return vec![]; }
+        let main = self.stage().0;
+        let v: Vec<(A, f32)> = self.acts().into_iter().filter(|a| *a == main || *a != A::Tools && !self.minor(*a)).map(|a| (a, self.isle_item_w(a))).collect();
+        if v.len() < 2 || !v.iter().any(|x| x.0 == main) { return vec![]; }
+        let room = ((self.screen.right - self.screen.left) as f32 / self.scale * 0.5).clamp(360.0, 860.0);
+        let k = beside(&v.iter().map(|x| (x.1, x.0 == main)).collect::<Vec<_>>(), room, 4);
+        if k.len() < 2 { vec![] } else { k.into_iter().map(|i| v[i]).collect() }
+    }
+    /// 旁边的小圆点；已经并排显示的不再重复
+    fn isle_dots(&self, side: &[(A, f32)]) -> Vec<A> {
+        let (main, dots) = self.stage();
+        if side.is_empty() { return dots; }
+        self.acts().into_iter().filter(|a| *a != main && *a != A::Tools && !side.iter().any(|x| x.0 == *a)).take(2).collect()
+    }
+    /// 收起时一个活动占的宽度
+    fn isle_item_w(&self, a: A) -> f32 {
+        let h = self.isle_h();
+        let bold = self.cfg.bar_bold;
+        let tw = |s: &str, step: f32| (self.g.width(s, 12.5, bold) / step).ceil() * step;
+        match a {
             A::Tools | A::Clips | A::Notes => if self.isle.rest.is_empty() { 80.0 } else { self.isle.rest.iter().map(|s| lead_w(s.0) + tw(&s.1, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0 },
             A::Timer => h + tw(&hms(self.isle.left().unwrap_or(0.0)), 12.0) + 14.0,
             A::Watch => h + tw(&hms(self.isle.passed().unwrap_or(0.0)), 12.0) + 14.0,
@@ -414,13 +450,12 @@ impl App {
                     lead + tw(&b.text, 24.0).clamp(24.0, 300.0) + if p.anim { 34.0 } else { 14.0 }
                 }
             }
-        };
-        Some((w, h))
+        }
     }
     /// 顶栏要让出的宽度
     pub fn island_gap(&self) -> f32 {
         if self.away() || self.cfg.low() || self.isle_quiet() || !self.island.as_ref().is_some_and(|i| i.visible()) { return 0.0; }
-        let n = if self.island.as_ref().is_some_and(|i| i.flash.is_some()) { 0 } else { self.stage().1.len() };
+        let n = if self.island.as_ref().is_some_and(|i| i.flash.is_some()) { 0 } else { self.isle_dots(&self.isle_side()).len() };
         self.island_compact().map(|c| c.0 + if self.notch() { 28.0 } else { 16.0 } + n as f32 * 2.0 * (self.isle_h() + 6.0)).unwrap_or(0.0)
     }
     /// 展开后的宽度
@@ -466,7 +501,8 @@ impl App {
     }
     /// 图片读好后岛要不要补画：展开着，或者收起时的画布里有图片
     pub fn isle_pic_due(&self) -> bool {
-        self.island.as_ref().is_some_and(|i| i.open || i.visible() && matches!(self.stage().0, A::Plug(k) | A::Music(k) if self.plugins.list[k].isle_draw().iter().any(|o| matches!(o, crate::canvas::Op::Img(..)))))
+        let pic = |a: A| matches!(a, A::Plug(k) | A::Music(k) if self.plugins.list[k].isle_draw().iter().any(|o| matches!(o, crate::canvas::Op::Img(..))));
+        self.island.as_ref().is_some_and(|i| i.open || i.visible() && (pic(self.stage().0) || self.isle_side().iter().any(|x| pic(x.0))))
     }
     /// 正展开着看的插件：它面板里的变量要跟着更新
     pub fn isle_plug(&self) -> Option<String> {
@@ -683,7 +719,7 @@ impl App {
             Do::Stop => s.timer = None,
             Do::Watch => { let p = s.passed(); s.watch = Some(match s.watch { None => (0.0, Some(Instant::now())), Some((_, Some(_))) => (p.unwrap_or(0.0), None), Some((a, None)) => (a, Some(Instant::now())) }); }
             Do::WatchStop => s.watch = None,
-            Do::Page(a) => { s.page = Some(a); self.isle_show(); }
+            Do::Page(a) | Do::Side(a) => { s.page = Some(a); self.isle_show(); }
             Do::El(n) => {
                 match self.island.as_ref().and_then(|i| i.acts.get(n).cloned()) {
                     // 面板里的动作：带着它重新运行脚本，岛不收起
@@ -776,8 +812,9 @@ impl App {
         let compact = self.island_compact();
         let vol = self.accent_fg();
         let (line, quiet) = (self.isle_line(), self.isle_quiet());
-        let (act, rest) = self.stage();
-        let rest = if line { vec![] } else { rest };
+        let act = self.stage().0;
+        let side = self.isle_side();
+        let rest = if line { vec![] } else { self.isle_dots(&side) };
         let (pages, hh, style, rows) = (self.pages(), self.isle_h(), self.isle_opt("look"), self.isle_opt("lines") as usize);
         let (dnd, muted, dark, bat, bar_bold) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery, self.cfg.bar_bold);
         // 文件图标：读好之前先画通用图标
@@ -872,7 +909,8 @@ impl App {
         let eq = std::cell::Cell::new(None);
         let live = i.live && !i.moving();
         let drag = i.drag;
-        let beats = |g: &Gfx, q: R| { eq.set(Some(q)); if !live { bars(g, q, &level, vol); } };
+        // 只有一处能每帧跳动，并排时其余的停在这一刻
+        let beats = |g: &Gfx, q: R| { let first = eq.get().is_none(); if first { eq.set(Some(q)); } if !live || !first { bars(g, q, &level, vol); } };
         let art = |g: &Gfx, q: R, rad: f32| match cover { Some(b) => g.image_round(b, q, rad), None => { g.fill(q, rad, rgba(0x3A3A3C, 1.0)); g.glyph(0xE8D6, q, q.w * 0.5, dim); } };
         let ring = |g: &Gfx, q: R, v: f32, c: C| {
             let (x, y, k) = (q.x + q.w / 2.0, q.y + q.h / 2.0, q.w / 2.0 - 2.0);
@@ -1218,66 +1256,77 @@ impl App {
                     }
                 }
             } else {
-                let q = R::new(r.x + r.h * 0.18, r.y + r.h * 0.18, r.h * 0.64, r.h * 0.64);
-                let tx = r.x + r.h;
-                let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, bar_bold, Al::L, c);
-                let e = r.x + r.w - 10.0;
-                match act {
-                    A::Tools | A::Clips | A::Notes if !st.rest.is_empty() => {
-                        let mut x = r.x + 12.0;
-                        for (n, (k, t, v)) in st.rest.iter().enumerate() {
-                            if n > 0 { g.fill(R::new(x - 8.5, r.y + r.h * 0.3, 1.0, r.h * 0.4), 0.0, faint); }
-                            let (cx, cy) = (x + 7.5, r.y + r.h / 2.0);
-                            match k {
-                                1 => {
-                                    // 小表盘，指针跟着时间走
-                                    g.ring(cx, cy, 6.8, 1.5, 1.0, white);
-                                    for (a, len) in [(v / 720.0, 3), (v % 60.0 / 60.0, 5)] { let a = a * std::f32::consts::TAU; for d in 0..=len * 2 { let d = d as f32 * 0.5; g.circle(cx + d * a.sin(), cy - d * a.cos(), 0.75, white); } }
-                                }
-                                2 => {
-                                    let q = R::new(cx - 7.5, cy - 7.5, 15.0, 15.0);
-                                    g.fill(q, 3.8, rgba(0xFFFFFF, 0.96));
-                                    g.clip(Some(R::new(q.x, q.y, q.w, 4.4)));
-                                    g.fill(q, 3.8, rgba(0xFF453A, 1.0));
-                                    g.clip(None);
-                                    g.text(&format!("{v:.0}"), R::new(q.x - 2.0, q.y + 3.6, q.w + 4.0, 11.4), 9.0, true, Al::C, rgba(0x1C1C1E, 1.0));
-                                }
-                                3 => crate::weather::icon(g, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), &crate::weather::Now { temp: 0, code: *v as u32 / 2, day: *v as u32 % 2 == 1 }, if soft { white } else { rgba(0xE4E8F0, 1.0) }),
-                                4 | 5 => ring(g, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), v / 100.0, rgba(if *v < 60.0 { GREEN } else if *v < 85.0 { ORANGE } else { RED }, 1.0)),
-                                _ => crate::bar::battery(g, x, cy, (*v % 1000.0) as u8, *v >= 1000.0),
-                            }
-                            let lead = lead_w(*k);
-                            let w = (g.width(t, 12.5, bar_bold) / 6.0).ceil() * 6.0;
-                            g.text(t, R::new(x + lead, r.y, w + 2.0, r.h), 12.5, bar_bold, Al::L, white);
-                            x += lead + w + 16.0;
-                        }
+                let whole = r;
+                let one = [(act, r.w)];
+                let mut x0 = r.x;
+                for (n, &(act, w)) in (if side.is_empty() { &one[..] } else { &side[..] }).iter().enumerate() {
+                    let r = R::new(x0, whole.y, w, whole.h);
+                    if !side.is_empty() {
+                        if n > 0 { g.fill(R::new(x0 - SIDE_GAP / 2.0 - 0.5, r.y + r.h * 0.28, 1.0, r.h * 0.44), 0.0, faint); }
+                        hits.push((R::new(r.x - SIDE_GAP / 2.0, 0.0, r.w + SIDE_GAP, r.y + r.h), Do::Side(act)));
                     }
-                    A::Tools | A::Clips | A::Notes => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, bar_bold, Al::C, white); }
-                    A::Timer => { badge(g, act, q); line(g, &hms(st.left().unwrap_or(0.0).ceil()), or, tx, e); }
-                    A::Watch => { badge(g, act, q); line(g, &hms(st.passed().unwrap_or(0.0)), or, tx, e); }
-                    A::Job(k) => { badge(g, act, q); line(g, &st.jobs[k].name, white, tx, e - 42.0); if st.jobs[k].pct >= 0.0 { g.text(&format!("{:.0}%", st.jobs[k].pct * 100.0), R::new(e - 42.0, r.y, 40.0, r.h), 12.0, true, Al::R, tint(&st.jobs[k])); } }
-                    A::Shelf => { badge(g, act, q); line(g, &t!("island.files", st.shelf.len()), white, tx, e); }
-                    A::Privacy => { badge(g, act, q); line(g, st.cam.as_ref().or(st.mic.as_ref()).map(String::as_str).unwrap_or(""), white, tx, e); }
-                    A::Music(k) | A::Plug(k) => {
-                        let p = &plugins[k];
-                        if !p.isle_draw().is_empty() {
-                            let iw = p.isle_w();
-                            let ck = (r.w / iw).min(r.h / THIN).clamp(0.01, 1.0);
-                            let dw = iw * ck;
-                            let cr = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - THIN * ck) / 2.0, dw, THIN * ck);
-                            g.ink.set(if soft && !lit { 2 } else { 1 });
-                            // 伸缩途中图片按最终大小取，不必每帧重新读一份
-                            crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
-                            g.ink.set(0);
-                        } else {
-                            let b = p.isle_bar();
-                            let (text, lead) = (&b.text, p.cover || b.icon != 0 || b.value.is_some());
-                            if lead { badge(g, act, q); }
-                            // 歌词换句时从下面滑上来
-                            let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
-                            let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
-                            g.text(text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
-                            if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }
+                    x0 += w + SIDE_GAP;
+                    let q = R::new(r.x + r.h * 0.18, r.y + r.h * 0.18, r.h * 0.64, r.h * 0.64);
+                    let tx = r.x + r.h;
+                    let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, bar_bold, Al::L, c);
+                    let e = r.x + r.w - 10.0;
+                    match act {
+                        A::Tools | A::Clips | A::Notes if !st.rest.is_empty() => {
+                            let mut x = r.x + 12.0;
+                            for (n, (k, t, v)) in st.rest.iter().enumerate() {
+                                if n > 0 { g.fill(R::new(x - 8.5, r.y + r.h * 0.3, 1.0, r.h * 0.4), 0.0, faint); }
+                                let (cx, cy) = (x + 7.5, r.y + r.h / 2.0);
+                                match k {
+                                    1 => {
+                                        // 小表盘，指针跟着时间走
+                                        g.ring(cx, cy, 6.8, 1.5, 1.0, white);
+                                        for (a, len) in [(v / 720.0, 3), (v % 60.0 / 60.0, 5)] { let a = a * std::f32::consts::TAU; for d in 0..=len * 2 { let d = d as f32 * 0.5; g.circle(cx + d * a.sin(), cy - d * a.cos(), 0.75, white); } }
+                                    }
+                                    2 => {
+                                        let q = R::new(cx - 7.5, cy - 7.5, 15.0, 15.0);
+                                        g.fill(q, 3.8, rgba(0xFFFFFF, 0.96));
+                                        g.clip(Some(R::new(q.x, q.y, q.w, 4.4)));
+                                        g.fill(q, 3.8, rgba(0xFF453A, 1.0));
+                                        g.clip(None);
+                                        g.text(&format!("{v:.0}"), R::new(q.x - 2.0, q.y + 3.6, q.w + 4.0, 11.4), 9.0, true, Al::C, rgba(0x1C1C1E, 1.0));
+                                    }
+                                    3 => crate::weather::icon(g, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), &crate::weather::Now { temp: 0, code: *v as u32 / 2, day: *v as u32 % 2 == 1 }, if soft { white } else { rgba(0xE4E8F0, 1.0) }),
+                                    4 | 5 => ring(g, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), v / 100.0, rgba(if *v < 60.0 { GREEN } else if *v < 85.0 { ORANGE } else { RED }, 1.0)),
+                                    _ => crate::bar::battery(g, x, cy, (*v % 1000.0) as u8, *v >= 1000.0),
+                                }
+                                let lead = lead_w(*k);
+                                let w = (g.width(t, 12.5, bar_bold) / 6.0).ceil() * 6.0;
+                                g.text(t, R::new(x + lead, r.y, w + 2.0, r.h), 12.5, bar_bold, Al::L, white);
+                                x += lead + w + 16.0;
+                            }
+                        }
+                        A::Tools | A::Clips | A::Notes => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, bar_bold, Al::C, white); }
+                        A::Timer => { badge(g, act, q); line(g, &hms(st.left().unwrap_or(0.0).ceil()), or, tx, e); }
+                        A::Watch => { badge(g, act, q); line(g, &hms(st.passed().unwrap_or(0.0)), or, tx, e); }
+                        A::Job(k) => { badge(g, act, q); line(g, &st.jobs[k].name, white, tx, e - 42.0); if st.jobs[k].pct >= 0.0 { g.text(&format!("{:.0}%", st.jobs[k].pct * 100.0), R::new(e - 42.0, r.y, 40.0, r.h), 12.0, true, Al::R, tint(&st.jobs[k])); } }
+                        A::Shelf => { badge(g, act, q); line(g, &t!("island.files", st.shelf.len()), white, tx, e); }
+                        A::Privacy => { badge(g, act, q); line(g, st.cam.as_ref().or(st.mic.as_ref()).map(String::as_str).unwrap_or(""), white, tx, e); }
+                        A::Music(k) | A::Plug(k) => {
+                            let p = &plugins[k];
+                            if !p.isle_draw().is_empty() {
+                                let iw = p.isle_w();
+                                let ck = (r.w / iw).min(r.h / THIN).clamp(0.01, 1.0);
+                                let dw = iw * ck;
+                                let cr = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - THIN * ck) / 2.0, dw, THIN * ck);
+                                g.ink.set(if soft && !lit { 2 } else { 1 });
+                                // 伸缩途中图片按最终大小取，不必每帧重新读一份
+                                crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
+                                g.ink.set(0);
+                            } else {
+                                let b = p.isle_bar();
+                                let (text, lead) = (&b.text, p.cover || b.icon != 0 || b.value.is_some());
+                                if lead { badge(g, act, q); }
+                                // 歌词换句时从下面滑上来
+                                let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
+                                let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
+                                g.text(text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
+                                if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }
+                            }
                         }
                     }
                 }
@@ -1357,6 +1406,8 @@ impl App {
         // 停在小圆点上：等点击，不展开主活动
         let dot = !i.open && i.flash.is_none() && i.mouse.is_some_and(|m| i.hits.iter().any(|h| h.0.has(m.0, m.1) && matches!(h.1, Do::Page(_))));
         if over != i.open && !dot && i.flash.is_none() {
+            // 停在并排的哪一段上就展开哪一段
+            if let Some(Do::Side(a)) = i.mouse.filter(|_| !i.open).and_then(|m| i.hits.iter().rfind(|h| h.0.has(m.0, m.1))).map(|h| h.1) { self.isle.page = Some(a); }
             i.open = over;
             // 收起后回到最要紧的活动，不停在工具页
             if !over && self.isle.page.is_some_and(|a| matches!(a, A::Tools | A::Clips | A::Notes | A::Shelf) || self.minor(a)) { self.isle.page = None; }
@@ -1387,13 +1438,20 @@ impl App {
         let hit = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).map(|h| h.1);
         match (b, hit) {
             // 点一下胶囊立即展开；中键播放 / 暂停
-            (0, None) if !i.open => { i.open = true; i.flash = None; self.island_update(); self.anim(); self.isle_show(); self.timer(T_ISLE, 600); }
+            (0, None | Some(Do::Side(_))) if !i.open => {
+                if let Some(Do::Side(a)) = hit { self.isle.page = Some(a); }
+                (i.open, i.flash) = (true, None);
+                self.island_update();
+                self.anim();
+                self.isle_show();
+                self.timer(T_ISLE, 600);
+            }
             (2, _) => self.isle_do(Do::Media(1)),
             (0, Some(Do::El(n))) if self.isle_at(n, m) => {}
             (0, Some(d)) => self.isle_do(d),
             // 右键插件的活动或小圆点是那个插件的菜单，其他地方是岛的
             (1, d) => {
-                let Some(m) = self.isle_menu(match d { Some(Do::Page(a)) => a, _ => self.stage().0 }) else { return };
+                let Some(m) = self.isle_menu(match d { Some(Do::Page(a) | Do::Side(a)) => a, _ => self.stage().0 }) else { return };
                 let w = (self.screen.right - self.screen.left) as f32 / self.scale;
                 // 顶栏在底部时菜单也要出现在岛的下面
                 let at = if self.cfg.low() { popup::At::Point(w / 2.0 - 100.0, 44.0) } else { popup::At::Below(w / 2.0 - 100.0) };
@@ -1525,6 +1583,14 @@ pub fn stage_for(a: &mut App, k: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn picks_what_fits_beside() {
+        // 主活动总在，顺序不变；放不下的跳过，后面窄的还能放
+        assert_eq!(beside(&[(100.0, true), (100.0, false), (100.0, false)], 500.0, 4), [0, 1, 2]);
+        assert_eq!(beside(&[(100.0, false), (100.0, true)], 150.0, 4), [1]);
+        assert_eq!(beside(&[(100.0, true), (300.0, false), (50.0, false)], 200.0, 4), [0, 2]);
+        assert_eq!(beside(&[(10.0, false), (10.0, false), (10.0, false), (10.0, true)], 500.0, 3), [0, 1, 3]);
+    }
     #[test]
     fn springs() {
         for (z, lo, hi) in [(0.72, 1.0, 1.08), (1.0, 0.99, 1.005)] {
