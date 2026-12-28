@@ -252,6 +252,8 @@ impl App {
             l.dirty |= l.size != size;
             // 按着时改了大小：是在拉边，不是拖动
             if l.down && l.size != size { l.said.clear(); l.drag = false; }
+            // 正被拖着走：Windows 10 上先去掉玻璃再动，松手恢复
+            if l.down && l.at != at && l.surf.lift(true) { l.dirty = true; }
             // 只是挪动就不重画
             if !l.dirty && l.at != at { let (x, y) = pos(q, self.scale, l.at); l.surf.shift(x, y); }
         }
@@ -288,7 +290,8 @@ impl App {
                 let ((x0, x1), (y0, y1)) = (b(x, l.surf.w, q.left, q.right - q.left), b(y, l.surf.h, q.top, q.bottom - q.top));
                 crate::wall::get().and_then(|w| w.shade([x0, y0, x1, y1])).map_or(0, |v| {
                     let t = self.g.tint(look.0, look.1);
-                    let a = if glass.is_some() { t.a.clamp(0.0, 1.0) } else { 0.0 };
+                    // 拖动时底板不透明，字要按底板的颜色来
+                    let a = if glass.is_none() { 0.0 } else if l.surf.lifted() { 1.0 } else { t.a.clamp(0.0, 1.0) };
                     if v * (1.0 - a) + crate::wall::lum(t.b, t.g, t.r) * a > 0.55 { 2 } else { 1 }
                 })
             } else { 0 };
@@ -393,6 +396,8 @@ impl App {
         let mut say = what;
         // 换了地方，背后的壁纸不一样了，文字深浅重新算
         if what == "up" && l.deep && self.cfg.desk_ink { l.dirty = true; }
+        let land = matches!(what, "up" | "cancel") && l.surf.lift(false);
+        l.dirty |= land;
         match what {
             "down" if b == 0 => {
                 (l.grab, l.from, l.said, l.drag) = ((x, y), l.at, vec![(x, y)], false);
@@ -418,6 +423,7 @@ impl App {
             if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) { let mut m = self.layer_menu(k); m.extend(self.plugin_menu(i)); self.toggle(popup::Kind::Menu(m), popup::At::Point(x, y)); }
         }
         self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{:.1},\"y\":{:.1},\"button\":{b}}}", crate::live::quote(&name), x - off.0, y - off.1));
+        if land { self.layer_draw(); }
         true
     }
     /// 能对齐的图层：贴着桌面、看得见、点得到，铺满屏幕的装饰不算

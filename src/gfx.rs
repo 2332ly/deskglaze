@@ -151,6 +151,8 @@ pub struct Gfx {
     pub dry: std::cell::Cell<bool>,
     /// 正在画的面板的材质；255 表示跟随全局
     pub look: std::cell::Cell<u8>,
+    /// 正在画的窗口暂时没有玻璃（见 Surface::lift），底色要不透明
+    flat: std::cell::Cell<bool>,
 }
 
 impl Gfx {
@@ -190,7 +192,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -252,7 +254,7 @@ impl Gfx {
         use crate::config::*;
         let a = match style {
             // 系统关闭了透明效果时没有模糊，提高不透明度保证可读
-            FROST | LIQUID if !self.has_glass() => alpha.max(0.96),
+            FROST | LIQUID if !self.has_glass() || self.flat.get() => alpha.max(0.96),
             SOLID => alpha.max(0.9),
             _ => alpha,
         };
@@ -815,7 +817,7 @@ fn vivid(c: &Compositor) -> Result<CompositionBrush> {
 
 /// Windows 10 的毛玻璃。那里没有 RectangleClip，系统背景画刷画出来也可能是纯黑，
 /// 所以改用系统的亚克力模糊（未公开的 SetWindowCompositionAttribute，1803 起），圆角靠窗口区域裁
-struct Acrylic { hwnd: HWND, /** 上次的形状 [左, 上, 右, 下, 圆角直径] 与不透明度 */ last: RefCell<(Vec<[i32; 5]>, u8)> }
+struct Acrylic { hwnd: HWND, /** 上次的形状 [左, 上, 右, 下, 圆角直径] 与不透明度 */ last: RefCell<(Vec<[i32; 5]>, u8)>, /** 窗口正被拖着走，先不要模糊，见 Surface::lift */ lifted: std::cell::Cell<bool> }
 impl Acrylic {
     fn new() -> Result<Acrylic> {
         use windows::Win32::System::LibraryLoader::GetProcAddress;
@@ -834,7 +836,7 @@ impl Acrylic {
             // 底色由内容窗口画，这里只要模糊；完全透明会让系统关掉模糊，留 1/255
             let mut a = Accent { state: ACCENT_ENABLE_ACRYLICBLURBEHIND, flags: ACCENT_USE_WINDOW_REGION, color: 0x0100_0000, anim: 0 };
             if let Err(e) = f(hwnd, &mut Data { attr: WCA_ACCENT_POLICY, data: &mut a, size: size_of::<Accent>() }).ok() { let _ = DestroyWindow(hwnd); return Err(e); }
-            let g = Acrylic { hwnd, last: RefCell::new((vec![[0; 5]], 255)) };
+            let g = Acrylic { hwnd, last: RefCell::new((vec![[0; 5]], 255)), lifted: Default::default() };
             g.set(&[], 1.0, 1.0);
             Ok(g)
         }
@@ -842,7 +844,9 @@ impl Acrylic {
     /// 只在这些圆角矩形（逻辑坐标）里模糊；op 小于 1 时与清晰的背景混合
     fn set(&self, v: &[(R, f32)], op: f32, s: f32) {
         let v: Vec<[i32; 5]> = v.iter().map(|(r, k)| [r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, k * s * 2.0].map(|n| n.round() as i32)).collect();
-        let a = (op.clamp(0.0, 1.0) * 255.0) as u8;
+        self.cut(v, (op.clamp(0.0, 1.0) * 255.0) as u8);
+    }
+    fn cut(&self, v: Vec<[i32; 5]>, a: u8) {
         let mut l = self.last.borrow_mut();
         unsafe {
             if l.1 != a { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), a, LWA_ALPHA); }
@@ -861,6 +865,10 @@ impl Acrylic {
     }
 }
 impl Acrylic {
+    /// 一块模糊都没有，窗口停在哪里都看不出来
+    fn blank(&self) -> bool { self.last.borrow().0.is_empty() }
+    /// 去掉所有模糊
+    fn clear(&self) { let a = self.last.borrow().1; self.cut(vec![], a); }
     /// 形状不变，只改不透明度
     fn fade(&self, op: f32) {
         let a = (op.clamp(0.0, 1.0) * 255.0) as u8;
@@ -1077,12 +1085,30 @@ impl Surface {
     }
     /// 底层玻璃窗口已经在位就不重复移动；按它的真实位置判断，睡眠、插拔显示器后被系统挪走也能归位
     fn place_under(&self, x: i32, y: i32, w: i32, h: i32) {
+        // 挪动亚克力窗口很贵（Windows 10 1903 起，鼠标回报率越高越卡）：看不见时不跟着挪，要显示时 frost 会先归位
+        if self.acrylic.as_ref().is_some_and(|a| a.blank()) { return; }
+        self.put_under(x, y, w, h);
+    }
+    fn put_under(&self, x: i32, y: i32, w: i32, h: i32) {
         let Some(h0) = self.under() else { return };
         let mut r = RECT::default();
         unsafe {
             if GetWindowRect(h0, &mut r).is_ok() && (r.left, r.top, r.right - r.left, r.bottom - r.top) == (x, y, w, h) { return; }
             let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
+    }
+    /// 底下垫的是亚克力（Windows 10），不适合跟着窗口移动
+    pub fn heavy(&self) -> bool { self.acrylic.is_some() }
+    /// 开始、结束拖动。拖动时去掉亚克力，换成不透明的底色，只剩一个普通窗口在动。
+    /// 返回真表示要重画一次；玻璃等画好了才换，不会闪
+    pub fn lift(&self, on: bool) -> bool { self.acrylic.as_ref().is_some_and(|a| a.lifted.replace(on) != on) }
+    pub fn lifted(&self) -> bool { self.acrylic.as_ref().is_some_and(|a| a.lifted.get()) }
+    fn frost(&self, a: &Acrylic, v: &[(R, f32)], op: f32) {
+        self.base.set(op);
+        // 旧的模糊留到新画面交出去之后再撤，见 draw_then_ex
+        if a.lifted.get() { return; }
+        if a.blank() && !v.is_empty() { let POINT { x, y } = self.pos(); self.put_under(x, y, self.w, self.h); }
+        a.set(v, op * self.fx.get().0, self.scale);
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
@@ -1171,7 +1197,7 @@ impl Surface {
     pub fn glass(&self, r: Option<R>, rad: f32, op: f32) {
         #[cfg(feature = "shot")]
         self.last.set((r.unwrap_or_default(), rad, op));
-        if let Some(a) = &self.acrylic { self.base.set(op); return a.set(r.map(|r| (r, rad)).as_slice(), op * self.fx.get().0, self.scale); }
+        if let Some(a) = &self.acrylic { return self.frost(a, r.map(|r| (r, rad)).as_slice(), op); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let op = self.lens(gl, r.map(|r| (r, rad)).as_slice(), op);
@@ -1232,7 +1258,7 @@ impl Surface {
     pub fn glass_cards(&self, v: &[(R, f32)], op: f32) {
         #[cfg(feature = "shot")]
         { *self.kin.borrow_mut() = v.to_vec(); self.last.set((R::default(), 0.0, op)); }
-        if let Some(a) = &self.acrylic { self.base.set(op); return a.set(v, op * self.fx.get().0, self.scale); }
+        if let Some(a) = &self.acrylic { return self.frost(a, v, op); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let op = self.lens(gl, v, op);
@@ -1379,7 +1405,9 @@ impl Surface {
             if ring.is_some() { g.clip(ring); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(7, lap) };
+            g.flat.set(self.lifted());
             let t = f(g);
+            g.flat.set(false);
             if ring.is_some() { g.clip(None); }
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(1, lap) };
             let done = g.rt.EndDraw(None, None);
@@ -1405,6 +1433,7 @@ impl Surface {
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
             let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: if part.is_some() { &px } else { std::ptr::null() }, ..Default::default() };
             if !UpdateLayeredWindowIndirect(self.hwnd, &u).as_bool() { return false; }
+            if let Some(a) = self.acrylic.as_ref().filter(|a| a.lifted.get()) { a.clear(); }
             #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
         }
         if reveal && !self.shown.get() { self.show(true); }
@@ -1789,6 +1818,24 @@ mod tests {
             assert_ne!(g.can_lens(), g.acrylic);
             assert_eq!(g.can_lens(), !g.old_icons);
             assert!(Acrylic::new().is_ok());
+            // 亚克力：拖动时留在原地不动，松手后先归位再显示
+            if g.acrylic {
+                let mut s = Surface::new(&g, crate::GLASS_CLASS, false, 1.0).unwrap();
+                let at = |s: &Surface| { let mut r = RECT::default(); GetWindowRect(s.under().unwrap(), &mut r).unwrap(); (r.left, r.top) };
+                let paint = |s: &Surface| { s.glass(Some(R::new(0.0, 0.0, 60.0, 40.0)), 8.0, 1.0); s.draw_hidden(&g, 255, |_| {}); };
+                let blank = |s: &Surface| s.acrylic.as_ref().unwrap().blank();
+                s.place(10, 20, 60, 40);
+                paint(&s);
+                assert!(at(&s) == (10, 20) && !blank(&s));
+                assert!(s.lift(true) && !s.lift(true));
+                paint(&s);
+                assert!(blank(&s));
+                s.shift(200, 100);
+                assert_eq!(at(&s), (10, 20));
+                assert!(s.lift(false) && !s.lift(false));
+                paint(&s);
+                assert!(at(&s) == (200, 100) && !blank(&s));
+            }
         }
     }
 

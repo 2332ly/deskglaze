@@ -727,6 +727,28 @@ impl App {
     /// 提交输入时窗口可能正换在 pop 里，也可能不在
     fn draw_prefs_now(&mut self) { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.draw_pop() } else { self.draw_prefs() } }
 
+    /// 鼠标一秒能报上千次，每次都挪窗口只会让系统忙不过来：Windows 10 上每帧最多一次，漏掉的由定时器补上
+    pub fn win_drag_paced(&mut self, a: &Act) {
+        let pace = (1000 / self.hz.max(60)).saturating_sub(1).clamp(3, 15) as u128;
+        if let Some(p) = self.pop.as_mut().filter(|_| sys::win10()) {
+            if p.moved.is_some_and(|t| t.elapsed().as_millis() < pace) { return self.timer(crate::app::T_DRAG, 10); }
+            p.moved = Some(std::time::Instant::now());
+        }
+        self.win_drag(a);
+    }
+    /// 补上最后一次被略过的移动
+    pub fn win_drag_late(&mut self) {
+        self.untimer(crate::app::T_DRAG);
+        self.in_prefs(|a| if let Some((_, k)) = a.pop.as_ref().filter(|p| matches!(p.kind, Kind::Settings)).and_then(|p| p.drag.clone()) {
+            if matches!(k, Act::WinMove | Act::WinSize(_)) { a.win_drag(&k); }
+        });
+    }
+    /// 松手：停到鼠标最后的位置，恢复玻璃（随后由调用方重画）
+    pub fn win_drop(&mut self, a: &Act) {
+        self.untimer(crate::app::T_DRAG);
+        if self.pop.as_ref().is_some_and(|p| p.moved.is_some()) { self.win_drag(a); }
+        if let Some(p) = &mut self.pop { p.moved = None; p.surf.lift(false); }
+    }
     /// 拖标题栏移动，拖边和角调大小
     pub fn win_drag(&mut self, a: &Act) {
         let mut c = POINT::default();
@@ -744,6 +766,7 @@ impl App {
             if self.cfg.win == (w, h) { return; }
             self.cfg.win = (w, h);
             p.at = At::Free(at.0, at.1);
+            p.surf.lift(true);
             return self.draw_pop();
         }
         let (mut nx, mut ny) = (c.x - p.grab.0, c.y - p.grab.1);
@@ -755,9 +778,11 @@ impl App {
             p.zoom = false;
             p.grab.0 = ((p.grab.0 as f32 / p.surf.w as f32) * (small.0 + 2.0 * M) * s) as i32;
             (nx, ny) = (c.x - p.grab.0, c.y - p.grab.1);
-        } else { p.surf.shift(nx, ny); }
+        }
         p.at = At::Free((nx - o.0) as f32 / s + M, (ny - o.1) as f32 / s + M);
-        if back { self.draw_pop(); }
+        // 刚开始拖：先换成不带玻璃的样子
+        if p.surf.lift(true) || back { self.draw_pop(); }
+        if let Some(p) = self.pop.as_mut().filter(|_| !back) { p.surf.shift(nx, ny); }
     }
 
     pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
@@ -2734,6 +2759,8 @@ impl App {
         let Some((_, a)) = p.drag.take() else { return };
         let moved = std::mem::take(&mut p.base).w > 0.0;
         p.carry = None;
+        p.moved = None;
+        let land = p.surf.lift(false);
         unsafe { if GetCapture() == p.surf.hwnd { let _ = ReleaseCapture(); } }
         match a {
             Act::ModGrip(_) if moved => self.mod_apply(),
@@ -2742,6 +2769,8 @@ impl App {
             Act::WinSize(_) => { self.save_cfg(); }
             _ => {}
         }
+        // 拖到一半被打断：玻璃也要恢复
+        if land { self.draw_prefs_now(); }
     }
     fn load_prefs_plugins(&mut self) {
         // load 会覆盖插件的设置快照，先让运行中的插件收到 set。

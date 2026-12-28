@@ -262,6 +262,8 @@ pub struct Popup {
     pub query: String,
     pub month: i32,
     pub prefs_pressed: bool,
+    /// 上一次跟着鼠标挪动窗口的时间
+    pub moved: Option<std::time::Instant>,
     pub drag: Option<(R, Act)>,
     /// 插件的滑块：现在拖到哪；上次告诉插件的时间和值
     pub slid: Option<f32>, pub sent: Option<(std::time::Instant, String)>,
@@ -330,7 +332,7 @@ impl Popup {
             || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
     }
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     /// 打开、关闭动画还没走完（含级联子菜单）
     pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
@@ -1136,9 +1138,9 @@ impl App {
         let was = (p.surf.w, p.surf.h);
         let sw_dirty = if matches!(p.kind, Kind::Switcher) { self.switcher.dirty_rects.borrow_mut().take() } else { None };
         // 面板、菜单、设置都在原地淡入淡出；只有通知横幅从屏幕边上滑进来。
-        // 实时折射的玻璃也不滑：每滑一步玻璃都要跟着重画，实测掉帧多出一半
+        // 实时折射的玻璃也不滑：每滑一步玻璃都要跟着重画，实测掉帧多出一半。Windows 10 的亚克力同样挪不得
         let (ux, uy) = match p.at {
-            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.refracts() => (0.0, 0.0),
+            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.refracts() || p.surf.heavy() => (0.0, 0.0),
             At::Corner(1) => (0.0, -1.0),
             At::Corner(2) => (-1.0, 0.0),
             _ => (1.0, 0.0),
@@ -1812,7 +1814,7 @@ impl App {
             return;
         }
         if let Some((r, a)) = p.drag.clone() {
-            if matches!(a, Act::WinMove | Act::WinSize(_)) { return self.win_drag(&a); }
+            if matches!(a, Act::WinMove | Act::WinSize(_)) { return self.win_drag_paced(&a); }
             p.mouse = m;
             let v = ((m.0 - r.x - 13.0) / (r.w - 26.0)).clamp(0.0, 1.0);
             self.slide(&a, v);
@@ -2064,6 +2066,7 @@ impl App {
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
             if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
             if matches!(a, Act::Slide(_) | Act::PlugGrip(_)) { let c = self.cfg.clone(); self.apply(&c); return; }
+            if matches!(a, Act::WinMove | Act::WinSize(_)) { self.win_drop(&a); }
             if matches!(a, Act::WinSize(_)) { self.save_cfg(); }
             // 松手才告诉插件，拖的时候只在这边跟手
             if let Act::CtlSlide(id) = &a {

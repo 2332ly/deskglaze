@@ -76,6 +76,8 @@ pub const T_PANEL_IN: usize = 44;
 pub const T_SWITCH: usize = 45;
 /// Alt+Tab 首次按下后的延迟显示定时器（默认 180ms，可在设置中调整）
 pub const T_SWITCH_SHOW: usize = 46;
+/// 拖设置窗口时补上被略过的最后一次移动
+pub const T_DRAG: usize = 47;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
@@ -1852,6 +1854,7 @@ impl App {
             }
             Ev::Timer(T_FIT) => self.fit_views(),
             Ev::Timer(T_SPRING) => self.spring_go(),
+            Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
