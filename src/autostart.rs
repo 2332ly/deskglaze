@@ -180,13 +180,28 @@ fn task_on() -> bool {
     let f = || unsafe { folder()?.GetTask(&task_name(&sid()?))?.Enabled() };
     f().is_ok_and(|v: windows::Win32::Foundation::VARIANT_BOOL| v.as_bool())
 }
-/// 已启用着的自启动任务所指向的程序路径
+/// 已启用且登录触发器未禁用的自启动任务所指向的程序路径
 fn task_exe() -> Option<String> {
     unsafe {
         let task = folder().ok()?.GetTask(&task_name(&sid().ok()?)).ok()?;
         if !task.Enabled().ok()?.as_bool() { return None; }
-        command_from_xml(&task.Xml().ok()?.to_string())
+        let xml = task.Xml().ok()?.to_string();
+        if !logon_trigger_enabled(&xml) { return None; }
+        command_from_xml(&xml)
     }
+}
+/// 计划任务里存在且未禁用的登录触发器（XML 默认缺省 Enabled 为 true）
+fn logon_trigger_enabled(xml: &str) -> bool {
+    let mut rest = xml;
+    while let Some((_, tail)) = rest.split_once("<LogonTrigger") {
+        let Some((body, after)) = tail.split_once("</LogonTrigger>") else { break };
+        let disabled = body.split_once("<Enabled>")
+            .and_then(|(_, t)| t.split_once("</Enabled>"))
+            .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("false"));
+        if !disabled { return true; }
+        rest = after;
+    }
+    false
 }
 fn xml_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -269,6 +284,10 @@ mod tests {
         );
         assert_eq!(command_from_xml("<Exec><Command>  </Command></Exec>"), None);
         assert_eq!(command_from_xml("<Exec></Exec>"), None);
+        assert!(logon_trigger_enabled(&x));
+        assert!(logon_trigger_enabled("<Triggers><LogonTrigger><UserId>S-1</UserId></LogonTrigger></Triggers>"));
+        assert!(!logon_trigger_enabled("<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>"));
+        assert!(!logon_trigger_enabled("<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>"));
     }
     /// 真的登记再删掉，不碰注册表。会动到真实的自启动任务，已经有了就不测
     #[test]

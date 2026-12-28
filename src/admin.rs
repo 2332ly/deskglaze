@@ -133,8 +133,8 @@ fn elevate(arg: &str) -> bool {
         r.is_ok() && c == 0
     }
 }
-pub fn remove() {
-    if raised() { let _ = uninstall(); } else { elevate("--admin-uninstall"); }
+pub fn remove() -> bool {
+    if raised() { uninstall().is_some() } else { elevate("--admin-uninstall") }
 }
 /// 换成当前版本的助手。取消了也没关系，旧的还在
 pub fn update() { if elevate("--admin-install") { run_task(); } }

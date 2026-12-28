@@ -6,13 +6,14 @@
 //! - 卸载注册表键为 HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskGlaze_is1
 //! - UninstallDisplayName 固定为 DeskGlaze，版本由 DisplayVersion 承载
 use crate::config::log;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -59,9 +60,9 @@ fn set_sz(k: HKEY, name: PCWSTR, val: &str) -> bool {
     unsafe { RegSetValueExW(k, name, None, REG_SZ, Some(&bytes)) }.is_ok()
 }
 
-fn set_u32(k: HKEY, name: PCWSTR, val: u32) {
+fn set_u32(k: HKEY, name: PCWSTR, val: u32) -> bool {
     let bytes = val.to_le_bytes();
-    unsafe { let _ = RegSetValueExW(k, name, None, REG_DWORD, Some(&bytes)); }
+    unsafe { RegSetValueExW(k, name, None, REG_DWORD, Some(&bytes)) }.is_ok()
 }
 
 fn install_dir_of(hkey: HKEY, sub: PCWSTR) -> Option<String> {
@@ -82,14 +83,17 @@ fn sync_key(k: HKEY, exe: &Path, ver: &str) -> bool {
     let Some(loc) = install_dir_of(k, PCWSTR::null()) else { return false };
     let recorded = reg_sz(k, PCWSTR::null(), w!("DisplayVersion"));
     if !needs_sync(&loc, exe, recorded.as_deref(), ver) { return false; }
-    if !set_sz(k, w!("DisplayVersion"), ver) { return false; }
+    // 先写数字版本字段，全部成功后再提交 DisplayVersion，避免中途失败后不再重试
     if let Some((maj, min, _)) = crate::update::ver(ver) {
-        set_u32(k, w!("MajorVersion"), maj);
-        set_u32(k, w!("MinorVersion"), min);
-        set_u32(k, w!("VersionMajor"), maj);
-        set_u32(k, w!("VersionMinor"), min);
+        if !set_u32(k, w!("MajorVersion"), maj)
+            || !set_u32(k, w!("MinorVersion"), min)
+            || !set_u32(k, w!("VersionMajor"), maj)
+            || !set_u32(k, w!("VersionMinor"), min)
+        {
+            return false;
+        }
     }
-    true
+    set_sz(k, w!("DisplayVersion"), ver)
 }
 
 /// 在线更新后启动时，把安装版登记的 DisplayVersion 同步成当前版本。
@@ -129,14 +133,39 @@ fn main_windows() -> Vec<(HWND, u32)> {
     v
 }
 
-fn push_target(targets: &mut Vec<String>, exe: &Path) {
-    for p in [exe.to_path_buf(), crate::update::side(exe, "old")] {
-        let n = norm_path(&p.to_string_lossy());
-        if !n.is_empty() && !targets.contains(&n) { targets.push(n); }
+/// 只有与当前程序同路径，或文件名明确属于 DeskGlaze / Perfree Dock 的进程，才纳入目标扫描与强杀范围
+fn is_known_exe(p: &Path, me: Option<&Path>) -> bool {
+    if me.is_some_and(|m| same_path(&p.to_string_lossy(), &m.to_string_lossy())) {
+        return true;
     }
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe")
+        && (lower.starts_with("deskglaze") || lower.starts_with("perfreedock") || lower.starts_with("perfree-dock"))
 }
 
-fn pids_of_exes(targets: &[String]) -> Vec<u32> {
+fn session_of(pid: u32) -> Option<u32> {
+    let mut sid = 0u32;
+    unsafe { ProcessIdToSessionId(pid, &mut sid) }.ok().map(|_| sid)
+}
+
+fn image_of_handle(h: HANDLE) -> Option<PathBuf> {
+    let (mut b, mut n) = ([0u16; 1024], 1024);
+    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n) }
+        .ok()
+        .map(|_| PathBuf::from(String::from_utf16_lossy(&b[..n as usize])))
+}
+
+fn push_target(targets: &mut Vec<String>, exe: &Path, include_update_old: bool) {
+    let push = |targets: &mut Vec<String>, p: &Path| {
+        let n = norm_path(&p.to_string_lossy());
+        if !n.is_empty() && !targets.contains(&n) { targets.push(n); }
+    };
+    push(targets, exe);
+    if include_update_old { push(targets, &crate::update::side(exe, "old")); }
+}
+
+fn pids_of_exes(targets: &[String], session: Option<u32>) -> Vec<u32> {
     if targets.is_empty() { return vec![]; }
     let me = std::process::id();
     let mut pids = vec![0u32; 1024];
@@ -153,6 +182,7 @@ fn pids_of_exes(targets: &[String]) -> Vec<u32> {
     }
     pids.into_iter()
         .filter(|&pid| pid != 0 && pid != me)
+        .filter(|&pid| session.is_none_or(|s| session_of(pid) == Some(s)))
         .filter(|&pid| crate::update::image(pid).is_some_and(|p| targets.contains(&norm_path(&p.to_string_lossy()))))
         .collect()
 }
@@ -164,22 +194,33 @@ fn mutex_free(name: PCWSTR) -> bool {
     }
 }
 
-fn wait_pids(pids: &[u32], timeout: Duration, force_kill: bool) {
+fn wait_pids(pids: &[u32], timeout: Duration, kill_targets: Option<&[String]>) {
     let me = std::process::id();
     let deadline = Instant::now() + timeout;
     for &pid in pids {
         if pid == 0 || pid == me { continue; }
         let ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
         unsafe {
-            let mut can_kill = force_kill;
-            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid).or_else(|_| {
-                can_kill = false;
-                OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
-            });
+            let mut can_kill = kill_targets.is_some();
+            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .or_else(|_| {
+                    can_kill = false;
+                    OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                })
+                .or_else(|_| {
+                    can_kill = false;
+                    OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+                });
             let Ok(h) = h else { continue };
             if WaitForSingleObject(h, ms) == WAIT_TIMEOUT && can_kill {
-                let _ = TerminateProcess(h, 1);
-                WaitForSingleObject(h, 3000);
+                // 强杀前用已打开的句柄再次核对映像路径，杜绝 PID 复用或误杀无关进程
+                let matched = kill_targets.is_some_and(|t| {
+                    image_of_handle(h).is_some_and(|p| t.contains(&norm_path(&p.to_string_lossy())))
+                });
+                if matched {
+                    let _ = TerminateProcess(h, 1);
+                    WaitForSingleObject(h, 3000);
+                }
             }
             let _ = CloseHandle(h);
         }
@@ -188,41 +229,71 @@ fn wait_pids(pids: &[u32], timeout: Duration, force_kill: bool) {
 
 /// 请正在运行的 DeskGlaze（含旧版 Perfree Dock）退出，等到主进程、守护进程和子进程全部结束，
 /// 再兜底还原任务栏、窗口特效、系统横幅和桌面图标。
-pub fn stop_and_restore() {
+/// cross_session：卸载时覆盖所有会话以释放文件锁；手动恢复时仅限当前登录会话。
+pub fn stop_and_restore(cross_session: bool, include_update_old: bool) {
+    let me = std::env::current_exe().ok();
+    let session = if cross_session { None } else { session_of(std::process::id()) };
     let mut targets = vec![];
-    if let Ok(me) = std::env::current_exe() { push_target(&mut targets, &me); }
+    if let Some(me) = &me { push_target(&mut targets, me, include_update_old); }
+
+    let valid_main = |pid: u32| -> Option<Option<PathBuf>> {
+        if let Some(s) = session { if session_of(pid) != Some(s) { return None; } }
+        match crate::update::image(pid) {
+            Some(p) if is_known_exe(&p, me.as_deref()) => Some(Some(p)),
+            Some(_) => None,
+            None => Some(None),
+        }
+    };
 
     let mut closed = vec![];
     let mut main_pids = vec![];
     for (h, pid) in main_windows() {
-        if let Some(p) = crate::update::image(pid) { push_target(&mut targets, &p); }
-        if !main_pids.contains(&pid) { main_pids.push(pid); }
+        let Some(verified) = valid_main(pid) else { continue };
+        if let Some(p) = verified {
+            push_target(&mut targets, &p, include_update_old);
+            if !main_pids.contains(&pid) { main_pids.push(pid); }
+        }
         if !closed.contains(&(h.0 as isize)) {
             closed.push(h.0 as isize);
             unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
         }
     }
-    wait_pids(&main_pids, Duration::from_secs(15), true);
+    wait_pids(&main_pids, Duration::from_secs(15), Some(&targets));
 
     // 等守护进程、插件宿主等子进程自然收尾并释放 exe 文件锁；若中途又拉起主窗口，一并请它退出
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let extra = main_windows();
-        for &(h, pid) in &extra {
-            if let Some(p) = crate::update::image(pid) { push_target(&mut targets, &p); }
+        let mut extra = vec![];
+        for (h, pid) in main_windows() {
+            let Some(verified) = valid_main(pid) else { continue };
+            if let Some(p) = verified { push_target(&mut targets, &p, include_update_old); }
             if !closed.contains(&(h.0 as isize)) {
                 closed.push(h.0 as isize);
                 unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
             }
+            extra.push(pid);
         }
-        let rest = pids_of_exes(&targets);
+        let rest = pids_of_exes(&targets, session);
         if extra.is_empty() && rest.is_empty() && mutex_free(MUTEX_CUR) && mutex_free(MUTEX_OLD) {
             break;
         }
         if Instant::now() >= deadline {
             let mut kill = rest;
-            for &(_, pid) in &extra { if !kill.contains(&pid) { kill.push(pid); } }
-            wait_pids(&kill, Duration::ZERO, true);
+            for pid in extra { if !kill.contains(&pid) { kill.push(pid); } }
+            wait_pids(&kill, Duration::ZERO, Some(&targets));
+            // 强杀后复查最多两轮，清理更新看护等在结束瞬间拉起的新残留
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(150));
+                let again = pids_of_exes(&targets, session);
+                if again.is_empty() { break; }
+                for (h, pid) in main_windows() {
+                    if valid_main(pid).is_some() && !closed.contains(&(h.0 as isize)) {
+                        closed.push(h.0 as isize);
+                        unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                    }
+                }
+                wait_pids(&again, Duration::from_millis(500), Some(&targets));
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -238,19 +309,21 @@ pub fn stop_and_restore() {
     crate::desk::restore();
 }
 
-/// 供 --restore / 恢复脚本调用：关闭运行中的实例并还原桌面
+/// 供 --restore / 恢复脚本调用：关闭当前会话运行中的实例并还原桌面
 pub fn restore() {
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    stop_and_restore();
+    stop_and_restore(false, false);
     if com { unsafe { CoUninitialize(); } }
 }
 
 /// 供安装包卸载阶段调用：彻底退出并还原桌面、清理自启动、按需卸载管理员助手
 pub fn uninstall() {
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    stop_and_restore();
+    stop_and_restore(true, true);
     crate::autostart::clear_all();
-    if crate::admin::needs_uninstall() { crate::admin::remove(); }
+    if crate::admin::needs_uninstall() && !crate::admin::remove() {
+        log("卸载管理员助手未完成：可能被取消或失败");
+    }
     if com { unsafe { CoUninitialize(); } }
 }
 
@@ -271,6 +344,19 @@ mod tests {
         assert!(!same_path("", ""));
         assert!(!same_path("   ", "   "));
         assert!(!same_path(r"\\\", r"\\\"));
+    }
+
+    #[test]
+    fn known_exe_rejects_unrelated_binaries() {
+        let me = Path::new(r"D:\Tools\my-dock.exe");
+        assert!(is_known_exe(Path::new(r"C:\Users\Alice\AppData\Local\Programs\DeskGlaze\deskglaze.exe"), Some(me)));
+        assert!(is_known_exe(Path::new(r"D:\Portable\DeskGlaze\deskglaze.update-old.exe"), Some(me)));
+        assert!(is_known_exe(Path::new(r"D:\Old\PerfreeDock.exe"), None));
+        assert!(is_known_exe(Path::new(r"D:\Old\perfree-dock.exe"), None));
+        assert!(is_known_exe(Path::new(r"d:/tools/my-dock.exe"), Some(me)));
+        assert!(!is_known_exe(Path::new(r"C:\Windows\System32\notepad.exe"), Some(me)));
+        assert!(!is_known_exe(Path::new(r"C:\Program Files\Office\EXCEL.EXE"), Some(me)));
+        assert!(!is_known_exe(Path::new(r"D:\deskglaze.txt"), None));
     }
 
     #[test]
