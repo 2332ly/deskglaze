@@ -30,8 +30,8 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 ## Getting started
 
-1. On **Windows 11 or Windows 10 22H2**, download the archive from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). Choose the file ending in `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
-2. **Extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable. By default, DeskGlaze hides the Windows taskbar and shows the top bar and Dock.
+1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
+2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable. By default, DeskGlaze hides the Windows taskbar and shows the top bar and Dock.
 3. Windows may ask to install the admin helper on first launch. This lets DeskGlaze control elevated windows. You can decline and enable it later under **Settings → System → General**.
 
 | Task | How |
@@ -42,7 +42,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
 | **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
 
-> This guide and the previews follow `main`. [v0.2.5](https://github.com/perfree/deskglaze/releases/tag/v0.2.5) has 12 layouts. The 13th layout (Windows taskbar), the window switcher and WebDAV backups were added after that release.
+> This guide and the previews follow `main`. The Windows taskbar layout, the window switcher and WebDAV backups need [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) or later.
 
 ## Settings
 
