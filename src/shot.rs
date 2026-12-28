@@ -439,6 +439,12 @@ pub fn run() {
             "barw" => for t in ["↓0K/s  ↑0K/s", "↓9K/s  ↑1K/s", "↓120K/s  ↑35K/s", "↓88.8M/s  ↑12.5M/s"] {
                 with(|a| { for p in a.plugins.list.iter_mut().filter(|p| p.on && !p.wide.is_empty()) { p.bar.text = t.into(); } a.draw_bar(); say(format!("{t}: {:?}", a.plugins.list.iter().enumerate().filter(|p| p.1.on && !p.1.wide.is_empty()).map(|(i, _)| a.bar.rect(&bar::Hit::Plug(i)).w).collect::<Vec<_>>())); });
             },
+            // 左上角标志：左键、右键、再右键（收起）、右键，每一步开着的菜单
+            "winx" => for b in [0, 1, 1, 1] {
+                with(|a| { let r = a.bar.rect(&bar::Hit::Logo); a.bar_click(b, ((r.x + 4.0) * a.scale) as i32, 10); });
+                pump(300);
+                with(|a| say(format!("winx 按键={b} 菜单={:?}", a.pop.as_ref().map(|p| if let popup::Kind::Menu(v) = &p.kind { v.len() } else { 0 }))));
+            },
             "usermenu" => { with(|a| { let r = a.bar.rect(&bar::Hit::User); a.bar_click(0, ((r.x + 4.0) * a.scale) as i32, 10); }); pump(300); }
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }

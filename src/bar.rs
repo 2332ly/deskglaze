@@ -939,7 +939,7 @@ impl App {
             if let (Hit::Win(w), 2, 1) = (&h, btn, self.cfg.middle) { return self.win_close(*w); }
             return match btn { 1 => { let m = match &h { Hit::Win(w) => self.item_menu(self.dock.items[i].of(*w)), _ => self.dock_menu(i) }; self.open(Kind::Menu(m), At::Mid(r.x + r.w / 2.0)) } 2 => self.dock_middle(i), _ => self.dock_click(i) };
         }
-        if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
+        if btn == 1 && h == Hit::Start { return self.logo_menu(true, r.x); }
         if btn == 1 && h == Hit::Clock { return self.open_notes(); }
         if btn == 1 && h == Hit::More {
             let mut m = vec![mi(t!("bar.tray.drag"), Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
@@ -955,7 +955,7 @@ impl App {
         }
         match h {
             Hit::Start => { let at = self.start_at(); self.toggle(Kind::Apps, at) }
-            Hit::Logo => self.toggle(Kind::Menu(self.system_menu()), At::Below(r.x)),
+            Hit::Logo => self.logo_menu(btn == 1, r.x),
             Hit::User => self.toggle(Kind::Menu(self.user_menu()), At::Below(r.x)),
             Hit::App => self.toggle(Kind::Menu(self.app_menu()), At::Below(r.x)),
             Hit::Edit => self.toggle(Kind::Menu(edit_menu()), At::Below(r.x)),

@@ -488,13 +488,28 @@ fn with_hibernate(mut v: Vec<Mi>, can: bool) -> Vec<Mi> {
     v
 }
 
+/// 和系统开始按钮的右键菜单（Win+X）一样的内容
+fn winx_menu(can_hibernate: bool) -> Vec<Mi> {
+    let ask = |t: &str, q: &str, a: &'static str| mi(t, Act::Confirm(q.into(), Box::new(Act::Shut(a))));
+    with_hibernate(vec![
+        mi(t!("winx.apps"), l("ms-settings:appsfeatures")), mi(t!("winx.power"), l("ms-settings:powersleep")), mi(t!("winx.events"), l("eventvwr.msc")), mi(t!("winx.system"), l("ms-settings:about")),
+        mi(t!("winx.devices"), l("devmgmt.msc")), mi(t!("winx.network"), l("ms-settings:network")), mi(t!("winx.disks"), l("diskmgmt.msc")), mi(t!("winx.computer"), l("compmgmt.msc")),
+        mi(t!("menu.terminal"), l(tasks::terminal())), mi(t!("menu.terminal.admin"), l(&format!("runas:{}", tasks::terminal()))), sep(),
+        mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("winx.settings"), l("ms-settings:")).hint("Win+I"), mi(t!("winx.explorer"), l("explorer.exe")).hint("Win+E"),
+        mi(t!("winx.search"), Act::Keys(vec![VK_LWIN, VK_S])).hint("Win+S"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), sep(),
+        ask(t!("menu.signout"), t!("ask.signout"), "/l"), mi(t!("menu.sleep"), Act::Sleep), ask(t!("menu.shutdown"), t!("ask.shutdown"), "/s"), ask(t!("menu.restart"), t!("ask.restart"), "/r"), sep(),
+        mi(t!("winx.desktop"), l(":desktop")).hint("Win+D"),
+    ], can_hibernate)
+}
+
 fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.into() } }
 
 impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         with_hibernate(vec![
             mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
-            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())), sep(),
+            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())),
+            mi(t!("menu.terminal.admin"), l(&format!("runas:{}", tasks::terminal()))), sep(),
             mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
             mi(t!("menu.quit"), Act::Quit),
@@ -506,6 +521,13 @@ impl App {
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
             mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))),
         ], sys::can_hibernate())
+    }
+    /// 左上角标志、开始按钮的菜单：左键是系统菜单，右键是 Win+X 菜单。
+    /// 两个菜单在同一个位置，已经开着另一个时直接换过去，不能当成同一个收起来
+    pub fn logo_menu(&mut self, right: bool, x: f32) {
+        let (m, at) = (if right { winx_menu(sys::can_hibernate()) } else { self.system_menu() }, At::Below(x));
+        let other = matches!(&self.pop, Some(Popup { kind: Kind::Menu(v), at: a, .. }) if *a == at && v.first().map(|i| &i.text) != m.first().map(|i| &i.text));
+        if other { self.open(Kind::Menu(m), at) } else { self.toggle(Kind::Menu(m), at) }
     }
     pub fn app_menu(&self) -> Vec<Mi> {
         let Some(w) = self.active() else { return vec![mi(t!("menu.explorer"), l("explorer.exe")), mi(t!("menu.display"), l("ms-settings:display")), mi(t!("menu.personalize"), l("ms-settings:personalization"))] };
@@ -3695,6 +3717,18 @@ fn _i(_: Instant) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn winx_tools_exist() {
+        let v = super::winx_menu(true);
+        let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let tools: Vec<_> = v.iter().filter_map(|m| if let super::Act::Launch(t, _) = &m.act { t.ends_with(".msc").then_some(t) } else { None }).collect();
+        assert_eq!(tools.len(), 4);
+        for t in tools { assert!(dir.join(t).exists(), "{t}"); }
+        // 睡眠后面跟着休眠；关机、重启、注销都要先确认
+        assert!(v.windows(2).any(|w| matches!((&w[0].act, &w[1].act), (super::Act::Sleep, super::Act::Hibernate))));
+        assert!(!v.iter().any(|m| matches!(m.act, super::Act::Shut(_))));
+        assert_eq!(v.iter().filter(|m| matches!(m.act, super::Act::Confirm(..))).count(), 3);
+    }
     #[test]
     fn wifi_label_fits() {
         let fits = |s: &str| s.chars().count() <= 4;
