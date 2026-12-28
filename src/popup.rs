@@ -57,7 +57,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
     Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), PickIcon(String), ClearIcon(String), Reload,
@@ -135,6 +135,7 @@ const PREV_OUT: f32 = 5.0;
 const PREV_GAP: f32 = 4.0;
 const PREV_PAD: f32 = 4.0;
 const PREV_HEAD: f32 = 24.0;
+const PREV_MEDIA: f32 = 48.0;
 const PREV_TH: f32 = 124.0;
 const PREV_TW_MIN: f32 = 132.0;
 const PREV_TW_MAX: f32 = 224.0;
@@ -150,6 +151,17 @@ pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
         }
         None => (184.0, 112.0),
     }
+}
+
+/// 当前媒体会话是否属于这个窗口所在的应用（桌面应用比 exe 名，打包应用比 AUMID）
+pub(crate) fn media_win_matches(app: &str, exe: &str, aumid: &str) -> bool {
+    if crate::island::same_app(app, exe, aumid) { return true; }
+    let a = app.to_lowercase();
+    let a = a.rsplit(['\\', '/']).next().unwrap_or(&a);
+    let a = a.strip_suffix(".exe").unwrap_or(a);
+    let e = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+    let e = e.strip_suffix(".exe").unwrap_or(&e);
+    !a.is_empty() && a == e
 }
 
 /// DWM 缩略图源尺寸是否有效；最小化窗口有时只剩极小标题栏占位，此时退回「已最小化」提示
@@ -583,6 +595,11 @@ impl App {
         self.open(k, at);
     }
 
+    /// 所有屏幕里是否还有预览弹窗开着：媒体监听需求以它为准，跨屏切换或横幅失败都不会误停
+    fn any_preview_open(&mut self) -> bool {
+        self.home(|a| matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) || a.rest.iter().any(|v| matches!(v.pop, Some(Popup { kind: Kind::Preview(_), .. }))))
+    }
+
     pub fn open(&mut self, kind: Kind, at: At) {
         self.pop_from.clear();
         self.pop_fx();
@@ -601,7 +618,7 @@ impl App {
             self.pop = None;
             self.sub = None;
         }
-        if matches!(&kind, Kind::Menu(v) if v.is_empty()) { return; }
+        if matches!(&kind, Kind::Menu(v) if v.is_empty()) { crate::media::want_preview(self.any_preview_open(), self.ctl); return; }
         let passive = matches!(kind, Kind::Preview(_) | Kind::Toast(_));
         if matches!(kind, Kind::Apps) {
             self.apps_as = self.apps_next.take();
@@ -610,7 +627,7 @@ impl App {
             self.used = crate::launcher::used();
         }
         let quiet = kind.quiet();
-        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { return };
+        let Ok(surf) = Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
         let h = surf.hwnd;
         // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
         if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
@@ -622,6 +639,7 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
+        crate::media::want_preview(self.any_preview_open(), self.ctl);
         self.draw_pop();
         if quiet { crate::quiet::watch(true, self.ctl); }
         else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
@@ -637,6 +655,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        crate::media::want_preview(self.any_preview_open(), self.ctl);
         if p.kind.quiet() { crate::quiet::watch(false, self.ctl); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
@@ -1238,7 +1257,9 @@ impl App {
                     cards.push((w, src, aspect, tw, th));
                 }
                 let row_th = if cards.is_empty() { 112.0 } else { cards.iter().map(|c| c.4).fold(PREV_TH_MIN, f32::max) };
-                let ch = PREV_HEAD + row_th + PREV_PAD;
+                let row_media: Vec<Option<bool>> = cards.iter().map(|c| crate::media::for_win(&c.0.exe, &c.0.aumid)).collect();
+                let has_media = row_media.iter().any(Option::is_some);
+                let ch = PREV_HEAD + row_th + PREV_PAD + if has_media { PREV_MEDIA } else { 0.0 };
                 let liquid = self.pop_look(&p.kind).0 == crate::config::LIQUID;
                 let (rad_card, rad_img) = if liquid { (9.0, 6.0) } else { (7.0, 5.0) };
                 let edge = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0, 0.10) };
@@ -1313,6 +1334,18 @@ impl App {
                             };
                             draw_fallback(slot);
                             thumbs.push((w.hwnd, t, true));
+                        }
+                    }
+                    if let Some(playing) = row_media.get(k).copied().flatten() {
+                        // 放在 DWM 缩略图区域之外，否则会被实时画面盖住；按钮上下边距同为 10px（外加卡片底部固定的 PREV_PAD）
+                        let bar = R::new(r.x, t.y + row_th, cw, PREV_MEDIA);
+                        hits.push((bar, Act::None));
+                        for (i, glyph) in [0xE892, if playing { 0xE769 } else { 0xE768 }, 0xE893].into_iter().enumerate() {
+                            let b = R::new(r.x + (cw - 116.0) / 2.0 + i as f32 * 42.0, t.y + row_th + 10.0, 32.0, 32.0);
+                            let bg = if b.has(mx, my) { if g.dark { rgba(0xFFFFFF, 0.22) } else { rgba(0x000000, 0.15) } } else { g.track() };
+                            g.fill(b, g.soft(8.0), bg);
+                            g.glyph(glyph, b, 15.0, fg);
+                            hits.push((b, Act::PreviewMedia(w.hwnd, i as u8)));
                         }
                     }
                     x += cw;
@@ -2305,6 +2338,11 @@ impl App {
             Act::Dark => { sys::set_dark(!sys::dark()); return; }
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }
+            Act::PreviewMedia(h, c) => {
+                let (h, c) = (*h, *c);
+                if let Some(w) = self.wins.iter().find(|w| w.hwnd == h) { let (exe, aumid) = (w.exe.clone(), w.aumid.clone()); self.bg(move || crate::media::win_cmd(&exe, &aumid, c)); }
+                return;
+            }
             Act::NoteDel(i) if !matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { notify::send(notify::Cmd::Remove(*i)); return; }
             Act::NoteDelMany(v) if !matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { notify::send(notify::Cmd::RemoveMany(v.clone())); return; }
             Act::NoteGroup(k) => { if !self.note_open.remove(k) { self.note_open.insert(k.clone()); } return self.draw_pop(); }
@@ -3386,6 +3424,16 @@ mod tests {
         assert!(!valid_thumb_size(160, 28, true));
         assert!(!valid_thumb_size(0, 0, false));
         assert!(valid_thumb_size(160, 28, false));
+    }
+    #[test]
+    fn preview_media_buttons_match_only_the_playing_app() {
+        assert!(media_win_matches("cloudmusic.exe", r"C:\Apps\cloudmusic.exe", ""));
+        assert!(media_win_matches("C:\\Apps\\QQMusic.exe", r"C:\Apps\QQMusic.exe", ""));
+        assert!(media_win_matches("Chrome", r"C:\Apps\chrome.exe", ""));
+        assert!(media_win_matches("Spotify", r"C:\Apps\Spotify.exe", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        assert!(!media_win_matches("cloudmusic.exe", r"C:\Apps\msedge.exe", ""));
+        assert!(!media_win_matches("Music.exe", r"C:\Apps\cloudmusic.exe", ""));
+        assert!(!media_win_matches("", r"C:\Apps\cloudmusic.exe", ""));
     }
     #[test]
     fn menu_cascade_side_and_flip() {
