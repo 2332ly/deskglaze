@@ -1342,6 +1342,7 @@ impl App {
             r.flip(t!("set.bounce"), "bounce");
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
             r.flip(t!("set.click_min"), "click_min");
+            if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
             r.flip(t!("set.wheel"), "wheel");
             r.pick(t!("set.middle"), "middle", &[t!("set.middle.new"), t!("set.middle.close"), t!("set.none")]);
             return;
