@@ -904,6 +904,12 @@ pub fn target_for(key: &str) -> Option<(isize, u32)> {
         .find(|i| active(i) && i.cbmsg != 0 && matches_key(key, &i.exe, &i.aumid))
         .map(|i| (i.hwnd, i.uid))
 }
+/// 同上，只要这一份自己的图标
+pub fn target_of(who: &Who) -> Option<(isize, u32)> {
+    ICONS.lock().unwrap().iter()
+        .find(|i| active(i) && i.cbmsg != 0 && i.seat.pid == who.pid && i.exe.eq_ignore_ascii_case(&who.exe))
+        .map(|i| (i.hwnd, i.uid))
+}
 /// 从后台/通知回退路径单击唤醒指定托盘图标（左键按下 + 抬起）
 pub fn wake(hwnd: isize, uid: u32) -> bool {
     let icon = ICONS.lock().unwrap().iter().find(|i| i.hwnd == hwnd && i.uid == uid && i.cbmsg != 0).cloned();
@@ -1204,7 +1210,13 @@ fn sit(l: &mut Vec<Icon>, mut x: Icon, kept: &mut Vec<Kept>, now: Instant) -> us
 /// 这个程序是不是有几个图标
 pub fn twin(i: &Icon, all: &[Icon]) -> bool { let k = i.key(); all.iter().filter(|x| crate::bar::shown(x) && x.key() == k).count() > 1 }
 /// 显示用的名字；同一程序有几个图标时带上编号，好分清是哪一个
-pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { format!("{}（{}）", i.name(), i.seat.n) } else { i.name() } }
+pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { numbered(&i.name(), i.seat.n) } else { i.name() } }
+pub fn numbered(name: &str, n: u8) -> String { format!("{name}（{n}）") }
+/// 去掉名字后面的编号
+pub fn bare(name: &str) -> &str {
+    let cut = name.strip_suffix('）').and_then(|s| s.rsplit_once('（')).filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    cut.map_or(name, |(s, _)| s)
+}
 
 impl Icon {
     /// 应用给了一张图
@@ -1244,8 +1256,31 @@ pub fn pick(promoted: &[bool], max: usize) -> (Vec<usize>, bool) {
 /// 顶栏在屏幕上的位置和贴着的边，应用问「任务栏在哪」时用它回答；没有顶栏时为空
 pub static BAR: Mutex<Option<(RECT, u32)>> = Mutex::new(None);
 
+/// 提醒是谁发的。同一个程序可能开着几份（如两个微信），光看程序路径分不清是哪一个
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who { pub exe: String, /** 图标或窗口所在的进程；0 是不知道，或者不管哪一份 */ pub pid: u32 }
+impl Who {
+    /// 这个窗口是谁的
+    pub fn win(exe: &str, hwnd: isize) -> Who { Who { exe: exe.into(), pid: crate::taskbar::pid_of(HWND(hwnd as _)) } }
+    /// 是不是同一份。两边都有自己的图标、又不在同一个进程，才是两份；其余的分不清，当成同一份：
+    /// 有的程序窗口和图标不在同一个进程里
+    pub fn same(&self, exe: &str, pid: u32) -> bool {
+        if !self.exe.eq_ignore_ascii_case(exe) { return false; }
+        if self.pid == pid { return true; }
+        let l = ICONS.lock().unwrap();
+        let has = |p: u32| p != 0 && l.iter().any(|i| i.seat.pid == p && i.exe.eq_ignore_ascii_case(exe));
+        !has(self.pid) || !has(pid)
+    }
+    /// 开着几份时，这一份在托盘里的名字，带着编号。只有一份、或者认不出是哪一份的没有
+    pub fn label(&self) -> Option<String> {
+        let l = ICONS.lock().unwrap();
+        let all = || l.iter().filter(|i| i.seat.pid != 0 && i.exe.eq_ignore_ascii_case(&self.exe));
+        let me = all().find(|i| i.seat.pid == self.pid)?;
+        all().any(|i| i.seat.pid != self.pid).then(|| numbered(&me.name(), me.seat.n))
+    }
+}
 /// 图标开始闪烁的程序，由界面线程取走
-pub static ALERT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub static ALERT: Mutex<Vec<Who>> = Mutex::new(Vec::new());
 /// 又「灭」了一次。短时间内连着两次才算闪烁，一轮闪烁只报一次
 fn blink(b: &mut Option<(Instant, u32)>, now: Instant) -> bool {
     let n = match *b { Some((t, n)) if now.duration_since(t) < Duration::from_secs(3) => n + 1, _ => 1 };
@@ -1291,7 +1326,12 @@ fn record(d: &TrayData) -> bool {
                 sit(&mut l, new, &mut KEPT.lock().unwrap(), Instant::now())
             });
             let i = &mut l[k];
-            i.hwnd = hwnd;
+            // 按 GUID 认的图标，程序重启后窗口和进程都换了，图标还是这一个
+            if i.hwnd != hwnd {
+                let pid = crate::taskbar::pid_of(HWND(hwnd as _));
+                (i.hwnd, i.seat.pid, i.seat.start) = (hwnd, pid, crate::tasks::start_of(pid));
+                SEATED.store(true, Ordering::Relaxed);
+            }
             let lit = !i.hidden && !i.blank;
             if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
             if n.flags & 2 != 0 {
@@ -1305,7 +1345,7 @@ fn record(d: &TrayData) -> bool {
             }
             if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
             if n.flags & 8 != 0 && n.state_mask & 1 != 0 { i.hidden = n.state & 1 != 0; }
-            if lit && i.rev != 0 && (i.hidden || i.blank) && blink(&mut i.blink, Instant::now()) { ALERT.lock().unwrap().push(i.exe.clone()); }
+            if lit && i.rev != 0 && (i.hidden || i.blank) && blink(&mut i.blink, Instant::now()) { ALERT.lock().unwrap().push(Who { exe: i.exe.clone(), pid: i.seat.pid }); }
         }
         2 => l.retain(|i| !same(i)),
         4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
@@ -1322,9 +1362,15 @@ fn record(d: &TrayData) -> bool {
 
 /// 自检用：替某个窗口登记图标，和真的收到它的消息一样处理
 #[cfg(feature = "shot")]
-pub fn enlist(hwnd: isize, tip: &str) {
+pub fn enlist(hwnd: isize, tip: &str) { pretend(0, hwnd, tip, true); }
+/// 自检用：登记过的图标闪几下，像来了消息
+#[cfg(feature = "shot")]
+pub fn ring(hwnd: isize, tip: &str) { for lit in [false, true, false, true] { pretend(1, hwnd, tip, lit); } }
+#[cfg(feature = "shot")]
+fn pretend(msg: u32, hwnd: isize, tip: &str, lit: bool) {
     let mut d: TrayData = unsafe { std::mem::zeroed() };
-    (d.nid.hwnd, d.nid.flags, d.nid.hicon) = (hwnd as u32, 2 | 4, unsafe { LoadIconW(None, IDI_APPLICATION) }.map_or(0, |i| i.0 as isize as u32));
+    (d.msg, d.nid.hwnd, d.nid.flags, d.nid.cbmsg) = (msg, hwnd as u32, 1 | 2 | 4, WM_APP + 1);
+    if lit { d.nid.hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.map_or(0, |i| i.0 as isize as u32); }
     for (a, b) in d.nid.tip.iter_mut().zip(tip.encode_utf16()) { *a = b; }
     record(&d);
 }
@@ -1891,10 +1937,10 @@ fn tell(i: &Icon, v: &[u32], x: i32, y: i32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     /// 用到全局图标表的测试不能同时跑
-    static ONE: Mutex<()> = Mutex::new(());
+    pub static ONE: Mutex<()> = Mutex::new(());
     #[test]
     fn gate() {
         let (t, s) = (Instant::now(), Duration::from_secs(1));
@@ -1956,7 +2002,8 @@ mod tests {
         let b = send(0);
         assert!(b.0 && b.1 > a.1 && ALERT.lock().unwrap().is_empty());
         assert!(!send(on).0 && send(0).0);
-        assert_eq!(ALERT.lock().unwrap().len(), 1);
+        // 要说得出是哪个进程的：开着两个微信时，光知道程序分不清
+        assert_eq!(ALERT.lock().unwrap().iter().map(|w| w.pid).collect::<Vec<_>>(), [crate::taskbar::pid_of(HWND(hw as _))]);
         // 继续闪不重复报
         send(on); send(0);
         assert_eq!(ALERT.lock().unwrap().len(), 1);
@@ -2228,6 +2275,47 @@ mod tests {
         // 第二个退出后再改第一个，改的仍是它自己的那条
         l.pop();
         assert_eq!(c.tray_key(&l[0], &l), "weixin.exe:1");
+    }
+    #[test]
+    fn which_copy() {
+        let _one = ONE.lock().unwrap();
+        let (hw, exe) = (unsafe { GetDesktopWindow() }.0 as isize, wx(0, 0).exe);
+        let who = |pid| Who { exe: exe.clone(), pid };
+        // 图标都借桌面窗口登记，点得到；30 号没说过点击发给谁
+        let open = |v: &[u32]| {
+            let (mut l, mut k) = (vec![], vec![]);
+            for &p in v { sit(&mut l, Icon { hwnd: hw, uid: p, cbmsg: if p == 30 { 0 } else { 5 }, ..wx(p, p as u64) }, &mut k, Instant::now()); }
+            *ICONS.lock().unwrap() = l;
+        };
+        // 只开着一个：不用分，窗口在别的进程里的也算它的
+        open(&[10]);
+        assert!(who(10).same(&exe, 11) && who(10).label().is_none());
+        open(&[10, 20, 30]);
+        assert!(!who(10).same(&exe, 20) && who(10).same(&exe.to_lowercase(), 10) && !who(10).same("D:\\qq.exe", 10));
+        assert_eq!([10, 20, 30].map(|p| who(p).label().unwrap()), ["微信（1）", "微信（2）", "微信（3）"]);
+        // 认不出是哪一份的，按整个程序算
+        for p in [0, 40] { assert!(who(p).same(&exe, 20) && who(20).same(&exe, p) && who(p).label().is_none(), "{p}"); }
+        // 按程序找到的总是第一个，要指名才找得到后面的
+        assert_eq!(target_for(&exe), Some((hw, 10)));
+        assert_eq!([10, 20, 30, 40].map(|p| target_of(&who(p)).map(|t| t.1)), [Some(10), Some(20), None, None]);
+        ICONS.lock().unwrap().clear();
+        assert_eq!(["微信（2）", "微信", "工具（测试版）", "（）", "甲（1）（12）"].map(bare), ["微信", "微信", "工具（测试版）", "（）", "甲（1）"]);
+    }
+    #[test]
+    fn guid_changes_hands() {
+        let _one = ONE.lock().unwrap();
+        let mine = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let g = GUID::from_u128(110);
+        // 程序重启后用同一个 GUID 登记：图标还是那一个，窗口和进程换成新的
+        for h in [unsafe { GetDesktopWindow() }, mine] {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.nid.hwnd, d.nid.flags, d.nid.guid) = (h.0 as isize as u32, 0x20, g);
+            record(&d);
+        }
+        let l: Vec<_> = ICONS.lock().unwrap().iter().filter(|i| i.guid == Some(g)).map(|i| (i.hwnd, i.seat.pid, i.seat.start)).collect();
+        ICONS.lock().unwrap().retain(|i| i.guid != Some(g));
+        unsafe { let _ = DestroyWindow(mine); }
+        assert_eq!(l, [(mine.0 as isize, std::process::id(), crate::tasks::start_of(std::process::id()))]);
     }
     #[test]
     fn saved_path() {

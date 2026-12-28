@@ -1397,7 +1397,9 @@ impl App {
     pub fn note_pic(&self, n: &crate::notify::Note) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
         if n.aumid.is_empty() { return None; }
         let t = crate::notify::target(&n.aumid);
-        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), crate::iconset::prog(&t), exe] };
+        // 代记的名字后面可能带着编号，图标包里没有这样的名字
+        let app = if n.is_local() { crate::tray::bare(&n.app) } else { &n.app };
+        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![app.to_string(), crate::iconset::prog(&t), exe] };
         let own = if n.plug().is_some() { None } else { self.art(&[&t], names) };
         own.and_then(|f| self.icons.custom(f)).or_else(|| self.icons.get(&t, &t, 0, 64))
     }

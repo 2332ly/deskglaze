@@ -1,5 +1,6 @@
 //! 通知：官方 UserNotificationListener。只有主人在 Windows 隐私设置中允许后才读取；
 //! 未授权时系统原生通知照常工作。通知内容只在内存中，不写日志。
+use crate::tray::Who;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -26,6 +27,8 @@ pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
 static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
+/// 代记的是哪个进程来的：（编号，进程）。提醒收掉以后，横幅可能还在屏幕上，点了也要认得，所以不和它们放在一起
+static FROM: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// 本程序自己的、要一直留在通知中心的（有更新等），见 hold
 static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
@@ -44,16 +47,21 @@ pub fn now_filetime() -> i64 {
     let f = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
     ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
 }
-/// 每个程序只留最新一条；banner 为假时只记进通知中心和 Dock 红点（例如应用自身已弹出消息卡片）
-pub fn local(app: &str, exe: &str, banner: bool) {
-    static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
-    let time = now_filetime();
+/// 每个程序只留最新一条，开着几份的每份一条；banner 为假时只记进通知中心和 Dock 红点（例如应用自身已弹出消息卡片）
+pub fn local(app: &str, who: &Who, banner: bool) {
+    static ID: AtomicU32 = AtomicU32::new(OURS);
+    let (id, time) = (ID.fetch_add(1, Relaxed), now_filetime());
     let mut l = LOCAL.lock().unwrap();
-    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
-    l.push((Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time }, banner));
-    drop(l);
+    l.retain(|(n, _)| !who.same(&n.aumid, whose(n.id)));
+    l.push((Note { id, app: app.into(), aumid: who.exe.clone(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time }, banner));
+    let mut f = FROM.lock().unwrap();
+    f.retain(|x| id.saturating_sub(x.0) < 32 || l.iter().any(|(n, _)| n.id == x.0));
+    f.push((id, who.pid));
+    drop((f, l));
     send(Cmd::Sync);
 }
+/// 代记的这条是哪个进程来的；别的通知不知道，是 0
+pub fn whose(id: u32) -> u32 { FROM.lock().unwrap().iter().find(|x| x.0 == id).map_or(0, |x| x.1) }
 /// 留在通知中心的换成这几条：事情办完就不在里面了。没变的保留原来的时间；不另外弹横幅
 pub fn hold(v: Vec<Note>) {
     let mut h = HELD.lock().unwrap();
@@ -77,13 +85,14 @@ pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
     let hit: Vec<Note> = all.into_iter().filter(|n| f(n)).collect();
     if !hit.is_empty() { FRESH.lock().unwrap().retain(|n| !hit.contains(n)); }
 }
-/// 主人已经切到这个程序：代记的那条不用留了
-pub fn seen(exe: &str) {
-    if exe.is_empty() { return; }
-    FRESH.lock().unwrap().retain(|n| !(n.is_local() && n.aumid.eq_ignore_ascii_case(exe)));
+/// 主人已经切到这个程序：代记的那条不用留了。开着几份的，别的那几份还留着
+pub fn seen(who: &Who) {
+    if who.exe.is_empty() { return; }
+    let mine = |n: &Note| n.is_local() && who.same(&n.aumid, whose(n.id));
+    FRESH.lock().unwrap().retain(|n| !mine(n));
     let mut l = LOCAL.lock().unwrap();
     let k = l.len();
-    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
+    l.retain(|(n, _)| !mine(n));
     if l.len() != k { drop(l); send(Cmd::Sync); }
 }
 
@@ -1210,18 +1219,57 @@ mod tests {
         assert!(!Note { id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
         LOCAL.lock().unwrap().push((loc_note.clone(), true));
         FRESH.lock().unwrap().extend([sys_note.clone(), loc_note.clone()]);
-        seen("c:\\deskglazetest\\seencleanup.exe");
+        let who = |exe: &str| Who { exe: exe.into(), pid: 0 };
+        seen(&who("c:\\deskglazetest\\seencleanup.exe"));
         assert!(!waiting(exe));
         assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid.eq_ignore_ascii_case(exe)));
         assert!(FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
         opened_match(|n| n.aumid.eq_ignore_ascii_case(sys_aumid));
         assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
         // 静默代记（应用已有自绘弹窗）：waiting 仍为真，但 banner 标志为假
-        local("Demo", exe, false);
+        local("Demo", &who(exe), false);
         assert!(waiting(exe));
         assert!(LOCAL.lock().unwrap().iter().any(|(n, b)| n.aumid.eq_ignore_ascii_case(exe) && !*b));
-        seen(exe);
+        seen(&who(exe));
         assert!(!waiting(exe));
+    }
+
+    /// 开着两个微信：各记各的，看过一个，另一个的还在
+    #[test]
+    fn each_copy_keeps_its_own() {
+        use crate::tray::{Icon, Seat, ICONS};
+        let _one = crate::tray::tests::ONE.lock().unwrap();
+        let exe = "C:\\DeskGlazeTest\\Twins.exe";
+        let who = |pid| Who { exe: exe.into(), pid };
+        let open = |v: &[u32]| *ICONS.lock().unwrap() = v.iter().map(|&pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).collect();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.id, whose(n.id))).collect::<Vec<_>>();
+        let pids = || left().iter().map(|x| x.1).collect::<Vec<_>>();
+        open(&[10, 20]);
+        for p in [10, 20, 10] { local("微信", &who(p), true); }
+        assert_eq!(pids(), [20, 10]);
+        FRESH.lock().unwrap().extend(LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| n.clone()));
+        let first = left()[1].0;
+        seen(&who(20));
+        assert_eq!((pids(), waiting(exe)), (vec![10], true));
+        assert_eq!(FRESH.lock().unwrap().iter().filter(|n| n.aumid == exe).map(|n| n.id).collect::<Vec<_>>(), [first]);
+        // 提醒收掉以后，还在屏幕上的横幅仍认得是谁的
+        seen(&who(10));
+        assert_eq!((pids(), waiting(exe), whose(first)), (vec![], false, 10));
+        assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == exe));
+        // 只开着一个：不分进程，和以前一样只留一条
+        open(&[10]);
+        for p in [10, 30] { local("微信", &who(p), true); }
+        assert_eq!(pids(), [30]);
+        seen(&who(10));
+        assert!(!waiting(exe));
+        // 一直没看的那条，后面又来了很多别的提醒，也还认得
+        open(&[10, 20]);
+        local("微信", &who(20), true);
+        for _ in 0..40 { local("微信", &who(10), true); }
+        assert_eq!(pids(), [20, 10]);
+        assert!(FROM.lock().unwrap().len() < 80);
+        for p in [10, 20] { seen(&who(p)); }
+        ICONS.lock().unwrap().clear();
     }
 
     #[test]

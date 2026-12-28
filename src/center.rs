@@ -15,11 +15,13 @@ const GAP: f32 = 10.0;
 /// 归组键：没有标识的老程序按名称归组
 pub fn group_key(n: &Note) -> &str { if n.aumid.is_empty() { &n.app } else { &n.aumid } }
 
-/// 按应用归组，最近有动静的应用在前
+/// 按应用归组，最近有动静的应用在前。同一个程序开着几份时（如两个微信），代记的提醒每份一条、名字带着编号，
+/// 分开放：点一下就能打开，不用先展开再找
 fn groups(v: &[Note]) -> Vec<Vec<&Note>> {
+    let same = |a: &Note, b: &Note| group_key(a) == group_key(b) && (!a.is_local() || a.app == b.app);
     let mut o: Vec<Vec<&Note>> = vec![];
     for n in v {
-        match o.iter_mut().find(|g| group_key(g[0]) == group_key(n)) { Some(g) => g.push(n), None => o.push(vec![n]) }
+        match o.iter_mut().find(|g| same(g[0], n)) { Some(g) => g.push(n), None => o.push(vec![n]) }
     }
     o
 }
@@ -294,6 +296,9 @@ mod tests {
         let v = [n(1, "微信", "wx"), n(2, "邮件", "mail"), n(3, "微信", "wx"), n(4, "老程序", ""), n(5, "另一个", "")];
         let ids: Vec<Vec<u32>> = groups(&v).iter().map(|g| g.iter().map(|n| n.id).collect()).collect();
         assert_eq!(ids, [vec![1, 3], vec![2], vec![4], vec![5]]);
+        // 代记的：两个微信各放各的，点一下就能打开
+        let v = [n(0xF000_0001, "微信（1）", "C:\\wx.exe"), n(0xF000_0002, "微信（2）", "C:\\wx.exe"), n(0xF000_0003, "微信（1）", "C:\\wx.exe")];
+        assert_eq!(groups(&v).iter().map(|g| g.len()).collect::<Vec<_>>(), [2, 1]);
     }
     #[test]
     fn wrapping() {
