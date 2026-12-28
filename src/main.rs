@@ -146,6 +146,8 @@ pub const NOTE_PRESS: usize = 28;
 /// 窗口不经过我们就最小化了，替身已顶上；动画开始往图标里收（见 fx.rs）
 pub const NOTE_SHRUNK: usize = 29;
 pub const NOTE_PEEK: usize = 30;
+/// 动画播到头，真窗口露出来了：可以盖缝了（见 seam.rs）
+pub const NOTE_SEAM: usize = 65;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
@@ -316,6 +318,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
+        WM_NOTE if wp.0 == NOTE_SEAM => seam::check(),
         WM_NOTE => emit(Ev::Note(wp.0)),
         WM_ALTTAB => {
             while let Some(ev) = winkey::pop_alttab_event() {

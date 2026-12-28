@@ -34,13 +34,18 @@ fn gap_of(h: HWND, low: bool) -> Option<(RECT, RECT)> {
     let top = if low { c.bottom - n } else { 0 };
     Some((r, RECT { left: r.left - p.x, top, right: r.right - p.x, bottom: top + n }))
 }
+/// 顶边、底边各空着几像素；不用管的是 0。动画的画面里也有这几行，见 fx.rs
+pub fn blanks(h: HWND) -> (i32, i32) {
+    let n = |low| gap_of(h, low).map_or(0, |(r, _)| r.bottom - r.top);
+    (n(false), n(true))
+}
 /// win 上面有没有普通窗口挡着 r 这一条；mine 是我们自己盖的，不算
 fn hidden(win: HWND, r: RECT, mine: &[HWND]) -> bool {
     let mut h = unsafe { GetWindow(win, GW_HWNDPREV) }.ok();
     // 遍历途中层级可能变化，限制次数以免兜圈
     for _ in 0..1000 {
         let Some(w) = h.filter(|w| !topmost(*w)) else { return false };
-        if !mine.contains(&w) && meets(w, r) && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && crate::tasks::cloaked(w) == 0 { return true; }
+        if !mine.contains(&w) && !crate::fx::is_faded(w) && meets(w, r) && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && crate::tasks::cloaked(w) == 0 { return true; }
         h = unsafe { GetWindow(w, GW_HWNDPREV) }.ok();
     }
     true
@@ -52,11 +57,13 @@ fn meets(w: HWND, r: RECT) -> bool {
 }
 fn topmost(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 
-/// 这块屏上最靠前的最大化窗口；再后面的都被它挡着
+/// 这块屏上最靠前的最大化窗口；再后面的都被它挡着。
+/// 展开动画还没播到头的不算：真窗口透明着，缩略图却照样不透明，这时就盖的话，窗口还没到，先冒出一条线。
+/// 等它露出来时 fx 会来通知（NOTE_SEAM）；在那之前接着给它后面的那个盖
 fn front(mon: isize) -> Option<HWND> {
     let mut h = unsafe { GetTopWindow(None) }.ok();
     while let Some(w) = h {
-        let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
+        let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && !crate::fx::is_faded(w);
         if big && crate::view::mon_of(w.0 as isize) == mon && crate::tasks::cloaked(w) == 0 { return Some(w); }
         h = unsafe { GetWindow(w, GW_HWNDNEXT) }.ok();
     }
@@ -267,7 +274,8 @@ mod tests {
             let pump = |ms| { let e = std::time::Instant::now(); let mut m = MSG::default(); while e.elapsed().as_millis() < ms { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } std::thread::sleep(std::time::Duration::from_millis(5)); } };
             let src = CreateWindowExW(Default::default(), w!("DGSeamSrc"), w!("seam"), WS_OVERLAPPEDWINDOW, 300, 200, 600, 400, None, None, None, None).unwrap();
             let _ = ShowWindow(src, SW_SHOWMAXIMIZED);
-            let _ = SetWindowPos(src, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+            // 后台进程的窗口提不到正在用的窗口前面：先置顶再放下来
+            for z in [HWND_TOPMOST, HWND_NOTOPMOST] { let _ = SetWindowPos(src, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED); }
             pump(700);
             let r = gap_of(src, false).expect("顶上没有露出一行").0;
             let d = gap_of(src, true).expect("底下没有露出一行").0;
@@ -304,6 +312,23 @@ mod tests {
             assert!(topmost(own) && topmost(low));
             // 鼠标穿过去，还是点到原来的窗口
             assert_eq!(WindowFromPoint(POINT { x: a, y: r.top }), src);
+            // 展开动画途中真窗口透明着：不能先冒出一条线；露出来后再盖上
+            let count = || SEAMS.with(|s| s.borrow().iter().filter(|s| s.win == src.0 as isize).count());
+            crate::fx::live_fade(src, true);
+            refresh();
+            assert_eq!(count(), 0);
+            crate::fx::live_fade(src, false);
+            refresh();
+            assert_eq!(count(), 2);
+            let (own, low) = SEAMS.with(|s| (s.borrow()[0].hwnd, s.borrow()[1].hwnd));
+            pump(300);
+            // 动画的画面：不去掉空着的那行时是白边，去掉后和旁边的内容一样
+            assert_eq!(blanks(src), (1, 1));
+            let at = [(a, r.top), (b, r.top), (a, d.top), (b, d.top)];
+            let (raw, cut) = crate::fx::live_canvas(src, &|| at.map(|p| px(p.0, p.1)));
+            println!("动画画面的顶、底两行：原样 {raw:06X?}，去掉空边 {cut:06X?}");
+            assert_ne!(raw, cut);
+            assert_eq!(cut, [0x2020C0, 0x20A020, 0x2020C0, 0x20A020]);
             // 还原后撤掉，不留在原处
             let _ = ShowWindow(src, SW_RESTORE);
             refresh();

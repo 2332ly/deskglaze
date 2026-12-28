@@ -221,6 +221,8 @@ fn fade(h: HWND, on: bool) -> bool {
         SetWindowLongW(h, GWL_EXSTYLE, style(h) & !(WS_EX_LAYERED.0 as i32));
         let _ = RemovePropW(h, MARK);
         let _ = RedrawWindow(Some(h), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        // 趁动画的画面还盖着，让界面把缝盖上
+        let _ = PostMessageW(Some(HWND(EYE.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_SEAM), LPARAM(h.0 as isize));
     }
     false
 }
@@ -1598,7 +1600,7 @@ fn take(h: isize) -> Option<bool> {
 
 const SHADER: &str = r#"
 Texture2D t : register(t0); SamplerState s : register(s0);
-cbuffer C : register(b0) { float2 size; float2 scale; float radius; float shade; float alpha; float soft; };
+cbuffer C : register(b0) { float2 size; float2 scale; float radius; float shade; float alpha; float soft; float2 trim; };
 struct V { float4 p : SV_Position; float2 u : TEXCOORD0; };
 V vs(float2 p : POSITION, float2 u : TEXCOORD0) { V o; o.p = float4(p, 0, 1); o.u = u; return o; }
 float sd(float2 p, float r) { float2 q = abs(p - size * .5) - size * .5 + r; return length(max(q, 0)) + min(max(q.x, q.y), 0) - r; }
@@ -1606,7 +1608,8 @@ float4 ps(V i) : SV_Target {
   float2 p = i.u * size;
   float d = sd(p, radius);
   float e = max(length(fwidth(p)) * .7, .0001);
-  float4 c = t.Sample(s, saturate(i.u) * scale) * saturate(.5 - d / e);
+  float2 q = float2(saturate(i.u.x), clamp(i.u.y, (trim.x + .5) / size.y, 1 - (trim.y + .5) / size.y));
+  float4 c = t.Sample(s, q * scale) * saturate(.5 - d / e);
   float o = max(sd(p - float2(0, soft * .25), radius), 0) / max(soft, 1);
   c.a += (1 - c.a) * shade * saturate(1 - o) * saturate(1 - o);
   return c * alpha;
@@ -1614,7 +1617,7 @@ float4 ps(V i) : SV_Target {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Consts { size: [f32; 2], scale: [f32; 2], radius: f32, shade: f32, alpha: f32, soft: f32 }
+struct Consts { size: [f32; 2], scale: [f32; 2], radius: f32, shade: f32, alpha: f32, soft: f32, trim: [f32; 2], _pad: [f32; 2] }
 
 /// 容得下最密的网格：神奇效果 5×102 格，晃动 26×20 格
 const MAX_V: usize = 102 * 6 * 6;
@@ -1789,7 +1792,7 @@ impl Gpu {
         out.truncate(MAX_V);
         if let Some(r) = extent(&out, (aw, ah)) { self.drawn.set(Some(self.drawn.get().map_or(r, |d| both(d, r)))); }
         self.fill(&self.vb, &out)?;
-        self.fill(&self.cb, &[Consts { size: [w, h], scale: [w / *tw as f32, h / *th as f32], radius, shade, alpha, soft: pad }])?;
+        self.fill(&self.cb, &[Consts { size: [w, h], scale: [w / *tw as f32, h / *th as f32], radius, shade, alpha, soft: pad, trim: [c.trim.0 as f32, c.trim.1 as f32], _pad: [0.0; 2] }])?;
         unsafe {
             self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             self.ctx.Draw(out.len() as u32, 0);
@@ -1937,7 +1940,8 @@ type Coming = Receiver<Ship<Result<Cap>>>;
 
 /// 一个窗口的画面。Windows 10 去不掉实时捕获的黄色边框，那里没有 live，只拍一张
 /// fresh：窗口刚露面，可能还没画好，还能再等几次
-struct Cap { hwnd: HWND, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32) }
+/// trim：顶上、底下各有几行是空着的（见 seam.rs），画的时候换成紧挨着的那行内容，免得动画带出一条白线
+struct Cap { hwnd: HWND, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32), trim: (i32, i32) }
 impl Cap {
     /// 在后台线程上建立捕获：一次要几十毫秒，放在动画线程上会让正在播的画面掉帧
     fn order(g: &Gpu, h: HWND) -> Coming {
@@ -1949,7 +1953,7 @@ impl Cap {
     }
     fn new(g: &Gpu, h: HWND) -> Result<Cap> { Cap::open(&g.winrt, h) }
     fn open(dev: &IDirect3DDevice, h: HWND) -> Result<Cap> {
-        if crate::sys::win10() { return Ok(Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0) }); }
+        if crate::sys::win10() { return Ok(Cap::blank(h)); }
         let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { f.CreateForWindow(h)? };
         let asked = item.Size()?;
@@ -1959,10 +1963,10 @@ impl Cap {
         // 去不掉黄色边框的旧系统上不做动画，免得难看
         session.SetIsBorderRequired(false)?;
         session.StartCapture()?;
-        Ok(Cap { hwnd: h, fresh: 0, live: Some(Live { pool, session, asked }), tex: None, size: (0, 0) })
+        Ok(Cap { hwnd: h, fresh: 0, live: Some(Live { pool, session, asked }), tex: None, size: (0, 0), trim: (0, 0) })
     }
     /// 还没开始取
-    fn blank(h: HWND) -> Cap { Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0) } }
+    fn blank(h: HWND) -> Cap { Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0), trim: (0, 0) } }
     /// 拍一张静态画面，裁到看得见的边框
     fn still(&mut self, g: &Gpu) -> Result<()> {
         // 没响应的窗口会让拍照一直等下去
@@ -1987,6 +1991,8 @@ impl Cap {
     }
     /// 有新画面就取来；返回是否已有画面
     fn poll(&mut self, g: &Gpu) -> Result<bool> {
+        // 已经收起的量不出来，沿用之前的
+        if there(self.hwnd) { self.trim = crate::seam::blanks(self.hwnd); }
         if self.live.is_none() && self.tex.is_none() { self.still(g)?; }
         let Some(l) = &mut self.live else { return Ok(self.tex.is_some()) };
         while let Ok(f) = l.pool.TryGetNextFrame() {
@@ -2722,6 +2728,32 @@ impl Fx {
         while n < 2 || t.elapsed() < LINGER { self.beat(|g| paint(g, &cap, &j))?; n += 1; }
         Ok(())
     }
+}
+
+/// 实机测试用（见 seam.rs）：和动画途中一样藏起、放出窗口
+#[cfg(test)]
+pub fn live_fade(h: HWND, on: bool) { assert!(fade(h, on) == on); }
+/// 把窗口的画面原样盖在它自己上面，各看一次屏幕：(不去空边, 去掉空边)
+#[cfg(test)]
+pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
+    let g = Gpu::new().unwrap();
+    let mut c = Cap::new(&g, h).unwrap();
+    let t = Instant::now();
+    while !c.poll(&g).unwrap() { assert!(t.elapsed() < Duration::from_secs(2), "没拿到画面"); pump(); std::thread::sleep(Duration::from_millis(5)); }
+    let (b, trim) = (frame(h).unwrap(), c.trim);
+    let mut one = |v| {
+        c.trim = v;
+        for _ in 0..4 {
+            pump();
+            g.clear();
+            g.lay(&c, mesh(Spot { x: 0.0, y: 0.0, w: 0.0, side: 0, off: 0.0 }), 2.0, 0.0, 0.0, 1.0, |u, v| (b.l + b.w() * u, b.t + b.h() * v)).unwrap();
+            g.present().unwrap();
+            g.place(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        look()
+    };
+    (one((0, 0)), one(trim))
 }
 
 #[cfg(test)]
