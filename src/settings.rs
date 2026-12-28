@@ -15,6 +15,8 @@ const SIDE: f32 = 196.0;
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
+/// Windows 样式的窗口按钮：一个多宽、多高
+const BTN: (f32, f32) = (44.0, 32.0);
 /// 没调过大小时的窗口大小、最小的大小；内容一行最宽多少，再宽就居中留白
 const SIZE: (f32, f32) = (960.0, 720.0);
 const LEAST: (f32, f32) = (716.0, 420.0);
@@ -800,6 +802,25 @@ impl App {
         if let Some(p) = self.pop.as_mut().filter(|_| !back) { p.surf.shift(nx, ny); }
     }
 
+    /// Windows 样式的窗口按钮，在右上角，从左到右是最小化、最大化或还原、关闭；左上角空出来写窗口名字。返回最左边在哪
+    fn win_btns(&self, g: &Gfx, p: &Popup, ww: f32, rad: f32, hits: &mut Vec<(R, Act)>) -> f32 {
+        g.text(t!("set.win.title"), R::new(M + 16.0, M + 11.0, SIDE - 26.0, 28.0), 13.0, true, Al::L, g.fg());
+        let left = M + ww - 3.0 * BTN.0;
+        for (i, (act, k)) in [(1, 0xE921), (2, if p.zoom { 0xE923 } else { 0xE922 }), (0, 0xE8BB)].into_iter().enumerate() {
+            let b = R::new(left + i as f32 * BTN.0, M, BTN.0, BTN.1);
+            let (on, shut) = (b.has(p.mouse.0, p.mouse.1), act == 0);
+            if on {
+                // 关闭在窗口的角上，底色跟着窗口的圆角走
+                g.clip(Some(b));
+                if shut { g.fill(R::new(b.x - 40.0, b.y, b.w + 40.0, b.h + 40.0), rad, rgba(0xE81123, 1.0)); } else { g.fill(b, 0.0, g.hover()); }
+                g.clip(None);
+            }
+            g.glyph(k, b, 10.0, if on && shut { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+            hits.push((b, Act::Win(act)));
+        }
+        left
+    }
+
     pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let (ww, h) = self.prefs_size(p.zoom);
         let cw = ww - SIDE;
@@ -813,9 +834,11 @@ impl App {
         g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
         hits.push((R::new(M, M, ww, TOP), Act::WinMove));
 
+        // 窗口按钮，最大化后第三个变成还原。标题右边的东西不能伸到 edge 以右
+        let edge = if self.cfg.win_btn == 1 { self.win_btns(g, p, ww, rad, hits) } else { f32::MAX };
         // 红黄绿按钮，鼠标靠近时显示符号
         let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
-        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, 0xE740)].into_iter().enumerate() {
+        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, if p.zoom { 0xE73F } else { 0xE740 })].into_iter().enumerate().filter(|_| edge == f32::MAX) {
             let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
             g.circle(x, y, 6.3, rgba(c, 1.0));
             g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
@@ -887,7 +910,7 @@ impl App {
 
         // 插件页的几个动作放在标题右边，滚到哪都点得到；从右往左排
         if p.tab == PLUG && !find && !store && page.is_none() {
-            let mut x = cx + w - 18.0;
+            let mut x = (cx + w - 18.0).min(edge - 10.0);
             for (t, a) in [(t!("set.plugins.folder"), Act::PlugDir), (t!("set.reload"), Act::PlugReload)] {
                 let bw = g.width(t, 12.5, false) + 26.0;
                 let b = R::new(x - bw, M + 12.0, bw, 28.0);
@@ -1053,6 +1076,7 @@ impl App {
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
             r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
+            r.pick(t!("set.win.btn"), "win_btn", &["macOS", "Windows"]);
             r.head(t!("set.ui"));
             r.slide(t!("set.ui.scale"), "ui_scale", pc);
             r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
