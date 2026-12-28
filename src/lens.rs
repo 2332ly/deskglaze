@@ -99,8 +99,10 @@ fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(
 pub fn set(want: bool, ui: HWND) -> bool {
     if want == on() { return true; }
     if !want {
-        wake();
-        *CORE.lock().unwrap() = None;
+        // 先清掉再叫醒，而且一直拿着锁：反过来的话线程可能抢先醒来，见还开着又睡下去，
+        // 从此没人叫它，线程和显卡设备就一直留着。拿着锁它也来不及先关掉信号
+        let mut c = CORE.lock().unwrap();
+        if let Some(c) = c.take() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } }
         return true;
     }
     let make = || -> Result<Core> {
@@ -118,7 +120,10 @@ pub fn set(want: bool, ui: HWND) -> bool {
             let ok = std::thread::Builder::new().name("lens".into()).spawn(move || {
                 let dev = dev;
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                if let Err(e) = run(&dev.0, ev, gen) {
+                let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
+                let gone = || unsafe { dev.0.GetDeviceRemovedReason() }.is_err();
+                let nap = |d: Duration| { let t = Instant::now(); while alive() && t.elapsed() < d { std::thread::sleep(Duration::from_millis(50)); } };
+                if let Err(e) = keep(|| run(&dev.0, ev, gen), alive, gone, nap) {
                     log(&format!("液态玻璃停止: {e}"));
                     let mut c = CORE.lock().unwrap();
                     if c.as_ref().is_some_and(|c| c.gen == gen) {
@@ -132,6 +137,27 @@ pub fn set(want: bool, ui: HWND) -> bool {
             ok
         }
         Err(e) => { log(&format!("液态玻璃不可用: {e}")); false }
+    }
+}
+
+/// 取景出错后隔多久再试。刚登录、正在切换显示器时系统会临时拒绝，过一会儿就好
+const AGAIN: [Duration; 6] = [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(15)];
+/// 好好跑了这么久才又出错的，算新的一次，重新数
+const STEADY: Duration = Duration::from_secs(60);
+/// 一直取景，出错就过会儿再来。关掉了返回 Ok；显卡设备没了、试够次数还不行返回最后的错误
+fn keep(mut run: impl FnMut() -> Result<()>, alive: impl Fn() -> bool, gone: impl Fn() -> bool, mut nap: impl FnMut(Duration)) -> Result<()> {
+    let mut n = 0;
+    loop {
+        let t = Instant::now();
+        let Err(e) = run() else { return Ok(()) };
+        if !alive() { return Ok(()); }
+        if t.elapsed() > STEADY { n = 0; }
+        let Some(d) = AGAIN.get(n).filter(|_| !gone()) else { return Err(e) };
+        n += 1;
+        // 测试也写同一份日志，别留下假的出错记录
+        if !cfg!(test) { log(&format!("液态玻璃取景出错，{} 毫秒后重试: {e}", d.as_millis())); }
+        nap(*d);
+        if !alive() { return Ok(()); }
     }
 }
 
@@ -693,6 +719,23 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_after_a_passing_error() {
+        let bad = || Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070032u32 as i32)));
+        let go = |fails: usize, live: usize, gone: bool| {
+            let (runs, naps) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
+            let r = keep(|| { runs.set(runs.get() + 1); if runs.get() > fails { Ok(()) } else { bad() } }, || naps.borrow().len() < live, || gone, |d| naps.borrow_mut().push(d));
+            (r.is_ok(), runs.get(), naps.into_inner())
+        };
+        // 临时出错：等一会儿再试就好了
+        assert_eq!(go(2, 99, false), (true, 3, AGAIN[..2].to_vec()));
+        // 一直不行：试够次数才放弃
+        assert_eq!(go(99, 99, false), (false, AGAIN.len() + 1, AGAIN.to_vec()));
+        // 等的时候关掉了：不再试，也不算出错
+        assert_eq!(go(99, 1, false), (true, 1, AGAIN[..1].to_vec()));
+        // 显卡设备没了，再试也没用
+        assert_eq!(go(99, 99, true), (false, 1, vec![]));
+    }
     #[test]
     fn keeps_up_with_the_screen() {
         let ms = |hz, saver| least_gap(hz, saver).as_secs_f32() * 1000.0;
