@@ -72,6 +72,12 @@ pub const T_SAVE: usize = 42;
 pub const T_OSD: usize = 43;
 /// 插件自定义面板的实时输入防抖
 pub const T_PANEL_IN: usize = 44;
+/// Alt+Tab 切换器开启期间轮询 Alt 松开，防钩子丢失事件
+pub const T_SWITCH: usize = 45;
+/// Alt+Tab 首次按下后的延迟显示定时器（默认 180ms，可在设置中调整）
+pub const T_SWITCH_SHOW: usize = 46;
+pub const HOT_ALTTAB_NEXT: usize = 0x4001;
+pub const HOT_ALTTAB_PREV: usize = 0x4002;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -357,7 +363,7 @@ pub struct App {
     start_at: Instant,
     pub st: Status,
     pub icons: Icons,
-    tasks: Tasks,
+    pub(crate) tasks: Tasks,
     pub wins: Vec<Win>,
     pub fg: isize,
     pub mru: Vec<isize>,
@@ -481,6 +487,12 @@ pub struct App {
     /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
     pub shots: HashMap<isize, Instant>,
     shot_i: usize,
+    /// 主程序当前是否已注册 Alt+Tab 替代热键
+    alt_tab_reg: bool,
+    /// 自研 Alt+Tab 切换器状态
+    pub switcher: crate::switcher::State,
+    /// 可复用的隐藏切换器窗口（避免每次 Alt+Tab 重建 DirectComposition 与位图）
+    pub switcher_cache: Option<Popup>,
 }
 pub fn pack_dir() -> std::path::PathBuf { crate::config::dir().join("icons") }
 fn pack() -> HashMap<String, String> {
@@ -490,6 +502,13 @@ fn pack() -> HashMap<String, String> {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if self.alt_tab_reg {
+            crate::winkey::set_alt_tab(false, true);
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
+                let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
+            }
+        }
         self.top.release();
         self.bot.release();
     }
@@ -665,7 +684,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -703,6 +722,8 @@ impl App {
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
+        crate::winkey::set_target(ctl);
+        crate::winkey::ui_heartbeat();
         a.hotkeys();
         a.fit_arm();
         a.corner_arm();
@@ -746,6 +767,34 @@ impl App {
         self.timer(T_CLOCK, ms + 5);
     }
 
+    fn sync_alt_tab_hotkeys(&mut self) {
+        if self.cfg.alt_tab && !self.alt_tab_reg {
+            let ok1 = unsafe { RegisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32, MOD_ALT | MOD_NOREPEAT, crate::winkey::ALT_TAP.0 as u32) }.is_ok();
+            let ok2 = unsafe { RegisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, crate::winkey::ALT_TAP.0 as u32) }.is_ok();
+            if ok1 && ok2 {
+                self.alt_tab_reg = true;
+                crate::winkey::ui_heartbeat();
+                crate::winkey::set_alt_tab(!cfg!(feature = "shot"), false);
+            } else {
+                log("Alt+Tab 快捷键不可用");
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
+                    let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
+                }
+                crate::winkey::set_alt_tab(false, false);
+            }
+        } else if !self.cfg.alt_tab && self.alt_tab_reg {
+            crate::winkey::set_alt_tab(false, false);
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_NEXT as i32);
+                let _ = UnregisterHotKey(Some(self.ctl), HOT_ALTTAB_PREV as i32);
+            }
+            self.alt_tab_reg = false;
+            self.switcher_cancel_any(0);
+        }
+        crate::winkey::set_alt_tab_skip_full(self.cfg.alt_tab_skip_full);
+    }
+
     fn hotkeys(&mut self) {
         for i in 1..=self.hot { unsafe { let _ = UnregisterHotKey(Some(self.ctl), i as i32); } }
         self.hot_bad.clear();
@@ -778,6 +827,7 @@ impl App {
         if shot { doubles.clear(); }
         crate::winkey::configure(win && !shot, self.ctl.0 as isize, &doubles, false);
         admin::keys(win);
+        self.sync_alt_tab_hotkeys();
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
     /// 插件不在顶栏显示时锚在屏幕中间上方
@@ -794,6 +844,19 @@ impl App {
         }
     }
     fn hotkey(&mut self, i: usize) {
+        // Alt+Tab 步进由 WM_ALTTAB 唤醒进程内队列严格按 FIFO 驱动，WM_HOTKEY 仅负责获取 Win32 前台切换锁豁免
+        if i == HOT_ALTTAB_NEXT || i == HOT_ALTTAB_PREV {
+            if let Some(v) = self.switcher_open_view() {
+                self.at_view(v, |a| {
+                    if let Some(p) = &a.pop {
+                        if p.surf.shown.get() {
+                            unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
+                        }
+                    }
+                });
+            }
+            return;
+        }
         let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
         self.command(&h.target, &h.args);
     }
@@ -974,7 +1037,13 @@ impl App {
             if n.hide_taskbar { if taskbar::spawn_watchdog() { taskbar::hide(); } } else { taskbar::restore(true); }
             self.timer(T_RESERVE, 1200);
         }
-        if n.hotkeys != old.hotkeys { self.hotkeys(); }
+        if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab {
+            if !n.alt_tab { self.switcher_cancel_any(0); self.switcher_cache = None; }
+            self.hotkeys();
+        }
+        if n.alt_tab_skip_full != old.alt_tab_skip_full {
+            crate::winkey::set_alt_tab_skip_full(n.alt_tab_skip_full);
+        }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie, n.wobble);
@@ -989,6 +1058,7 @@ impl App {
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
+            self.switcher_cache = None;
             if let Ok(i) = crate::island::Island::new(self.scale) { if self.island.is_some() { self.island = Some(i); self.island_update(); } }
             (self.eq, self.eq2) = (None, None);
             // 毛玻璃开关需要重建窗口，设置面板也一起重开
@@ -1112,6 +1182,8 @@ impl App {
         if self.away() { return self.home(|a| a.repaint()); }
         if let Err(e) = self.g.revive(self.cfg.render) { return log(&format!("重建画布失败: {e}")); }
         self.icons.clear();
+        self.switcher_cache = None;
+        self.switcher.clear_bitmaps();
         self.each(|a| { a.bar.tray.borrow_mut().clear(); a.dock.forget_cover(); });
         if let Some(i) = &mut self.island { i.forget_cover(); }
         self.redraw_all();
@@ -1135,7 +1207,15 @@ impl App {
         v
     }
 
-    fn refresh(&mut self) {
+    /// 把窗口置为最近使用（不改动 self.fg，供设置窗口等自身界面使用）
+    pub fn touch_mru(&mut self, id: isize) {
+        if id == 0 { return; }
+        self.mru.retain(|h| *h != id);
+        self.mru.insert(0, id);
+        self.mru.truncate(64);
+    }
+
+    pub(crate) fn refresh(&mut self) {
         self.pending = false;
         let w = self.scan();
         let mut fg_changed = false;
@@ -1173,6 +1253,7 @@ impl App {
             }
         }
         self.wins = w;
+        crate::wincard::prune_mru(&mut self.mru, &self.wins, self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize));
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
@@ -1205,7 +1286,12 @@ impl App {
         self.on_pop(|a| if let Some(Popup { kind: Kind::Preview(k), .. }) = &a.pop {
             let k = k.clone();
             if !a.wins.iter().any(|w| w.key == k && !w.away) { a.close_pop(); } else if changed { a.draw_pop(); }
+        } else if matches!(a.pop, Some(Popup { kind: Kind::Switcher, .. })) {
+            a.switcher_sync_live();
         });
+        if changed && self.switcher.pending_show {
+            self.switcher_sync_pending();
+        }
     }
 
     /// 窗口报告图标变了，或应用换了排在最前的窗口：看看 Dock 上的图标要不要跟着换
@@ -1627,7 +1713,12 @@ impl App {
                     self.tray_menu = None;
                     self.untimer(T_TRAY_MENU);
                 }
-                if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop { surf.raise(); }
+                if let Some(Popup { kind: Kind::Settings, surf, .. }) = &self.pop {
+                    let sh = surf.hwnd.0 as isize;
+                    surf.raise();
+                    if sh == h { self.touch_mru(h); }
+                }
+                if self.is_prefs(h) { self.touch_mru(h); }
                 if self.is_pop(h) || self.is_prefs(h) { self.store_seen(60); }
             }
             Ev::Dirty => self.dirty(),
@@ -1706,6 +1797,7 @@ impl App {
                 self.draw_bars();
             }
             Ev::Timer(T_IME) => {
+                crate::winkey::ui_heartbeat();
                 self.check_full();
                 self.heal_z_order();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
@@ -1765,6 +1857,8 @@ impl App {
             }
             Ev::Timer(T_STAY) => self.stay_check(),
             Ev::Timer(T_OSD) => { self.untimer(T_OSD); self.osd = None; }
+            Ev::Timer(T_SWITCH) => self.switcher_poll_any(),
+            Ev::Timer(T_SWITCH_SHOW) => self.switcher_show_due(),
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); self.each(|a| a.check_reserve()); }
@@ -1820,6 +1914,13 @@ impl App {
             Ev::Timer(_) => {}
             Ev::Hotkey(i) => self.hotkey(i),
             Ev::Note(n) => self.note(n),
+            Ev::AltTabStep(delta, sid, is_new) => {
+                if self.cfg.alt_tab && self.alt_tab_reg {
+                    self.switcher_step_session(delta, sid, is_new);
+                }
+            }
+            Ev::AltTabUp(sid) => self.switcher_commit_any(sid),
+            Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
@@ -1871,6 +1972,7 @@ impl App {
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.finish_prefs(),
+            Ev::Blur(h) if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) && self.is_pop(h) => self.switcher_cancel(),
             Ev::Blur(h) => if self.is_pop(h) {
                 if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
@@ -1883,6 +1985,7 @@ impl App {
                     return self.finish_prefs();
                 }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
+                else if self.is_pop(h) && matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { self.switcher.mouse_press = None; }
                 else if self.is_pop(h) && (self.grip_drop() || self.apps_drag_cancel(false)) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
@@ -1934,7 +2037,9 @@ impl App {
         let all = view::displays();
         let i = all[view::pick_home(&all, &self.cfg.home)].clone();
         let (s, k) = (i.rect, i.scale);
+        self.switcher_cancel_any(0);
         self.each(|a| a.close_pop());
+        self.switcher_cache = None;
         self.toast = None;
         let lens = crate::lens::on();
         let stale = self.stale(&all);
@@ -2206,11 +2311,11 @@ impl App {
                 // 图标陆续到达，攒一批再重绘整个面板
                 if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
-                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_), .. })) { a.draw_pop(); }); }
+                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher, .. })) { a.draw_pop(); }); }
             }
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); }); self.icons.apps_fill(); }
             // 显卡出错等：退回系统模糊
-            NOTE_LENS => { self.each(|a| a.close_pop()); self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
+            NOTE_LENS => { self.switcher_cancel_any(0); self.each(|a| a.close_pop()); self.switcher_cache = None; self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             NOTE_AWAY => self.quiet_close(),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
             // 面板或横幅的玻璃画好了第一帧
@@ -2282,7 +2387,11 @@ impl App {
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
-            NOTE_HELPER => { admin::keys_again(); fx::helper_back(); self.draw_prefs(); }
+            NOTE_HELPER => {
+                admin::keys_again();
+                fx::helper_back();
+                self.draw_prefs();
+            }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v { if k == crate::backup::LOADED { self.reload(); self.draw_prefs(); } else if k == crate::backup::DONE { self.draw_prefs(); } else if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }

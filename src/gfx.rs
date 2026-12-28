@@ -890,6 +890,8 @@ pub struct Surface {
     pub fx: std::cell::Cell<(f32, i32, i32)>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
+    /// 上一次同步给底层玻璃窗口的物理位置和尺寸，避免原地重绘时重复 SetWindowPos
+    under_rect: std::cell::Cell<(i32, i32, i32, i32)>,
 }
 
 /// 本该落在整像素上、只差浮点误差的，对齐过去
@@ -935,6 +937,30 @@ fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: i
 /// 只画一块时从哪个像素开始：往前挪到 8 个逻辑像素的整倍数。
 /// 文字落在半个像素上时往哪边取整，与画布的起点有关；起点随便取的话，过渡时文字和图标会上下跳一个像素
 fn grid(v: i32, s: f32) -> i32 { let n = 8.0 * s; if n >= 1.0 && n.fract() == 0.0 { v - v % n as i32 } else { v } }
+
+fn align_part_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<(RECT, R)> {
+    if surf_w <= 0 || surf_h <= 0 || scale <= 0.0 { return None; }
+    let px = RECT {
+        left: ((part.x * scale).floor() as i32).max(0),
+        top: ((part.y * scale).floor() as i32).max(0),
+        right: (((part.x + part.w) * scale).ceil() as i32).min(surf_w),
+        bottom: (((part.y + part.h) * scale).ceil() as i32).min(surf_h),
+    };
+    let px = RECT { left: grid(px.left, scale), top: grid(px.top, scale), ..px };
+    if px.left >= px.right || px.top >= px.bottom { return None; }
+    let logical = R::new(
+        px.left as f32 / scale,
+        px.top as f32 / scale,
+        (px.right - px.left) as f32 / scale,
+        (px.bottom - px.top) as f32 / scale,
+    );
+    Some((px, logical))
+}
+
+/// 返回局部重绘经过 Surface 像素网格对齐后的实际清除逻辑矩形（与绘制共用同一公式）
+pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<R> {
+    align_part_rect(part, surf_w, surf_h, scale).map(|(_, r)| r)
+}
 
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
@@ -1031,11 +1057,19 @@ impl Surface {
         self.raise();
         true
     }
+    fn place_under(&self, x: i32, y: i32, w: i32, h: i32) {
+        let next = (x, y, w, h);
+        if self.under_rect.replace(next) == next { return; }
+        if let Some(h0) = self.under() {
+            unsafe { let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER); }
+        }
+    }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
         (self.x, self.y) = (x, y);
         let POINT { x, y } = self.pos();
-        for h in self.under().into_iter().chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); } }
+        self.place_under(x, y, self.w, self.h);
+        unsafe { let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); }
     }
     fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, lens: bool) -> Result<Surface> {
         let lens = lens && crate::lens::on();
@@ -1055,7 +1089,7 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0), under_rect: Default::default() })
         }
     }
 
@@ -1105,7 +1139,7 @@ impl Surface {
             }
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
             let POINT { x, y } = self.pos();
-            if let Some(h0) = self.under() { let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER); }
+            self.place_under(x, y, w, h);
             if let Some(gl) = &self.glass {
                 if let Some((p, _)) = &gl.pane { p.place(x, y, w, h); }
             }
@@ -1140,6 +1174,20 @@ impl Surface {
     pub fn defer_lens(&self, note: usize, once: bool) {
         if let Some((p, _)) = self.glass.as_ref().and_then(|gl| gl.pane.as_ref()) {
             p.notify_on_present(note, once);
+        }
+    }
+    /// 复用缓存窗口重新显示液态玻璃时，强制重置首帧取景等待
+    pub fn reset_lens(&self, note: usize) {
+        if let Some((p, _)) = self.glass.as_ref().and_then(|gl| gl.pane.as_ref()) {
+            p.notify_on_present(note, true);
+            p.reset_first_frame();
+        }
+    }
+    /// 校验主窗口及伴生玻璃窗口句柄仍然有效
+    pub fn is_alive(&self) -> bool {
+        unsafe {
+            IsWindow(Some(self.hwnd)).as_bool()
+                && self.under().is_none_or(|u| IsWindow(Some(u)).as_bool())
         }
     }
 
@@ -1220,7 +1268,7 @@ impl Surface {
         let at = self.pos();
         unsafe {
             if (was.1, was.2) != (dx, dy) {
-                if let Some(h) = self.under() { let _ = SetWindowPos(h, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); }
+                self.place_under(at.x, at.y, self.w, self.h);
                 if let Some((p, _)) = self.glass.as_ref().and_then(|g| g.pane.as_ref()) { p.place(at.x, at.y, self.w, self.h); }
             }
             if let Some(g) = &self.glass { self.dim(g); }
@@ -1246,7 +1294,7 @@ impl Surface {
                 hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
-                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(), under_rect: self.under_rect.clone(),
             };
             let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
             #[cfg(feature = "shot")]
@@ -1266,24 +1314,42 @@ impl Surface {
     pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) { self.draw_in(g, alpha, None, f) }
     /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
     pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
+    /// 与 draw_in 相同，但返回是否成功完成绘制与屏幕提交
+    pub fn try_draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, part, true, f, |_, _, _| {}) }
+    /// 绘制离屏内容并更新位图，但不主动显示窗口（供亮屏前二次确认使用）；返回是否全部成功提交
+    pub fn draw_hidden(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, None, false, f, |_, _, _| {}) }
     /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
-        if self.w <= 0 || self.h <= 0 { return; }
+        let _ = self.draw_then_ex(g, alpha, part, true, f, then);
+    }
+    /// 返回给定脏矩形经过像素网格对齐后的实际清除范围（逻辑坐标）
+    pub fn aligned_part(&self, part: R) -> Option<R> {
+        align_dirty_rect(part, self.w, self.h, self.scale)
+    }
+    fn draw_then_ex<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, reveal: bool, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) -> bool {
+        if self.w <= 0 || self.h <= 0 { return false; }
         unsafe {
             // 对齐到整像素，边上才不会留下半透明的缝
             let s = self.scale;
             let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
             // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
-            let px = part.map_or(all, |r| RECT { left: ((r.x * s).floor() as i32).max(0), top: ((r.y * s).floor() as i32).max(0), right: (((r.x + r.w) * s).ceil() as i32).min(self.w), bottom: (((r.y + r.h) * s).ceil() as i32).min(self.h) });
-            let px = RECT { left: grid(px.left, s), top: grid(px.top, s), ..px };
-            if px.left >= px.right || px.top >= px.bottom { return; }
-            let part = part.map(|_| R::new(px.left as f32 / s, px.top as f32 / s, (px.right - px.left) as f32 / s, (px.bottom - px.top) as f32 / s));
+            let (px, part) = match part {
+                Some(r) => {
+                    let Some((px, aligned)) = align_part_rect(r, self.w, self.h, s) else { return false };
+                    (px, Some(aligned))
+                }
+                None => {
+                    let px = RECT { left: grid(all.left, s), top: grid(all.top, s), ..all };
+                    if px.left >= px.right || px.top >= px.bottom { return false; }
+                    (px, None)
+                }
+            };
             #[cfg(feature = "shot")] let lap = std::time::Instant::now();
             let (pw, ph) = ((px.right - px.left) as u32, (px.bottom - px.top) as u32);
             let pad = match (&g.gpu, &g.soft) {
-                (Some(u), _) => { let Ok(p) = u.pad(pw, ph) else { return }; u.dc.SetTarget(&p.bmp); Some((u, p)) }
-                (_, Some(d)) => { if d.BindDC(self.dc, &px).is_err() { return; } None }
-                _ => return,
+                (Some(u), _) => { let Ok(p) = u.pad(pw, ph) else { return false }; u.dc.SetTarget(&p.bmp); Some((u, p)) }
+                (_, Some(d)) => { if d.BindDC(self.dc, &px).is_err() { return false; } None }
+                _ => return false,
             };
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.rt.BeginDraw();
@@ -1299,25 +1365,30 @@ impl Surface {
             let done = g.rt.EndDraw(None, None);
             if let Some((u, p)) = pad {
                 u.dc.SetTarget(None);
-                if let Err(e) = &done { g.lost(e); return; }
+                if let Err(e) = &done { g.lost(e); return false; }
                 // 读回这一块，写进窗口的位图
                 u.ctx.CopySubresourceRegion(&p.back, 0, 0, 0, 0, &p.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 }));
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) = u.ctx.Map(&p.back, 0, D3D11_MAP_READ, 0, Some(&mut m)) { g.lost(&e); return; }
+                if let Err(e) = u.ctx.Map(&p.back, 0, D3D11_MAP_READ, 0, Some(&mut m)) { g.lost(&e); return false; }
                 let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
-                self.bits(|to, _| for y in 0..ph as usize { to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), n)); });
+                let ok = self.bits(|to, _| for y in 0..ph as usize { to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), n)); });
                 u.ctx.Unmap(&p.back, 0);
+                if !ok { return false; }
+            } else if let Err(e) = &done {
+                g.lost(e);
+                return false;
             }
             #[cfg(feature = "shot")] let lap = crate::shot::lap(8, lap);
-            self.bits(|px, size| then(t, px, size));
+            if !self.bits(|px, size| then(t, px, size)) { return false; }
             #[cfg(feature = "shot")] let lap = crate::shot::lap(2, lap);
             // 也只把这一块交给系统
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
             let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: if part.is_some() { &px } else { std::ptr::null() }, ..Default::default() };
-            let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+            if !UpdateLayeredWindowIndirect(self.hwnd, &u).as_bool() { return false; }
             #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
         }
-        if !self.shown.get() { self.show(true); }
+        if reveal && !self.shown.get() { self.show(true); }
+        true
     }
 
     /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图，或者换大小时新的没建成、手里还是旧的，返回假

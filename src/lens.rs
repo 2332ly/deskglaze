@@ -36,7 +36,7 @@ unsafe impl<T> Send for Free<T> {}
 struct Core { dev: Free<ID3D11Device>, wake: isize, gen: usize, ui: isize }
 /// 一块玻璃：窗口位置（屏幕物理像素）、窗口内的圆角矩形、模糊强度
 #[derive(Clone)]
-struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, first_frame: FirstFrame }
+struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, epoch: u64, first_frame: FirstFrame }
 
 /// 只有要求等待首帧的面板才延后切换画刷。尺寸改变时交换链要重新分配。
 #[derive(Clone, Copy, Default)]
@@ -132,7 +132,7 @@ impl Pane {
         };
         let chain = chain.map_err(|e| log(&format!("液态玻璃画布: {e}"))).ok()?;
         let id = NEXT.fetch_add(1, Relaxed);
-        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, first_frame: FirstFrame::default() });
+        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, epoch: 0, first_frame: FirstFrame::default() });
         Some(Pane { id, chain })
     }
     fn edit(&self, f: impl FnOnce(&mut Slot) -> bool) {
@@ -156,6 +156,15 @@ impl Pane {
         if let Some(s) = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == self.id) {
             (s.first_frame.notify, s.first_frame.once) = (Some(note), once);
         }
+    }
+    /// 复用隐藏缓存窗口时强制重新等待当前位置的首帧取景，避免闪烁旧屏幕背景
+    pub fn reset_first_frame(&self) {
+        self.edit(|s| {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.first_frame.resize();
+            s.shapes.clear();
+            true
+        });
     }
     /// 圆角矩形用窗口内的物理像素表示；blur 0..1。返回是否可以切到折射画刷。
     pub fn shapes(&self, v: Vec<([f32; 4], f32)>, blur: f32) -> bool {
@@ -373,7 +382,11 @@ impl Finder {
 impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
-struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
+struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
+
+fn seen_ready_for_first_frame(pending: bool, slot_epoch: u64, seen_epoch: u64, covers: bool) -> bool {
+    !pending || (seen_epoch == slot_epoch && covers)
+}
 /// 突然取到的黑画面，持续这么久才当真
 const DOUBT: Duration = Duration::from_millis(400);
 /// 画面有一半以上是纯黑。放大镜接口偶尔会把窗口后面的内容取成黑的，直接显示出来就是闪一下
@@ -534,7 +547,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if need.right <= need.left || need.bottom <= need.top { continue; }
                     let touched = !e.diff.is_empty() && touched(&e.diff, e.pitch, q, (e.r.left, e.r.top));
                     hit |= touched;
-                    let old = seen.get_mut(&q.id).filter(|s| within(&need, &s.r));
+                    let old = seen.get_mut(&q.id).filter(|s| s.epoch == q.epoch && within(&need, &s.r));
                     let (r, wait) = match old {
                         Some(s) => {
                             s.due |= touched;
@@ -548,7 +561,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         let v = v.borrow();
                         black(&v.2) && !s.is_some_and(|s| black(&s.px)) || s.is_some_and(|s| s.r == r && striped(&v.2, &s.px, v.0 as usize))
                     });
-                    if ok && bad(seen.get(&q.id)) {
+                    if ok && bad(seen.get(&q.id).filter(|s| s.epoch == q.epoch)) {
                         if doubt.entry(q.id).or_insert_with(Instant::now).elapsed() < DOUBT {
                             // 留着上一帧，马上再取；新面板还没有上一帧，就先不画玻璃
                             if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(16), true); }
@@ -560,7 +573,17 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
                     if same {
                         let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
-                        if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), wait, !ok); }
+                        if let Some(s) = seen.get_mut(&q.id) {
+                            if ok && s.epoch != q.epoch {
+                                s.epoch = q.epoch;
+                                s.at = Instant::now();
+                                s.wait = Duration::ZERO;
+                                s.due = false;
+                                fresh.push(q.id);
+                            } else {
+                                (s.at, s.wait, s.due) = (Instant::now(), wait, !ok);
+                            }
+                        }
                         continue;
                     }
                     // 每块玻璃只存自己附近的一小片，不占整屏的显存
@@ -569,7 +592,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     VIEW.with(|v| std::mem::swap(&mut px, &mut v.borrow_mut().2));
                     ctx.UpdateSubresource(&back.tex, 0, None, px.as_ptr() as _, w * 4, 0);
                     ctx.GenerateMips(&back.srv);
-                    seen.insert(q.id, Seen { back, r, px, at: Instant::now(), wait: Duration::ZERO, due: false });
+                    seen.insert(q.id, Seen { back, r, px, at: Instant::now(), wait: Duration::ZERO, due: false, epoch: q.epoch });
                     fresh.push(q.id);
                 }
             }
@@ -579,7 +602,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 let e = &eyes[m];
                 if e.screen.is_none() && !e.ready { continue; }
                 let (back, ox, oy) = match (seen.get(&q.id), &e.screen) {
-                    (Some(s), _) if !q.first_frame.pending || within(&reach(q, &e.r), &s.r) => (&s.back, s.r.left, s.r.top),
+                    (Some(s), _) if seen_ready_for_first_frame(q.first_frame.pending, q.epoch, s.epoch, within(&reach(q, &e.r), &s.r)) => (&s.back, s.r.left, s.r.top),
                     (None, Some(sc)) if fake => (sc, e.r.left, e.r.top),
                     _ => continue,
                 };
@@ -620,7 +643,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 ctx.OMSetRenderTargets(None, None);
                 chain.Present(0, DXGI_PRESENT(0)).ok()?;
                 if q.first_frame.pending {
-                    let note = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == q.id && s.on)
+                    let note = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == q.id && s.on && s.epoch == q.epoch)
                         .and_then(|s| s.first_frame.presented(s.dirty));
                     if let (Some(note), Some(c)) = (note, CORE.lock().unwrap().as_ref().filter(|c| c.gen == gen)) {
                         let _ = PostMessageW(Some(HWND(c.ui as _)), crate::WM_NOTE, WPARAM(note), LPARAM(0));
@@ -703,5 +726,12 @@ mod tests {
         // 深色主题不是纯黑；边上露出一点别的内容仍算黑
         assert!(!black(&fill(18, 20_000)));
         assert!(black(&[fill(240, 5_000), fill(0, 15_000)].concat()) && !black(&[fill(240, 15_000), fill(0, 5_000)].concat()));
+    }
+    #[test]
+    fn first_frame_rejects_previous_epoch_seen_cache() {
+        assert!(!seen_ready_for_first_frame(true, 2, 1, true));
+        assert!(!seen_ready_for_first_frame(true, 2, 2, false));
+        assert!(seen_ready_for_first_frame(true, 2, 2, true));
+        assert!(seen_ready_for_first_frame(false, 2, 1, false));
     }
 }

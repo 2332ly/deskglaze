@@ -62,6 +62,8 @@ mod taskbar;
 mod tile;
 mod startpins;
 mod store;
+mod switcher;
+mod wincard;
 mod update;
 mod user;
 mod uwp;
@@ -155,6 +157,8 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
+/// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
+pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -169,6 +173,9 @@ pub enum Ev {
     Wheel(isize, i32),
     Key(isize, u16),
     Char(isize, u16),
+    AltTabStep(isize, u64, bool),
+    AltTabUp(u64),
+    AltTabCancel(u64),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -239,6 +246,23 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDBLCLK => emit(Ev::Dbl(id, x, y)),
         WM_MOUSEWHEEL => emit(Ev::Wheel(id, (wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
+        WM_SYSKEYDOWN if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_ESCAPE | VK_RETURN | VK_DELETE | VK_TAB) {
+                emit(Ev::Key(id, wp.0 as u16));
+            } else {
+                return DefWindowProcW(h, m, wp, lp);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_MENU | VK_LMENU | VK_RMENU) && !winkey::alt_still_down() {
+                emit(Ev::AltTabUp(0));
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        WM_CLOSE if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
+            emit(Ev::AltTabCancel(0));
+            return LRESULT(0);
+        }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
@@ -271,13 +295,23 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (hook, created) = MSGS.with(|m| *m.borrow());
     match m {
-        WM_TIMER => emit(Ev::Timer(wp.0)),
+        WM_TIMER => { emit(Ev::Timer(wp.0)); winkey::ui_heartbeat(); }
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_ALTTAB => {
+            while let Some(ev) = winkey::pop_alttab_event() {
+                match ev {
+                    winkey::AltTabEv::Step { delta, sid, is_new, .. } => emit(Ev::AltTabStep(delta, sid, is_new)),
+                    winkey::AltTabEv::Up(sid) => emit(Ev::AltTabUp(sid)),
+                    winkey::AltTabEv::Cancel(sid) => emit(Ev::AltTabCancel(sid)),
+                }
+                winkey::finish_alttab_event();
+            }
+        }
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
@@ -321,6 +355,7 @@ fn shutdown_clean(keep_shots: bool) {
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
     lens::set(false, HWND::default());
+    winkey::stop();
     fx::stop();
     tray::stop();
     notify::quit();

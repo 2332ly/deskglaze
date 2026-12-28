@@ -1063,14 +1063,14 @@ pub fn run() {
                     with(|a| h = a.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
                     // 找最长的一页来滚
                     let (mut long, mut most) = (0usize, 0.0f32);
-                    for i in (0..11usize).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
+                    for i in (0..settings::PLUG).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
                     with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(long))));
                     pump(400);
                     run(&format!("滚轮（第{long}页，可滚 {most:.0}）"), 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, -120)); });
                     run("滚回", 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, 120)); });
                     // 找一个无害的开关：角标、农历、秒
                     let safe = |a: &popup::Act| matches!(a, popup::Act::Toggle("badges" | "lunar" | "secs" | "clock_lunar" | "stack" | "glance" | "tray_drag"));
-                    for i in (0..11usize).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
+                    for i in (0..settings::PLUG).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
                     for k in ["开关", "开关还原"] { run(k, 500, &mut || click(&safe)); }
                     // 鼠标在页面上划过：每次移动的处理耗时
                     let (mut sz, mut mv) = ((0, 0), vec![]);

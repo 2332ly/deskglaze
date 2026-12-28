@@ -22,15 +22,35 @@ const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
 use crate::lang::tr;
-const TABS: [(&str, u32, u32); 12] = [("tab.style", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D), ("tab.about", 0xE946, 0x3A7BD5)];
+const TABS: [(&str, u32, u32); 13] = [
+    ("tab.style", 0xE790, 0xBF5AF2),
+    ("Dock", 0xE90E, 0x0A84FF),
+    ("tab.bar", 0xE7F4, 0x5E5CE6),
+    ("set.apps", 0xE71D, 0xFF9F0A),
+    ("tab.switcher", 0xE7C4, 0x0EA5E9),
+    ("tab.panels", 0xE737, 0x00A5A8),
+    ("tab.icons", 0xEB9F, 0xFF375F),
+    ("tab.control", 0xE9E9, 0x64748B),
+    ("tab.notes", 0xEA8F, 0xFF453A),
+    ("set.hotkeys", 0xE765, 0xAC8E68),
+    ("tab.system", 0xE713, 0x8E8E93),
+    ("tab.plugins", 0xEA86, 0x30B94D),
+    ("tab.about", 0xE946, 0x3A7BD5),
+];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
-pub const UPDATE: usize = 109;
-const BUG: usize = 309;
-pub const CONTROL: usize = 6;
-pub const TRAY: usize = 402;
 pub const APPS: usize = 3;
-pub const PLUG: usize = 10;
-pub const ABOUT: usize = 11;
+pub const SWITCHER: usize = 4;
+const PANELS: usize = 5;
+const ICONS: usize = 6;
+pub const CONTROL: usize = 7;
+const NOTES: usize = 8;
+const KEYS: usize = 9;
+const SYS: usize = 10;
+pub const UPDATE: usize = 100 + SYS;
+const BUG: usize = 300 + SYS;
+pub const TRAY: usize = 402;
+pub const PLUG: usize = 11;
+pub const ABOUT: usize = 12;
 const HOME: &str = "https://github.com/perfree/deskglaze";
 use crate::people::AUTHOR;
 /// 收款码，从 assets 里的原图裁出来的，只留二维码和一圈白边
@@ -138,6 +158,15 @@ pub fn card_icon(g: &Gfx, pics: &Pics, i: usize, q: R, op: f32) {
 fn plate(g: &Gfx, r: R, rad: f32) {
     g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
     g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
+}
+/// 标题旁的小胶囊徽标（如「实验性」）
+fn badge(g: &Gfx, x: f32, cy: f32, text: &str) {
+    let bw = (g.width(text, 11.0, true) + 14.0).ceil();
+    let bh = 20.0;
+    let r = R::new(x, cy - bh / 2.0, bw, bh);
+    g.fill(r, bh / 2.0, rgba(0xFF9F0A, if g.dark { 0.18 } else { 0.14 }));
+    g.stroke(r.inset(0.4), bh / 2.0 - 0.4, rgba(0xFF9F0A, if g.dark { 0.36 } else { 0.32 }), 0.8);
+    g.text(text, r, 11.0, true, Al::C, if g.dark { rgba(0xFFB340, 1.0) } else { rgba(0xB25E00, 1.0) });
 }
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
@@ -292,6 +321,16 @@ impl Rows<'_> {
         self.hd = t.into();
         self.y += 6.0;
         self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
+        self.y += 26.0;
+    }
+    fn head_badge(&mut self, t: &str, tag: &str) {
+        self.end();
+        self.hd = t.into();
+        self.y += 6.0;
+        self.g.text(t, R::new(self.cx + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
+        if !self.g.dry.get() && !tag.is_empty() {
+            badge(self.g, self.cx + 26.0 + self.g.width(t, 13.0, true) + 8.0, self.y + 10.0, tag);
+        }
         self.y += 26.0;
     }
     fn note(&mut self, t: &str) {
@@ -615,9 +654,9 @@ impl App {
             0 => vec![t!("set.sec.styles"), t!("tab.layout"), t!("set.sec.colors"), t!("set.sec.edge"), t!("tab.icons")],
             1 if self.cfg.dock => vec![t!("set.dock.size"), t!("set.behavior"), t!("set.show")],
             2 if self.cfg.bar => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
-            APPS => vec![t!("set.sec.main"), t!("set.sec.content")],
-            5 => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
-            9 => {
+            APPS | SWITCHER => vec![t!("set.sec.main"), t!("set.sec.content")],
+            ICONS => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
+            SYS => {
                 let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("bug.title")];
                 if crate::view::displays().len() > 1 { v.push(t!("set.screens")); }
                 v
@@ -631,12 +670,13 @@ impl App {
             1 => self.tab_dock(r),
             2 => self.tab_bar(r),
             APPS => self.tab_apps(r),
-            4 => self.tab_panel(r),
-            5 => self.tab_icons(r),
+            SWITCHER => self.tab_switcher(r),
+            PANELS => self.tab_panel(r),
+            ICONS => self.tab_icons(r),
             CONTROL => self.tab_control(r),
-            7 => self.tab_note(r),
-            8 => self.tab_keys(r),
-            9 => self.tab_sys(r),
+            NOTES => self.tab_note(r),
+            KEYS => self.tab_keys(r),
+            SYS => self.tab_sys(r),
             ABOUT => self.tab_about(r),
             _ => self.tab_plug(r),
         }
@@ -799,7 +839,11 @@ impl App {
             hits.push((b, Act::PlugPage(String::new())));
             tx = cx + 58.0;
         }
-        g.text(if find { t!("set.find.title") } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) }, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        let title = if find { t!("set.find.title") } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) };
+        g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        if !g.dry.get() && p.tab == SWITCHER && !find && !store && page.is_none() {
+            badge(g, tx + g.width(title, 17.0, true) + 8.0, M + 26.0, t!("set.experimental"));
+        }
 
         // 插件页的几个动作放在标题右边，滚到哪都点得到；从右往左排
         if p.tab == PLUG && !find && !store && page.is_none() {
@@ -1664,9 +1708,132 @@ impl App {
         }
     }
 
+    /// 接管 Alt+Tab 的快捷键选择：独立「窗口切换」页和快捷键页都有
+    fn switcher_hotkey(&self, r: &mut Rows) {
+        r.seg(t!("set.hotkey.switcher"), (r.l() - 32.0).max(r.x() + 110.0), &[t!("set.off"), "Alt+Tab"], Some(usize::from(self.cfg.alt_tab)), |i| Act::SwitcherKey(i == 1));
+        r.note(t!("set.hotkey.alttab.note"));
+    }
+
+    fn tab_switcher(&self, r: &mut Rows) {
+        if r.sec == 0 {
+            r.head(t!("set.apps.open"));
+            self.switcher_hotkey(r);
+            if self.cfg.alt_tab {
+                r.switch(t!("set.switcher.here"), t!("set.switcher.here.sub"), self.cfg.switcher_here, Act::Toggle("switcher_here"));
+                r.switch(t!("set.switcher.delay"), t!("set.switcher.delay.sub"), self.cfg.switcher_delay_on, Act::Toggle("switcher_delay_on"));
+                if self.cfg.switcher_delay_on {
+                    r.slide(t!("set.switcher.delay.ms"), "switcher_delay", |v| format!("{v:.0} ms"));
+                }
+                r.switch(t!("set.switcher.skip_full"), t!("set.switcher.skip_full.sub"), self.cfg.alt_tab_skip_full, Act::Toggle("alt_tab_skip_full"));
+            }
+            r.head(t!("set.apps.view"));
+            r.pick(t!("set.material"), "switcher_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
+            if self.cfg.switcher_style != 0 { r.slide(t!("set.tint"), "switcher_alpha", pc); }
+            r.slide(t!("set.radius"), "switcher_radius", auto_px);
+            return;
+        }
+        r.slide(t!("set.switcher.size"), "switcher_w", px);
+        r.slide(t!("set.switcher.cols"), "switcher_cols", |v| t!("set.switcher.cols.fmt", format!("{v:.0}")));
+        r.slide(t!("set.switcher.rows"), "switcher_rows", |v| t!("set.switcher.rows.fmt", format!("{v:.0}")));
+        r.slide(t!("set.switcher.gap"), "switcher_gap", px);
+        self.switcher_preview(r);
+        let d = Opts::default();
+        let changed = self.cfg.switcher_w != d.switcher_w
+            || self.cfg.switcher_cols != d.switcher_cols
+            || self.cfg.switcher_rows != d.switcher_rows
+            || self.cfg.switcher_gap != d.switcher_gap;
+        if changed {
+            let fg = r.g.fg();
+            r.btns(vec![(t!("set.switcher.reset"), fg, Act::SwitchReset)]);
+        }
+        r.note(t!("set.switcher.note"));
+    }
+
+    /// 窗口切换器布局实时示意图：拖动滑块时等比展示卡片排布、选中态与悬停态
+    fn switcher_preview(&self, r: &mut Rows) {
+        r.row();
+        r.seen(t!("set.switcher.preview"), "");
+        let g = r.g;
+        let top_y = r.y;
+        let left = r.x();
+        let width = r.e() - left;
+        let box_h = 204.0;
+        let total_h = box_h + 44.0;
+        if !g.dry.get() && top_y < r.bot && top_y + total_h > r.top {
+            let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+            let lay = crate::switcher::Layout::from_opts(&self.cfg.o, sw, sh);
+            let meta = format!("{:.0}×{:.0} · {} × {} · {:.0}", lay.card_w, lay.card_h, t!("set.switcher.cols.fmt", lay.max_cols), t!("set.switcher.rows.fmt", lay.max_rows), lay.gap);
+            g.text(t!("set.switcher.preview"), R::new(left, top_y + 6.0, 200.0, 22.0), 12.5, false, Al::L, g.fg2());
+            g.text(&meta, R::new(left + 120.0, top_y + 6.0, width - 120.0, 22.0), 11.5, false, Al::R, g.fg2());
+
+            let b = R::new(left, top_y + 32.0, width, box_h);
+            if g.dark {
+                g.wash(b, 12.0, &[0x182548, 0x243A73, 0x3B4C86, 0x263159].map(|c| rgba(c, 1.0)));
+            } else {
+                g.wash(b, 12.0, &[0x7AAAF4, 0x9AC5F8, 0xC6DEF9, 0xE7C9EC].map(|c| rgba(c, 1.0)));
+            }
+            g.clip(Some(b));
+            g.circle(b.x + b.w * 0.22, b.y + b.h * 0.28, 52.0, rgba(0xFF9EC4, if g.dark { 0.26 } else { 0.45 }));
+            g.circle(b.x + b.w * 0.80, b.y + b.h * 0.72, 58.0, rgba(0x7FE3D6, if g.dark { 0.22 } else { 0.48 }));
+
+            let (cols, rows) = (lay.max_cols, lay.max_rows);
+            let out = 12.0f32;
+            let foot = 22.0f32;
+            let raw_w = cols as f32 * lay.card_w + (cols - 1) as f32 * lay.gap + 2.0 * out;
+            let raw_h = rows as f32 * lay.card_h + (rows - 1) as f32 * lay.gap + 2.0 * out + foot;
+            let sc = ((b.w - 32.0) / raw_w).min((b.h - 24.0) / raw_h).clamp(0.12, 0.72);
+            let pw = raw_w * sc;
+            let ph = raw_h * sc;
+            let panel = R::new(b.x + (b.w - pw) / 2.0, b.y + (b.h - ph) / 2.0, pw, ph);
+            let look = self.pop_look(&Kind::Switcher);
+            let rad = (self.pop_rad(&Kind::Switcher) * sc).clamp(4.0, 18.0);
+            let bg_alpha = match look.0 {
+                CLEAR => 0.14,
+                SOLID => look.1.max(0.92),
+                _ => (look.1 * 0.88).clamp(0.28, 0.94),
+            };
+            let bg_c = if g.dark { rgba(0x1E1E24, bg_alpha) } else { rgba(0xF6F6F8, bg_alpha) };
+            let edge = if g.dark { rgba(0xFFFFFF, 0.16) } else { rgba(0x000000, 0.12) };
+            g.fill(panel, rad, bg_c);
+            g.stroke(panel.inset(0.4), (rad - 0.4).max(1.0), edge, 0.9);
+
+            let cw = lay.card_w * sc;
+            let ch = lay.card_h * sc;
+            let gap = lay.gap * sc;
+            let ox = panel.x + out * sc;
+            let oy = panel.y + out * sc;
+            let crad = (6.0 * sc).max(3.0);
+            let head_h = (28.0 * sc).max(6.0);
+            let pad = (8.0 * sc).max(2.0);
+            for i in 0..(cols * rows) {
+                let (c, row) = (i % cols, i / cols);
+                let card = R::new(ox + c as f32 * (cw + gap), oy + row as f32 * (ch + gap), cw, ch);
+                if i == 0 {
+                    g.fill(card, crad, g.hover());
+                    g.stroke(card.inset(0.8), (crad - 0.8).max(2.0), g.accent, 1.8);
+                } else if i == 1 {
+                    g.fill(card, crad, C { a: g.hover().a * 0.72, ..g.hover() });
+                    g.stroke(card.inset(0.4), (crad - 0.4).max(2.0), edge, 0.8);
+                    let xsz = (12.0 * sc).max(6.0);
+                    g.circle(card.x + card.w - xsz * 0.8, card.y + head_h * 0.5, xsz * 0.45, g.hover());
+                } else {
+                    g.fill(card, crad, rgba(if g.dark { 0xFFFFFF } else { 0 }, 0.05));
+                }
+                let thumb = R::new(card.x + pad, card.y + head_h, (card.w - 2.0 * pad).max(4.0), (card.h - head_h - pad).max(4.0));
+                g.fill(thumb, (4.0 * sc).max(2.0), if g.dark { rgba(0x2C2C34, 0.82) } else { rgba(0xFFFFFF, 0.82) });
+            }
+            let bar_w = (pw * 0.42).max(36.0);
+            let bar_y = panel.y + ph - (foot * sc * 0.65).max(8.0);
+            g.fill(R::new(panel.x + (pw - bar_w) / 2.0, bar_y, bar_w, 3.0), 1.5, C { a: 0.45, ..g.fg2() });
+
+            g.clip(None);
+            g.stroke(b.inset(0.5), 12.0, g.line(), 0.8);
+        }
+        r.y += total_h;
+    }
     fn tab_keys(&self, r: &mut Rows) {
         r.head(t!("set.hotkeys"));
-        // 搜索结果里只留应用面板页的那一个
+        // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
@@ -1691,6 +1858,10 @@ impl App {
         r.head(t!("set.hot"));
         for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
         r.note(t!("set.hot.note"));
+        if r.log.is_none() {
+            r.head_badge(t!("tab.switcher"), t!("set.experimental"));
+            self.switcher_hotkey(r);
+        }
     }
 
     /// 反馈问题，见 feedback.rs
@@ -2512,9 +2683,13 @@ impl App {
         if hid { self.store_seen(5); self.people_seen(); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
+            let ph = p.surf.hwnd.0 as isize;
             p.surf.raise();
             #[cfg(not(feature = "shot"))]
             unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
+            if tasks::is_fg_for(ph) {
+                self.touch_mru(ph);
+            }
         }
         self.sync_dock();
     }
@@ -2595,7 +2770,13 @@ impl App {
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
         match k {
-            0 => { self.pop = None; self.sync_dock(); }
+            0 => {
+                if let Some(p) = self.pop.take() {
+                    let h = p.surf.hwnd.0 as isize;
+                    self.mru.retain(|x| *x != h);
+                }
+                self.sync_dock();
+            }
             1 => { p.minimize(); self.dock.dirty = true; }
             _ => {
                 p.zoom ^= true;
@@ -2772,7 +2953,19 @@ impl App {
                     for v in &mut self.rest { if let Some(p) = v.pop.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
                 }
                 if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
+                if k == "switcher_style" && i > 0 { self.cfg.switcher_alpha = b(i - 1); }
                 if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
+            }
+            Act::SwitcherKey(on) => {
+                if self.cfg.alt_tab == on { return; }
+                self.cfg.alt_tab = on;
+            }
+            Act::SwitchReset => {
+                let d = Opts::default();
+                self.cfg.switcher_w = d.switcher_w;
+                self.cfg.switcher_cols = d.switcher_cols;
+                self.cfg.switcher_rows = d.switcher_rows;
+                self.cfg.switcher_gap = d.switcher_gap;
             }
             Act::Ctl(i) => self.cfg.ctl_flip(i),
             Act::CtlMove(i, d) => self.cfg.ctl_shift(i, d),

@@ -278,11 +278,13 @@ pub fn key_for(exe: &str, aumid: &str) -> String {
 pub struct Tasks {
     cache: HashMap<isize, (u32, String, String, Option<(Prog, String)>)>,
     vdm: Option<IVirtualDesktopManager>,
+    /// 最近一次枚举到的真实 Z 序（前到后），排序前保存给 Alt+Tab 使用
+    pub z_order: Vec<isize>,
 }
 
 impl Tasks {
     pub fn new() -> Tasks {
-        Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }
+        Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }, z_order: vec![] }
     }
 
     /// 会不会出现在任务栏上；会的话，是不是在别的虚拟桌面上
@@ -341,7 +343,8 @@ impl Tasks {
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
         crate::view::keep_mons(|k| out.iter().any(|w| w.hwnd == k));
-        // Z 序会变，按句柄排序保证稳定
+        // Z 序会变，先留一份给 Alt+Tab，再按句柄排序保证 Dock 稳定
+        self.z_order = out.iter().map(|w| w.hwnd).collect();
         out.sort_by_key(|w| w.hwnd);
         out
     }
@@ -463,6 +466,19 @@ fn bring_back(h: HWND) {
 fn command(h: isize, c: u32, op: Op) {
     let r = unsafe { PostMessageW(Some(hw(h)), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0)) };
     if r.is_err_and(|e| e.code() == E_ACCESSDENIED) { admin::send(op, h); }
+}
+pub fn is_window(h: isize) -> bool { h != 0 && unsafe { IsWindow(Some(hw(h))).as_bool() } }
+/// 预检本进程是否具备向目标窗口直接投递消息的权限（WM_NULL 零副作用；UIPI 拒绝时返回 false）
+pub fn can_direct_close(h: isize) -> bool {
+    is_window(h) && unsafe { PostMessageW(Some(hw(h)), WM_NULL, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+/// 当前前台窗口是否为 h 本身或其拥有的顶层窗口
+pub fn is_fg_for(h: isize) -> bool {
+    if !is_window(h) { return false; }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() { return false; }
+    let target = hw(h);
+    fg == target || unsafe { GetAncestor(fg, GA_ROOT) } == target || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == target
 }
 pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
 pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }
