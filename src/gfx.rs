@@ -890,8 +890,6 @@ pub struct Surface {
     pub fx: std::cell::Cell<(f32, i32, i32)>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
-    /// 上一次同步给底层玻璃窗口的物理位置和尺寸，避免原地重绘时重复 SetWindowPos
-    under_rect: std::cell::Cell<(i32, i32, i32, i32)>,
 }
 
 /// 本该落在整像素上、只差浮点误差的，对齐过去
@@ -1057,11 +1055,13 @@ impl Surface {
         self.raise();
         true
     }
+    /// 底层玻璃窗口已经在位就不重复移动；按它的真实位置判断，睡眠、插拔显示器后被系统挪走也能归位
     fn place_under(&self, x: i32, y: i32, w: i32, h: i32) {
-        let next = (x, y, w, h);
-        if self.under_rect.replace(next) == next { return; }
-        if let Some(h0) = self.under() {
-            unsafe { let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER); }
+        let Some(h0) = self.under() else { return };
+        let mut r = RECT::default();
+        unsafe {
+            if GetWindowRect(h0, &mut r).is_ok() && (r.left, r.top, r.right - r.left, r.bottom - r.top) == (x, y, w, h) { return; }
+            let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
     }
     /// 只移动，不重绘
@@ -1089,7 +1089,7 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0), under_rect: Default::default() })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -1294,7 +1294,7 @@ impl Surface {
                 hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
-                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(), under_rect: self.under_rect.clone(),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
             };
             let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
             #[cfg(feature = "shot")]
