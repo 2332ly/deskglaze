@@ -514,7 +514,7 @@ unsafe impl Allocator for Capped {
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
 #[derive(Clone, Debug, PartialEq)]
-struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool }
+struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool, /** 在哪块屏，空的是主位 */ screen: String }
 type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
 type DirtyPeers = Rc<RefCell<Vec<String>>>;
 
@@ -525,7 +525,7 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
     for pid in keys {
         if let Some(list) = map.get(pid) {
             for l in list.iter().filter(|l| l.w >= 1.0 && l.h >= 1.0) {
-                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit));
+                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{},\"screen\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit, quote(&l.screen)));
             }
         }
     }
@@ -764,6 +764,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                 let num = |s: Option<&str>, lo: f32, hi: f32| s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi));
                 let (nx, ny, nw, nh) = (num(it.next(), -20000.0, 20000.0), num(it.next(), -20000.0, 20000.0), num(it.next(), 0.0, 20000.0), num(it.next(), 0.0, 20000.0));
                 let nhit = it.next().and_then(|t| match t { "1" => Some(true), "0" => Some(false), _ => None });
+                // 前面带个 @ 才是写了
+                let on = it.next().and_then(|t| t.strip_prefix('@')).map(|t| cut(t, 40));
                 let list = map.entry(q.id.clone()).or_default();
                 if let Some(item) = list.iter_mut().find(|l| l.name == short) {
                     let prev = item.clone();
@@ -772,9 +774,10 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                     if let Some(w) = nw { item.w = w; }
                     if let Some(h) = nh { item.h = h; }
                     if let Some(hit) = nhit { item.hit = hit; }
+                    if let Some(on) = on { item.screen = on; }
                     moved = *item != prev;
                 } else if list.len() < 16 {
-                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true) });
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true), screen: on.unwrap_or_default() });
                     moved = true;
                 }
             }
@@ -787,12 +790,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
-    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64| -> rquickjs::Result<()> {
+    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64, on: String| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if !(id >= 1.0 && id <= u32::MAX as f64) { return Ok(()); }
         let n = |v: f64| if v.is_finite() { format!("{:.1}", v.clamp(-1000.0, 1000.0)) } else { "null".into() };
-        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}", id as u32, n(x), n(y)));
+        let on = if on.is_empty() { on } else { format!(",\"screen\":{}", quote(&cut(&on, 40))) };
+        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}{on}", id as u32, n(x), n(y)));
         Ok(())
     })?)?;
     let q = s.clone();
@@ -962,10 +966,10 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
+    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
-  dock: { poke: (id, v) => n.poke(Number(id), v == null ? NaN : Number(v.x) || 0, v == null ? NaN : Number(v.y) || 0) },
+  dock: { poke: (id, v) => { const no = v == null || v.x == null && v.y == null; n.poke(Number(id), no ? NaN : Number(v.x) || 0, no ? NaN : Number(v.y) || 0, S(v?.screen ?? '')); } },
   peers: (id = '') => parse(n.peers(text(id))),
   send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
   hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
@@ -1309,10 +1313,10 @@ mod tests {
     #[test]
     fn pokes() {
         let mut t = T::new("pokes");
-        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); });";
+        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); desk.dock.poke(i.id, { screen: 'ab' }); });";
         let go = |id: &str| format!("{{\"t\":\"event\",\"id\":\"{id}\",\"name\":\"space\",\"data\":{{\"dock\":{{\"items\":[{{\"id\":4}}]}}}}}}");
         t.load("a", src, "\"layer\"");
-        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}");
+        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null,\"screen\":\"ab\"}");
         t.load("b", src, "");
         assert!(t.send(&go("b")).contains("permissions=layer"));
     }
@@ -1694,6 +1698,10 @@ mod tests {
         assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
         assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
         assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
+        // 说了在哪块屏，之后只改位置时还记得
+        t.load("s", "desk.on('act', () => { desk.layer('p', { x: 1, w: 9, h: 9, screen: 'ab' }); desk.layer('p', { x: 2 }); });", "\"layer\"");
+        t.load("r", "desk.on('peers', l => { const p = l.find(p => p.id === 's'); if (p) desk.sub('on:' + p.screen + p.x); });", "\"layer\"");
+        assert!(t.act("s", "go").contains(r#""sub":"on:ab2""#));
     }
     #[test]
     fn peer_layers_follow() {

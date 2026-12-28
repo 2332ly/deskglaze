@@ -2605,7 +2605,7 @@ impl App {
     /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
     pub(crate) fn raise_view_chrome(&self, chrome: &Surface) {
         let mut raised = vec![Obstruction::new(chrome)];
-        if !self.home_full() { self.raise_top_layers(chrome, &mut raised); }
+        if !self.full { self.raise_top_layers(chrome, &mut raised); }
         self.raise_sensors(raised);
     }
 

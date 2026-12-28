@@ -525,7 +525,7 @@ pub fn run() {
                 with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
             }
             // 插件的图层都在哪、多大
-            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, (l.surf.x, l.surf.y), l.surf.w, l.surf.h, l.surf.scale, l.surf.shown.get())).collect::<Vec<_>>()))),
             // 拖桌面小组件：laydrag:插件/横,竖（逻辑像素）；laypick:插件,插件 选中；layalign:方式 对齐
             "laydrag" => {
                 let (id, d) = v.split_once('/').unwrap_or((v, "0,0"));
