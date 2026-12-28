@@ -270,7 +270,7 @@ fn quiet(h: HWND, on: bool) -> bool {
     let r = unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) };
     let ok = r.is_ok();
     // 以管理员身份运行的窗口（任务管理器）不让我们改，请管理员助手代劳
-    if r.is_err_and(|e| e.code() == E_ACCESSDENIED) {
+    if r.is_err_and(|e| walled(e.code(), unsafe { IsWindow(Some(h)) }.as_bool())) {
         let id = h.0 as isize;
         let mut v = HIGH.lock().unwrap();
         if on == v.contains(&id) { return true; }
@@ -284,6 +284,8 @@ fn quiet(h: HWND, on: bool) -> bool {
     }
     ok
 }
+/// 是不是因为窗口权限更高才被拒绝：有的系统说「拒绝访问」，有的说「句柄无效」，而窗口明明还在
+fn walled(e: windows::core::HRESULT, alive: bool) -> bool { alive && (e == E_ACCESSDENIED || e == E_HANDLE) }
 /// 由管理员助手代为关掉系统过渡的窗口；其中一直照看着的（窗口不让我们打标记，只能记在这里）
 static HIGH: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static HIGH_CALM: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -612,10 +614,15 @@ fn shield_up(id: isize) -> bool {
         if !send_shield(sh, WM_SHIELD_HIDE, true, 100, 0, 0) { return false; }
         unsafe { let _ = DwmFlush(); }
     }
+    let Some(hbmp) = snap(r) else { return false };
+    shield_put(id, r, hbmp)
+}
+/// 拍下屏幕上的一块
+fn snap(r: RECT) -> Option<isize> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let hbmp = unsafe {
+    unsafe {
         let sdc = GetDC(None);
-        if sdc.0.is_null() { return false; }
+        if sdc.0.is_null() { return None; }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -630,12 +637,12 @@ fn shield_up(id: isize) -> bool {
         };
         let mut bits = std::ptr::null_mut();
         let bmp = CreateDIBSection(Some(sdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-        let Ok(bmp) = bmp else { ReleaseDC(None, sdc); return false; };
+        let Ok(bmp) = bmp else { ReleaseDC(None, sdc); return None; };
         let mdc = CreateCompatibleDC(Some(sdc));
         if mdc.0.is_null() {
             let _ = DeleteObject(bmp.into());
             ReleaseDC(None, sdc);
-            return false;
+            return None;
         }
         let old = SelectObject(mdc, bmp.into());
         let ok = BitBlt(mdc, 0, 0, w, h, Some(sdc), r.left, r.top, SRCCOPY).is_ok();
@@ -643,9 +650,13 @@ fn shield_up(id: isize) -> bool {
         SelectObject(mdc, old);
         let _ = DeleteDC(mdc);
         ReleaseDC(None, sdc);
-        if !ok { let _ = DeleteObject(bmp.into()); return false; }
-        bmp.0 as isize
-    };
+        if !ok { let _ = DeleteObject(bmp.into()); return None; }
+        Some(bmp.0 as isize)
+    }
+}
+/// 把拍好的画面盖上去，画面归这里管
+fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
+    let sh = SHIELD.lock().unwrap().hwnd;
     let my_gen = {
         let mut st = SHIELD.lock().unwrap();
         st.gen = st.gen.wrapping_add(1);
@@ -687,6 +698,39 @@ fn shield_up(id: isize) -> bool {
     let tid = EYE_TID.load(Ordering::Relaxed);
     if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, EYE_TICK, WPARAM(0), LPARAM(0)); } }
     true
+}
+/// 新窗口刚创建、还没露面时拍下的背后画面：(窗口, 图, 范围, 何时)。
+/// 应用露面时常常正忙，藏不了它，而系统会先画出一块底色：这段空当用它盖住
+static PLATE: Mutex<Option<(isize, isize, RECT, Instant)>> = Mutex::new(None);
+fn plate_swap(n: Option<(isize, isize, RECT, Instant)>) {
+    if let Some(o) = std::mem::replace(&mut *PLATE.lock().unwrap(), n) { unsafe { let _ = DeleteObject(HGDIOBJ(o.1 as _)); } }
+}
+fn plate_drop(id: isize) {
+    let mine = PLATE.lock().unwrap().is_some_and(|p| p.0 == id);
+    if mine { plate_swap(None); }
+}
+/// 窗口刚创建：有画面在飞时不拍，会把它们拍进去
+fn plate_make(id: isize) {
+    if FLYING.load(Ordering::Relaxed) != 0 || SHIELD.lock().unwrap().until.is_some() { return; }
+    let Some(r) = expected_rect(hw(id)) else { return };
+    if let Some(b) = snap(r) { plate_swap(Some((id, b, r, Instant::now()))); }
+}
+/// 窗口露面了却藏不了：先盖住。露面的位置和拍的时候对不上就算了
+fn plate_use(id: isize) -> bool {
+    let p = { let mut p = PLATE.lock().unwrap(); if p.is_some_and(|p| p.0 == id) { p.take() } else { None } };
+    let Some((_, b, r, _)) = p else { return false };
+    let free = { let s = SHIELD.lock().unwrap(); s.hwnd != 0 && s.until.is_none() };
+    if !free || FLYING.load(Ordering::Relaxed) != 0 || expected_rect(hw(id)) != Some(r) {
+        unsafe { let _ = DeleteObject(HGDIOBJ(b as _)); }
+        return false;
+    }
+    shield_put(id, r, b)
+}
+/// 一直没露面的不留着；返回还有没有
+fn plate_tick() -> bool {
+    let old = PLATE.lock().unwrap().map(|p| p.3.elapsed() > WAIT);
+    if old == Some(true) { plate_swap(None); }
+    old == Some(false)
 }
 unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -911,6 +955,7 @@ pub fn eye(ui: HWND) {
                 keys(false);
                 for k in hook.iter_mut().filter(|k| !k.0.is_null()) { let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(*k); *k = HWINEVENTHOOK::default(); }
                 shield_down(0, false);
+                plate_swap(None);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
                 let v = std::mem::take(&mut *PREP.lock().unwrap());
                 for (id, _, _, faded) in v { release_or_defer(id, faded); }
@@ -938,8 +983,8 @@ pub fn eye(ui: HWND) {
                     v.is_empty()
                 };
                 let sh_left = shield_tick();
-                let (waiting, slow, stood) = (early(), patient(), usher());
-                if !waiting && !slow && !stood && !sh_left && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
+                let (waiting, slow, stood, plate) = (early(), patient(), usher(), plate_tick());
+                if !plate && !waiting && !slow && !stood && !sh_left && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
             } else { DispatchMessageW(&m); }
         }
     });
@@ -1144,6 +1189,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
             STRIP.lock().unwrap().retain(|x| *x != id);
             PREP.lock().unwrap().retain(|x| x.0 != id);
             FRESH.lock().unwrap().retain(|x| *x != id);
+            plate_drop(id);
             DULL.lock().unwrap().retain(|x| *x != id);
             shield_down(id, false);
             return;
@@ -1157,6 +1203,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         // 刚创建或刚隐藏。已经在显示的来不及了
         if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && quiet(h, true) {
             if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
+            if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
             let done = faded || shield_active(id);
             let mut v = PREP.lock().unwrap();
@@ -1184,7 +1231,9 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         return;
     }
     let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
-    if hold(h, at, done, faded, fresh) { return; }
+    let held = hold(h, at, done, faded, fresh);
+    plate_drop(id);
+    if held { return; }
     shield_down(id, false);
     release_or_defer(id, faded);
 }
@@ -1551,7 +1600,7 @@ unsafe fn hold(h: HWND, at: u32, done: bool, mut faded: bool, fresh: bool) -> bo
         HoldAct::LateVeil => {
             if !awake(h, LATE.saturating_sub(late()).max(1)) {
                 // 冷启动时应用常常从创建窗口一路忙到显示之后：放进慢队列接着等
-                if blank { SLOW.lock().unwrap().push((h.0 as isize, Instant::now())); tick(); return true; }
+                if blank { plate_use(h.0 as isize); SLOW.lock().unwrap().push((h.0 as isize, Instant::now())); tick(); return true; }
                 miss("打开", h, "应用正忙，来不及藏");
                 return false;
             }
@@ -1589,10 +1638,14 @@ fn patient() -> bool {
         if !gone && t.elapsed() <= PATIENT && !awake(h, 2) { continue; }
         SLOW.lock().unwrap().retain(|x| x.0 != id);
         if !gone && t.elapsed() <= PATIENT && !layered(h) && fade(h, true) {
-            log(&format!("打开动画: 应用忙了 {} 毫秒才藏住 [{}]", t.elapsed().as_millis(), tasks::class_of(h)));
+            let covered = shield_active(id);
+            log(&format!("打开动画: 应用忙了 {} 毫秒才藏住{} [{}]", t.elapsed().as_millis(), if covered { "，已盖住" } else { "" }, tasks::class_of(h)));
+            // 藏住的样子上了屏再撤遮罩，动画期间背后仍是活的画面
+            if covered { unsafe { let _ = DwmFlush(); } shield_down(id, true); }
             keep(h, true);
             continue;
         }
+        shield_down(id, false);
         quiet(h, false);
         if !gone { miss("打开", h, if t.elapsed() > PATIENT { "应用忙了太久，没能藏住" } else { "藏不住" }); }
     }
@@ -3092,6 +3145,12 @@ mod tests {
             assert!(v.iter().zip(&all).all(|(c, a)| mid(c) == a.1));
             for a in all { let _ = DestroyWindow(a.0); }
         }
+    }
+    #[test]
+    fn walled_means_higher_rights() {
+        assert!(walled(E_ACCESSDENIED, true) && walled(E_HANDLE, true));
+        // 窗口已经没了、别的错误：和权限无关
+        assert!(!walled(E_HANDLE, false) && !walled(E_ACCESSDENIED, false) && !walled(E_FAIL, true));
     }
     /// 收起来再显示，每次都要真的置顶：cargo test live_top -- --ignored --nocapture
     #[test] #[ignore]
