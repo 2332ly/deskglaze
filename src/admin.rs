@@ -109,6 +109,10 @@ pub fn stop() {
 fn quit() { if let Some(a) = find() { unsafe { let _ = PostMessageW(Some(a), WM_DO, WPARAM(Op::Quit as usize), LPARAM(0)); } } }
 
 pub fn installed() -> bool { folder().is_some_and(|d| d.join(EXE).exists()) }
+/// 装过或仍留有运行中的管理员助手/计划任务，卸载时才需要提权清理
+pub fn needs_uninstall() -> bool {
+    installed() || find().is_some() || task_name().is_some_and(|n| schtasks(&["/query", "/tn", &n]))
+}
 
 fn run_task() -> bool { installed() && task_name().is_some_and(|n| schtasks(&["/run", "/tn", &n])) }
 
@@ -129,7 +133,9 @@ fn elevate(arg: &str) -> bool {
         r.is_ok() && c == 0
     }
 }
-pub fn remove() { elevate("--admin-uninstall"); }
+pub fn remove() {
+    if raised() { let _ = uninstall(); } else { elevate("--admin-uninstall"); }
+}
 /// 换成当前版本的助手。取消了也没关系，旧的还在
 pub fn update() { if elevate("--admin-install") { run_task(); } }
 
@@ -227,6 +233,7 @@ fn install() -> Option<()> {
 }
 
 fn uninstall() -> Option<()> {
+    quit();
     let dir = folder()?;
     schtasks(&["/delete", "/f", "/tn", &task_name()?]);
     let exe = dir.join(EXE);

@@ -1,0 +1,347 @@
+//! 安装版支持：退出并还原桌面（--restore / --uninstall）、清理自启动与管理员助手，
+//! 以及在线更新后同步 Windows「已安装的应用」里的版本号。
+//!
+//! 与 Inno Setup 脚本的约定：
+//! - 仅当前用户安装（HKCU），64 位安装模式，AppId = DeskGlaze
+//! - 卸载注册表键为 HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskGlaze_is1
+//! - UninstallDisplayName 固定为 DeskGlaze，版本由 DisplayVersion 承载
+use crate::config::log;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DeskGlaze_is1");
+const OLD_CTL_CLASS: PCWSTR = w!("PerfreeDockCtl");
+const MUTEX_CUR: PCWSTR = w!("Local\\DeskGlaze");
+const MUTEX_OLD: PCWSTR = w!("Local\\PerfreeDock");
+
+// ---------- 路径规范化 ----------
+
+/// 统一比较用的路径：去 \\?\ 前缀、斜杠统一、去末尾斜杠（保留盘符根 C:\）、转小写
+fn norm_path(s: &str) -> String {
+    let s = s.trim();
+    let mut s = if let Some(u) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{u}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    };
+    s = s.replace('/', "\\");
+    while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
+    let (a, b) = (norm_path(a), norm_path(b));
+    !a.is_empty() && a == b
+}
+
+// ---------- 已安装的应用版本号同步 ----------
+
+fn reg_sz(hkey: HKEY, sub: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut b = [0u16; 1024];
+    let mut n = size_of_val(&b) as u32;
+    unsafe { RegGetValueW(hkey, sub, name, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }
+        .is_ok()
+        .then(|| String::from_utf16_lossy(&b[..n as usize / 2]).trim_end_matches('\0').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn set_sz(k: HKEY, name: PCWSTR, val: &str) -> bool {
+    let bytes: Vec<u8> = val.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    unsafe { RegSetValueExW(k, name, None, REG_SZ, Some(&bytes)) }.is_ok()
+}
+
+fn set_u32(k: HKEY, name: PCWSTR, val: u32) {
+    let bytes = val.to_le_bytes();
+    unsafe { let _ = RegSetValueExW(k, name, None, REG_DWORD, Some(&bytes)); }
+}
+
+fn install_dir_of(hkey: HKEY, sub: PCWSTR) -> Option<String> {
+    reg_sz(hkey, sub, w!("InstallLocation")).or_else(|| reg_sz(hkey, sub, w!("Inno Setup: App Path")))
+}
+
+/// 当前程序是不是通过安装版装进来的那一份
+pub fn is_installed_exe(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else { return false };
+    install_dir_of(HKEY_CURRENT_USER, UNINSTALL_KEY).is_some_and(|loc| same_path(&dir.to_string_lossy(), &loc))
+}
+
+fn needs_sync(install_dir: &str, exe: &Path, recorded: Option<&str>, ver: &str) -> bool {
+    exe.parent().is_some_and(|d| same_path(&d.to_string_lossy(), install_dir)) && recorded != Some(ver)
+}
+
+fn sync_key(k: HKEY, exe: &Path, ver: &str) -> bool {
+    let Some(loc) = install_dir_of(k, PCWSTR::null()) else { return false };
+    let recorded = reg_sz(k, PCWSTR::null(), w!("DisplayVersion"));
+    if !needs_sync(&loc, exe, recorded.as_deref(), ver) { return false; }
+    if !set_sz(k, w!("DisplayVersion"), ver) { return false; }
+    if let Some((maj, min, _)) = crate::update::ver(ver) {
+        set_u32(k, w!("MajorVersion"), maj);
+        set_u32(k, w!("MinorVersion"), min);
+        set_u32(k, w!("VersionMajor"), maj);
+        set_u32(k, w!("VersionMinor"), min);
+    }
+    true
+}
+
+/// 在线更新后启动时，把安装版登记的 DisplayVersion 同步成当前版本。
+/// 便携版、开发版或安装键不存在时什么也不写。
+pub fn sync_version() {
+    if cfg!(feature = "shot") { return; }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut k = HKEY::default();
+    // 只打开已存在的键，绝不新建
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, UNINSTALL_KEY, None, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut k) }.is_err() {
+        return;
+    }
+    let ver = env!("CARGO_PKG_VERSION");
+    let updated = sync_key(k, &exe, ver);
+    unsafe { let _ = RegCloseKey(k); }
+    if updated { log(&format!("已同步安装版本号: {ver}")); }
+}
+
+// ---------- 退出并还原 ----------
+
+fn ctl_windows(class: PCWSTR) -> Vec<(HWND, u32)> {
+    let me = std::process::id();
+    let (mut v, mut after) = (vec![], None);
+    for _ in 0..64 {
+        let Ok(h) = (unsafe { FindWindowExW(None, after, class, w!("main")) }) else { break };
+        if h.0.is_null() { break; }
+        let pid = crate::taskbar::pid_of(h);
+        if pid != 0 && pid != me { v.push((h, pid)); }
+        after = Some(h);
+    }
+    v
+}
+
+fn main_windows() -> Vec<(HWND, u32)> {
+    let mut v = ctl_windows(crate::CTL_CLASS);
+    v.extend(ctl_windows(OLD_CTL_CLASS));
+    v
+}
+
+fn push_target(targets: &mut Vec<String>, exe: &Path) {
+    for p in [exe.to_path_buf(), crate::update::side(exe, "old")] {
+        let n = norm_path(&p.to_string_lossy());
+        if !n.is_empty() && !targets.contains(&n) { targets.push(n); }
+    }
+}
+
+fn pids_of_exes(targets: &[String]) -> Vec<u32> {
+    if targets.is_empty() { return vec![]; }
+    let me = std::process::id();
+    let mut pids = vec![0u32; 1024];
+    let mut needed = 0u32;
+    loop {
+        let cb = (pids.len() * size_of::<u32>()) as u32;
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut needed) }.is_err() { return vec![]; }
+        let count = needed as usize / size_of::<u32>();
+        if count < pids.len() || pids.len() >= 16384 {
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    pids.into_iter()
+        .filter(|&pid| pid != 0 && pid != me)
+        .filter(|&pid| crate::update::image(pid).is_some_and(|p| targets.contains(&norm_path(&p.to_string_lossy()))))
+        .collect()
+}
+
+fn mutex_free(name: PCWSTR) -> bool {
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) } {
+        Ok(h) => { unsafe { let _ = CloseHandle(h); } false }
+        Err(e) => e.code() == ERROR_FILE_NOT_FOUND.to_hresult(),
+    }
+}
+
+fn wait_pids(pids: &[u32], timeout: Duration, force_kill: bool) {
+    let me = std::process::id();
+    let deadline = Instant::now() + timeout;
+    for &pid in pids {
+        if pid == 0 || pid == me { continue; }
+        let ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
+        unsafe {
+            let mut can_kill = force_kill;
+            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid).or_else(|_| {
+                can_kill = false;
+                OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+            });
+            let Ok(h) = h else { continue };
+            if WaitForSingleObject(h, ms) == WAIT_TIMEOUT && can_kill {
+                let _ = TerminateProcess(h, 1);
+                WaitForSingleObject(h, 3000);
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// 请正在运行的 DeskGlaze（含旧版 Perfree Dock）退出，等到主进程、守护进程和子进程全部结束，
+/// 再兜底还原任务栏、窗口特效、系统横幅和桌面图标。
+pub fn stop_and_restore() {
+    let mut targets = vec![];
+    if let Ok(me) = std::env::current_exe() { push_target(&mut targets, &me); }
+
+    let mut closed = vec![];
+    let mut main_pids = vec![];
+    for (h, pid) in main_windows() {
+        if let Some(p) = crate::update::image(pid) { push_target(&mut targets, &p); }
+        if !main_pids.contains(&pid) { main_pids.push(pid); }
+        if !closed.contains(&(h.0 as isize)) {
+            closed.push(h.0 as isize);
+            unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        }
+    }
+    wait_pids(&main_pids, Duration::from_secs(15), true);
+
+    // 等守护进程、插件宿主等子进程自然收尾并释放 exe 文件锁；若中途又拉起主窗口，一并请它退出
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let extra = main_windows();
+        for &(h, pid) in &extra {
+            if let Some(p) = crate::update::image(pid) { push_target(&mut targets, &p); }
+            if !closed.contains(&(h.0 as isize)) {
+                closed.push(h.0 as isize);
+                unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            }
+        }
+        let rest = pids_of_exes(&targets);
+        if extra.is_empty() && rest.is_empty() && mutex_free(MUTEX_CUR) && mutex_free(MUTEX_OLD) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let mut kill = rest;
+            for &(_, pid) in &extra { if !kill.contains(&pid) { kill.push(pid); } }
+            wait_pids(&kill, Duration::ZERO, true);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    crate::taskbar::restore(true);
+    crate::fx::rescue();
+    crate::notify::quit();
+    // 只有上次没来得及还原桌面图标时才等 Explorer 排完再放回
+    if crate::config::dir().join("desktop.state").exists() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    crate::desk::restore();
+}
+
+/// 供 --restore / 恢复脚本调用：关闭运行中的实例并还原桌面
+pub fn restore() {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    stop_and_restore();
+    if com { unsafe { CoUninitialize(); } }
+}
+
+/// 供安装包卸载阶段调用：彻底退出并还原桌面、清理自启动、按需卸载管理员助手
+pub fn uninstall() {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    stop_and_restore();
+    crate::autostart::clear_all();
+    if crate::admin::needs_uninstall() { crate::admin::remove(); }
+    if com { unsafe { CoUninitialize(); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::HSTRING;
+
+    #[test]
+    fn path_normalize_and_compare() {
+        assert!(same_path(r"C:\Users\Alice\AppData\Local\Programs\DeskGlaze\", r"c:/users/alice/AppData/Local/Programs/DeskGlaze"));
+        assert!(same_path(r"\\?\C:\Users\Alice\DeskGlaze\", r"C:\Users\Alice\DeskGlaze"));
+        assert!(same_path(r"\\?\UNC\srv\share\DeskGlaze\", r"\\SRV\share\DeskGlaze"));
+        assert!(same_path(r"C:\", r"c:\\"));
+        assert!(same_path(r"C:\Users\测试\DeskGlaze\", r"c:/users/测试/deskglaze"));
+        assert!(!same_path(r"C:\", r"C:\DeskGlaze"));
+        assert!(!same_path(r"D:\Portable\DeskGlaze", r"C:\Users\Alice\AppData\Local\Programs\DeskGlaze"));
+        assert!(!same_path("", ""));
+        assert!(!same_path("   ", "   "));
+        assert!(!same_path(r"\\\", r"\\\"));
+    }
+
+    #[test]
+    fn needs_sync_decisions() {
+        let loc = r"C:\Users\Alice\AppData\Local\Programs\DeskGlaze\";
+        let installed = Path::new(r"C:\Users\Alice\AppData\Local\Programs\DeskGlaze\deskglaze.exe");
+        let portable = Path::new(r"D:\Portable\DeskGlaze\deskglaze.exe");
+        assert!(needs_sync(loc, installed, Some("0.2.5"), "0.2.6"));
+        assert!(needs_sync(loc, installed, None, "0.2.6"));
+        // 更新回退到旧版本时也能同步回去
+        assert!(needs_sync(loc, installed, Some("0.2.6"), "0.2.5"));
+        assert!(!needs_sync(loc, installed, Some("0.2.6"), "0.2.6"));
+        assert!(!needs_sync(loc, portable, Some("0.2.5"), "0.2.6"));
+        assert!(!needs_sync(loc, Path::new("deskglaze.exe"), Some("0.2.5"), "0.2.6"));
+    }
+
+    #[test]
+    fn sync_key_updates_only_matching_install() {
+        struct TempKey { sub: HSTRING, h: HKEY }
+        impl Drop for TempKey {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.h.is_invalid() { let _ = RegCloseKey(self.h); }
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &self.sub);
+                }
+            }
+        }
+        fn reg_u32(k: HKEY, name: PCWSTR) -> Option<u32> {
+            let (mut x, mut n) = (0u32, 4u32);
+            unsafe { RegGetValueW(k, PCWSTR::null(), name, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }
+                .is_ok()
+                .then_some(x)
+        }
+
+        let sub = HSTRING::from(format!("Software\\DeskGlazeTestInstall_{}", std::process::id()));
+        let mut h = HKEY::default();
+        assert!(unsafe {
+            RegCreateKeyExW(HKEY_CURRENT_USER, &sub, None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, None, &mut h, None)
+        }.is_ok());
+        let g = TempKey { sub, h };
+
+        let dir = r"C:\Users\Test\AppData\Local\Programs\DeskGlaze\";
+        let installed = Path::new(r"C:\Users\Test\AppData\Local\Programs\DeskGlaze\deskglaze.exe");
+        let portable = Path::new(r"D:\Portable\DeskGlaze\deskglaze.exe");
+
+        assert!(set_sz(g.h, w!("InstallLocation"), dir));
+        assert!(set_sz(g.h, w!("DisplayVersion"), "0.2.4"));
+
+        // 便携版路径不匹配，不能改写安装版记录
+        assert!(!sync_key(g.h, portable, "0.2.5"));
+        assert_eq!(reg_sz(g.h, PCWSTR::null(), w!("DisplayVersion")).as_deref(), Some("0.2.4"));
+
+        // 安装版路径匹配，同步 DisplayVersion 与四个版本 DWORD
+        assert!(sync_key(g.h, installed, "0.2.5"));
+        assert_eq!(reg_sz(g.h, PCWSTR::null(), w!("DisplayVersion")).as_deref(), Some("0.2.5"));
+        assert_eq!(reg_u32(g.h, w!("MajorVersion")), Some(0));
+        assert_eq!(reg_u32(g.h, w!("MinorVersion")), Some(2));
+        assert_eq!(reg_u32(g.h, w!("VersionMajor")), Some(0));
+        assert_eq!(reg_u32(g.h, w!("VersionMinor")), Some(2));
+
+        // 版本一致时不再重复写入
+        assert!(!sync_key(g.h, installed, "0.2.5"));
+
+        // InstallLocation 缺失时退回 Inno Setup: App Path
+        unsafe { let _ = RegDeleteValueW(g.h, w!("InstallLocation")); }
+        assert!(set_sz(g.h, w!("Inno Setup: App Path"), r"C:\Users\Test\AppData\Local\Programs\DeskGlaze"));
+        assert!(sync_key(g.h, installed, "1.3.0"));
+        assert_eq!(reg_sz(g.h, PCWSTR::null(), w!("DisplayVersion")).as_deref(), Some("1.3.0"));
+        assert_eq!(reg_u32(g.h, w!("MajorVersion")), Some(1));
+        assert_eq!(reg_u32(g.h, w!("MinorVersion")), Some(3));
+        assert_eq!(reg_u32(g.h, w!("VersionMajor")), Some(1));
+        assert_eq!(reg_u32(g.h, w!("VersionMinor")), Some(3));
+    }
+}

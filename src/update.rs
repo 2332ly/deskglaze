@@ -316,7 +316,7 @@ fn install(ui: isize, src: usize, own: String) {
 // ---------- 替换 exe ----------
 
 /// 与 exe 同在一个文件夹、只有本模块会用的名字；不碰主人自己留的 *.old.exe
-fn side(exe: &Path, k: &str) -> PathBuf { exe.with_file_name(format!("{}.update-{k}.exe", exe.file_stem().unwrap_or_default().to_string_lossy())) }
+pub(crate) fn side(exe: &Path, k: &str) -> PathBuf { exe.with_file_name(format!("{}.update-{k}.exe", exe.file_stem().unwrap_or_default().to_string_lossy())) }
 /// 看护由 *.update-old.exe 得知原来的名字
 fn origin(me: &Path) -> Option<PathBuf> { Some(me.with_file_name(format!("{}.exe", me.file_name()?.to_str()?.strip_suffix(".update-old.exe")?))) }
 /// 杀毒软件可能正在扫描刚写好的文件，多试几次
@@ -402,7 +402,7 @@ fn running() -> Vec<u32> {
     }
     v
 }
-fn image(pid: u32) -> Option<PathBuf> {
+pub(crate) fn image(pid: u32) -> Option<PathBuf> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut b, mut n) = ([0u16; 1024], 1024);
