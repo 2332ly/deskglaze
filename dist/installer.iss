@@ -80,6 +80,8 @@ chinesesimplified.UninstallPartialAdmin=- 管理员助手未被卸载（可能�
 english.UninstallPartialAdmin=- Admin Helper was not removed (UAC may have been cancelled); its files are in Program Files\DeskGlaze and its task is named DeskGlaze Admin Helper.
 chinesesimplified.UninstallExecFailed=- 未能启动卸载清理程序，请手动检查任务栏、自启动项与管理员助手状态。
 english.UninstallExecFailed=- Could not run the uninstall helper; please check your taskbar, autostart entry, and Admin Helper manually.
+chinesesimplified.UninstallDataDeleteFailed=- 部分配置、插件或日志文件因被占用未能删除，请手动清理 %APPDATA%\DeskGlaze。
+english.UninstallDataDeleteFailed=- Some settings, plugins, or logs could not be removed (files may be in use); please delete %APPDATA%\DeskGlaze manually.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -113,6 +115,7 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   RemoveUserData: Boolean;
+  DataDeleteFailed: Boolean;
   UninstallExecOk: Boolean;
   UninstallExitCode: Integer;
 
@@ -128,12 +131,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  TmpName, TmpExe, AppExe: String;
+  TmpName, TmpExe: String;
   ResultCode: Integer;
 begin
   Result := '';
-  AppExe := ExpandConstant('{app}\deskglaze.exe');
-  // 从便携版或旧版切换安装时，先用安装包自带的新版二进制平滑退出并还原任务栏
+  // 从便携版或旧版切换安装时，只运行安装包自带的可信新版程序平滑退出并还原任务栏
   if (FindWindowByClassName('DeskGlazeCtl') <> 0) or
      (FindWindowByClassName('PerfreeDockCtl') <> 0) then
   begin
@@ -145,9 +147,6 @@ begin
     TmpExe := ExpandConstant('{tmp}\' + TmpName);
     Exec(TmpExe, '--restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  // 覆盖已有安装目录时，补做一次同路径恢复，清理可能残留的无窗口守护/子进程
-  if FileExists(AppExe) then
-    Exec(AppExe, '--restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function AskRemoveUserData: Boolean;
@@ -224,6 +223,8 @@ begin
     if (UninstallExitCode and 4) <> 0 then
       Msg := Msg + #13#10 + CustomMessage('UninstallPartialAdmin');
   end;
+  if DataDeleteFailed then
+    Msg := Msg + #13#10 + CustomMessage('UninstallDataDeleteFailed');
   MsgBox(Msg, mbInformation, MB_OK);
 end;
 
@@ -235,7 +236,8 @@ begin
     usUninstall:
       begin
         RemoveUserData := False;
-        UninstallExecOk := True;
+        DataDeleteFailed := False;
+        UninstallExecOk := False;
         UninstallExitCode := 0;
         DataDir := ExpandConstant('{userappdata}\DeskGlaze');
         if (not UninstallSilent) and DirExists(DataDir) then
@@ -246,9 +248,13 @@ begin
       end;
     usPostUninstall:
       begin
-        if RemoveUserData then
-          DelTree(ExpandConstant('{userappdata}\DeskGlaze'), True, True, True);
-        if (not UninstallSilent) and ((not UninstallExecOk) or (UninstallExitCode <> 0)) then
+        DataDir := ExpandConstant('{userappdata}\DeskGlaze');
+        if RemoveUserData and DirExists(DataDir) then
+        begin
+          if (not DelTree(DataDir, True, True, True)) and DirExists(DataDir) then
+            DataDeleteFailed := True;
+        end;
+        if (not UninstallSilent) and ((not UninstallExecOk) or (UninstallExitCode <> 0) or DataDeleteFailed) then
           ShowUninstallWarning();
       end;
   end;
