@@ -429,6 +429,11 @@ impl Dock {
 
 /// 窗口是否真的压到区域上：窗口四周有几像素看不见的边框，擦边不算
 pub fn meets(w: RECT, d: RECT) -> bool { w.left + 10 < d.right && w.right - 10 > d.left && w.top + 2 < d.bottom && w.bottom - 10 > d.top }
+/// 窗口有没有压住这块屏上的区域。最大化的窗口四边会伸到隔壁屏，缩放越大伸得越多，只算在它所在的屏上；
+/// 其余按看得见的边框再比一次，横跨两块屏的照样算
+pub fn presses(w: RECT, d: RECT, zoomed: impl Fn() -> bool, here: impl Fn() -> bool, seen: impl Fn() -> RECT) -> bool {
+    meets(w, d) && if zoomed() { here() } else { meets(seen(), d) }
+}
 
 fn bell_int(t: f32, range: f32) -> f32 {
     let t = t.clamp(-range, range);
@@ -1487,18 +1492,26 @@ impl App {
         self.close_pop();
         if let Some(it) = it { self.app_click(&it); }
     }
+    /// 应用只在别的屏上开着时，那边的窗口；开了「点图标时切到其他屏上的窗口」才有
+    fn far_wins(&self, it: &Item) -> Vec<isize> {
+        if !self.cfg.wins_jump || !self.cfg.wins_here || !it.wins.is_empty() || it.folder() { return vec![]; }
+        self.wins.iter().filter(|w| !w.away && w.key == it.key).map(|w| w.hwnd).collect()
+    }
     fn app_click(&mut self, it: &Item) {
         {
             {
+                let far = self.far_wins(it);
+                let wins = if far.is_empty() { &it.wins } else { &far };
                 self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))
                     .then(|| tray::target_for(&it.key))
                     .flatten();
-                let act = !it.wins.is_empty() && it.wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
+                let act = wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
                 let prev = self.dock.last_click.as_ref().filter(|(k, _, _)| *k == it.key).map(|(_, kind, t)| (*kind, t.elapsed().as_millis()));
-                match decide_click(it.wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min, prev) {
+                // 别的屏上的窗口只切过去，不从这边把它最小化
+                match decide_click(wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min && far.is_empty(), prev) {
                     ClickAct::Launch => {
                         if !shift { self.dock.last_click = Some((it.key.clone(), ClickKind::Launch, Instant::now())); }
                         self.start_app(it);
@@ -1514,11 +1527,11 @@ impl App {
                     ClickAct::Cycle => {
                         // 已激活的多窗口应用连续点击直接轮切，不加延迟
                         self.dock.last_click = None;
-                        let k = it.wins.iter().position(|h| *h == self.fg).unwrap_or(0);
-                        self.win_show(it.wins[(k + 1) % it.wins.len()]);
+                        let k = wins.iter().position(|h| *h == self.fg).unwrap_or(0);
+                        self.win_show(wins[(k + 1) % wins.len()]);
                     }
                     ClickAct::Show => {
-                        let h = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()).copied();
+                        let h = self.mru.iter().find(|h| wins.contains(h)).or(wins.first()).copied();
                         if let Some(h) = h {
                             self.dock.last_click = Some((it.key.clone(), ClickKind::Wake, Instant::now()));
                             self.win_show(h);
@@ -1773,6 +1786,20 @@ mod tests {
         assert!(meets(r(-8, -8, 2568, 1608), d) && meets(r(1000, 800, 1400, 1530), d));
         // 并排在旁边、在上方、只有隐形边框擦到的都不算
         assert!(!meets(r(0, 800, 908, 1600), d) && !meets(r(1000, 100, 1400, 1501), d));
+        // 主屏顶栏，150% 缩放：副屏在左边、在上边，最大化或贴边的窗口伸过来 12 像素都不算
+        let bar = r(0, 0, 2560, 45);
+        let left = r(-1932, -12, 12, 1092);
+        let above = r(-12, -1092, 2572, 12);
+        assert!(meets(left, bar) && meets(above, bar));
+        for w in [left, above] { assert!(!presses(w, bar, || true, || false, || w)); }
+        assert!(!presses(left, bar, || false, || false, || r(-1920, 0, 0, 1080)) && !presses(above, bar, || false, || false, || r(0, -1080, 2560, 0)));
+        // 本屏最大化的、横跨两块屏真的压住的照样算
+        assert!(presses(r(-12, -12, 2572, 1612), bar, || true, || true, || bar));
+        assert!(presses(r(-1000, 10, 312, 900), bar, || false, || false, || r(-990, 10, 300, 890)));
+        // 副屏在下边时，底边的栏也一样
+        let low = r(0, 1555, 2560, 1600);
+        let below = r(-12, 1588, 2572, 2692);
+        assert!(meets(below, low) && !presses(below, low, || true, || false, || below) && !presses(below, low, || false, || false, || r(0, 1600, 2560, 2680)));
     }
     #[test]
     fn badge_leaves_no_trace() {

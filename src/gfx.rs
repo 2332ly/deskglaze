@@ -931,6 +931,22 @@ pub fn transient(class: &str) -> bool {
     crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
 }
 
+/// 带着置顶标记
+pub(crate) fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
+/// 从上往下第一个没置顶的窗口，和它前后各三个的类名，写日志用
+pub(crate) fn band_edge() -> String {
+    let (mut v, mut edge, mut h) = (Vec::new(), None, unsafe { GetTopWindow(None) }.ok());
+    for _ in 0..1000 {
+        let Some(w) = h else { break };
+        if edge.is_none() && !on_top(w) { edge = Some(v.len()); }
+        let me = crate::taskbar::pid_of(w) == std::process::id();
+        v.push(format!("{}{}{}{}", if me { "*" } else { "" }, crate::tasks::class_of(w), if on_top(w) { "^" } else { "" }, if unsafe { IsWindowVisible(w) }.as_bool() { "" } else { "-" }));
+        if edge.is_some_and(|e| v.len() > e + 3) { break; }
+        h = unsafe { GetWindow(w, GW_HWNDNEXT) }.ok();
+    }
+    v[edge.unwrap_or(v.len()).saturating_sub(3)..].join(" | ")
+}
+
 pub(crate) fn overlaps(a: RECT, b: RECT) -> bool {
     a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
 }

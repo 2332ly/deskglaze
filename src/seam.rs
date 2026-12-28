@@ -55,6 +55,16 @@ fn meets(w: HWND, r: RECT) -> bool {
     let mut q = RECT::default();
     unsafe { GetWindowRect(w, &mut q) }.is_ok() && q.bottom - q.top > MOST && q.left < r.right && q.right > r.left && q.top < r.bottom && q.bottom > r.top
 }
+/// h 排在 win 下面
+fn below(h: HWND, win: HWND) -> bool {
+    let mut w = unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+    for _ in 0..1000 {
+        let Some(p) = w else { return false };
+        if p == win { return true; }
+        w = unsafe { GetWindow(p, GW_HWNDPREV) }.ok();
+    }
+    false
+}
 fn topmost(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 
 /// 这块屏上最靠前的最大化窗口；再后面的都被它挡着。
@@ -104,7 +114,8 @@ impl Seam {
             }
             let put = |z| SetWindowPos(self.hwnd, Some(z), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if !hidden(win, r, mine) {
-                if !same || !topmost(self.hwnd) {
+                // 系统的次序偶尔会乱，带着置顶标记却排到了目标下面，也要重放
+                if !same || !topmost(self.hwnd) || below(self.hwnd, win) {
                     // 普通窗口直接插到最后一个置顶窗口后面，仍然是普通窗口：先置顶，再放下去
                     if !topmost(self.hwnd) { put(HWND_TOPMOST)?; }
                     put(crate::fx::shield_after(self.hwnd, self.win))?;

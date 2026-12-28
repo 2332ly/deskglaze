@@ -1682,18 +1682,18 @@ impl App {
         }
         if self.cfg.bar_dodge() {
             let b = self.bar_area();
-            let on = if self.cfg.bar_hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, b)) } else { self.maxed() };
+            let on = if self.cfg.bar_hide_when == 2 { self.covered(b) } else { self.maxed() };
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
         let bends = self.cfg.dock_bends() && !crate::lens::on();
         if !bends && !self.cfg.dodge() { return; }
         let d = self.dock_area();
         if bends {
-            let on = self.any_win(|_, r| crate::dock::meets(r, d));
+            let on = self.covered(d);
             if on != self.dock.over_win { self.dock.over_win = on; self.dock.dirty = true; }
         }
         if !self.cfg.dodge() { return; }
-        let on = if self.cfg.hide_when == 2 { self.any_win(|_, r| crate::dock::meets(r, d)) } else { self.maxed() };
+        let on = if self.cfg.hide_when == 2 { self.covered(d) } else { self.maxed() };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
 
@@ -1715,6 +1715,10 @@ impl App {
             unsafe { let _ = GetWindowRect(h, &mut r); }
             hit(w.hwnd, r) && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && tasks::cloaked(h) == 0
         })
+    }
+    /// 有没有窗口压住这块屏上的区域
+    fn covered(&self, d: RECT) -> bool {
+        self.any_win(|h, r| crate::dock::presses(r, d, || unsafe { IsZoomed(tasks::hw(h)) }.as_bool(), || view::mon_of(h) == self.mon, || visible_rect(tasks::hw(h)).unwrap_or(r)))
     }
     /// 这块屏上有最大化或铺满的窗口。最大化的窗口四边会伸到隔壁屏几像素，按所在的屏判断
     fn maxed(&self) -> bool {
@@ -2587,9 +2591,31 @@ impl App {
 
     /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
     fn heal_z_order(&self) {
+        self.lift_sunk();
         let mut affected = Vec::new();
         self.repair_sensors(&mut affected);
         self.raise_overlays(&affected, true);
+    }
+
+    /// 系统的窗口次序偶尔会乱：我们明明带着置顶标记，却排到了普通窗口下面，之后也不会自己回来。
+    /// 顶栏、Dock、岛被没置顶的窗口盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
+    fn lift_sunk(&self) {
+        let sunk = |s: &Surface| s.coverage(s.bounds(), |h, _| !gfx::on_top(h)) == Coverage::Covered;
+        let mut lost = Vec::new();
+        let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
+        for (_, b, d) in views.filter(|v| !v.0) { lost.extend([&b.surf, &d.surf].into_iter().filter(|s| gfx::on_top(s.hwnd) && sunk(s))); }
+        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| gfx::on_top(i.surf.hwnd) && sunk(&i.surf));
+        if lost.is_empty() && !isle { return; }
+        // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 { log(&format!("窗口次序乱了，重新置顶: {}", gfx::band_edge())); }
+        for s in lost {
+            s.raise();
+            self.raise_view_chrome(s);
+        }
+        self.isle_top();
+        let bar = self.at.and_then(|i| self.rest.get(i)).map_or(&self.bar, |v| &v.bar);
+        if !self.home_full() && bar.surf.shown.get() { crate::tray::raise_bar(bar.surf.hwnd); }
     }
 
     /// 首次显示只修复被新窗口盖住的感应条。定时检查还记录同屏可能同时遮住弹层的工具条。
