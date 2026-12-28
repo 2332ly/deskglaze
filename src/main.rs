@@ -23,6 +23,7 @@ mod fade;
 mod feedback;
 mod end;
 mod fan;
+mod flyout;
 mod fx;
 mod gear;
 mod glance;

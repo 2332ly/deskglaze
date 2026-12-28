@@ -1739,7 +1739,10 @@ fn msgs(btn: u8, p: Phase, version: u32) -> Vec<u32> {
 }
 /// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 中键
 pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
-    unsafe { let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(HWND(i.hwnd as _))); }
+    let pid = crate::taskbar::pid_of(HWND(i.hwnd as _));
+    unsafe { let _ = AllowSetForegroundWindow(pid); }
+    // 有的应用按下就弹，有的松开才弹
+    if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y))); }
     tell(i, &msgs(btn, p, i.version), x, y);
 }
 /// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起
