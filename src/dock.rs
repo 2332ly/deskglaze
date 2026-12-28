@@ -232,6 +232,33 @@ pub struct Drag {
     /// 从展开的分组里拖出来的：放在 Dock 外面不算移除
     kept: bool,
 }
+/// 拨一下晃多久（秒）；一个图标最多同时叠几下
+const SWAY: f32 = 0.9;
+const POKES: usize = 4;
+/// 拨出去以后来回晃着停下，最远正好到 1
+fn sway(t: f32) -> f32 {
+    const A: f32 = 5.5;
+    const W: f32 = 15.0;
+    if !(0.0..SWAY).contains(&t) { return 0.0; }
+    let top = (W / A).atan() / W;
+    (-A * (t - top)).exp() * (W * t).sin() / (W * top).sin() * ((SWAY - t) / 0.15).min(1.0)
+}
+/// 几下叠在一起偏了多少（内部坐标）。不能晃出 Dock 的窗口，也不能盖住下面的指示点
+fn swayed(v: impl Iterator<Item = ((f32, f32), f32)>, icon: f32) -> (f32, f32) {
+    let (x, y) = v.fold((0.0, 0.0), |a, (by, t)| { let k = sway(t); (a.0 + by.0 * k, a.1 + by.1 * k) });
+    (x.clamp(-0.4 * icon, 0.4 * icon), y.clamp(-0.4 * icon, 0.1 * icon))
+}
+/// 屏幕上的方向 → 内部方向（内部一律按底边算）
+fn turn_in(pos: u8, (x, y): (f32, f32)) -> (f32, f32) { match pos { 0 => (x, y), 1 => (y, -x), _ => (y, x) } }
+/// 告诉插件的编号：这次运行里不变，编号本身看不出是什么
+pub fn tag_of(key: &str) -> u32 {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
+    let mut v = SEEN.lock().unwrap();
+    if let Some(n) = v.get(key) { return *n; }
+    let n = v.len() as u32 + 1;
+    v.insert(key.into(), n);
+    n
+}
 /// 停多久算要合成一组（毫秒）
 const MERGE: u32 = 160;
 
@@ -250,6 +277,8 @@ pub struct Dock {
     pub hide: f32,
     pub dirty: bool,
     bounce: HashMap<String, Instant>,
+    /// 插件拨过的图标：(哪个, 往哪边拨多远, 何时)
+    pokes: Vec<(String, (f32, f32), Instant)>,
     pub drag: Option<Drag>,
     /// 正在拖动，或松手后还没停稳
     pub carry: Option<Carry>,
@@ -336,7 +365,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -354,7 +383,7 @@ impl Dock {
     /// 完全露在外面，没有收起也不在半路
     pub fn risen(&self) -> bool { self.hide < 0.02 }
     pub fn moving(&self, c: &Opts) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
+        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || !self.pokes.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
     fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
@@ -367,9 +396,31 @@ impl Dock {
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
         self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
         self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
+        self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
         self.dirty = true;
     }
     pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Instant::now()); self.dirty = true; }
+
+    /// 每个图标：(条目, 是什么, 窗口内的逻辑坐标)。按上次画的来，分隔线不算
+    pub fn spots(&self) -> Vec<(&Item, &'static str, R)> {
+        let h = self.dim().1;
+        self.keys.iter().zip(&self.rects).filter_map(|(k, r)| {
+            let it = self.items.iter().find(|i| i.key == *k)?;
+            let what = match it.k { K::App => "app", K::Group => "group", K::Apps => "apps", K::Bin => "bin", K::Prefs => "settings", K::Tray => "tray", K::Plug => "plugin", K::Sep => return None };
+            Some((it, what, Self::out(self.pos, h, *r)))
+        }).collect()
+    }
+    #[cfg(feature = "shot")]
+    pub fn poked(&self) -> usize { self.pokes.len() }
+    /// 拨一下图标：(x, y) 是屏幕方向上拨出去多远，不写就往屏幕里弹。没有这个图标、它正晃得厉害就不理
+    pub fn poke(&mut self, id: u32, by: Option<(f32, f32)>) -> bool {
+        let Some(k) = self.items.iter().find(|i| i.k != K::Sep && tag_of(&i.key) == id).map(|i| i.key.clone()) else { return false };
+        if self.pokes.iter().filter(|p| p.0 == k).count() >= POKES { return false; }
+        let by = by.map_or((0.0, -self.icon * 0.3), |v| turn_in(self.pos, v));
+        self.pokes.push((k, by, Instant::now()));
+        self.dirty = true;
+        true
+    }
 
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
         // 底板外的透明空隙可维持展开，但不能触发图标预览或点击。
@@ -889,7 +940,7 @@ impl App {
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, .. } = &mut self.dock;
+        let Dock { surf, items, bounce, pokes, drag, cover, go, gone, faces, tip: last_tip, flow, over_win, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && !*flow && drag.as_ref().is_none_or(|d| !d.on);
@@ -951,6 +1002,8 @@ impl App {
                     let t = t.elapsed().as_secs_f32();
                     r.y -= (t * std::f32::consts::PI / 0.6).sin().abs() * c.icon * 0.38 * (1.0 - t / 2.2);
                 }
+                let by = if top == Some(i) { (0.0, 0.0) } else { swayed(pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, p.2.elapsed().as_secs_f32())), c.icon) };
+                (r.x, r.y) = (r.x + by.0, r.y + by.1);
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
                 // 新图标长出来
                 if born[i] < 1.0 { r = r.inset(r.w * 0.25 * (1.0 - born[i])); op *= born[i]; }
@@ -965,7 +1018,8 @@ impl App {
                     g.fill(q, c.icon * 0.28, g.hover());
                     g.stroke(q.inset(0.6), c.icon * 0.28, g.accent, 1.6);
                 }
-                let cx = r.x + r.w / 2.0;
+                // 指示点留在原地
+                let cx = r.x - by.0 + r.w / 2.0;
                 let r = out(r);
                 if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
                 else if it.k == K::Apps { apps_icon(g, r); }
@@ -1817,6 +1871,24 @@ mod tests {
             p.turn(&mut px, size, &q);
             assert!(px == back && p.rev == q.rev, "{at:?}");
         }
+    }
+    #[test]
+    fn poke_sways_and_settles() {
+        let v: Vec<f32> = (0..=100).map(|i| sway(SWAY * i as f32 / 100.0)).collect();
+        assert!((v.iter().copied().fold(0.0, f32::max) - 1.0).abs() < 0.02 && v.iter().all(|x| *x > -0.6));
+        assert!(v[0] == 0.0 && v[100] == 0.0 && v[99].abs() < 0.01 && sway(9.0) == 0.0);
+        // 叠几下、拨得再狠也有个限度
+        let far = swayed([((900.0, -900.0), 0.08), ((900.0, -900.0), 0.08)].into_iter(), 50.0);
+        assert_eq!((far, swayed([((0.0, 900.0), 0.08)].into_iter(), 50.0).1), ((20.0, -20.0), 5.0));
+        // 朝屏幕里拨，在哪条边都是离开那条边：内部一律是往上
+        assert_eq!((turn_in(0, (0.0, -9.0)).1, turn_in(1, (9.0, 0.0)).1, turn_in(2, (-9.0, 0.0)).1), (-9.0, -9.0, -9.0));
+        // 和落笔时的转法对得上
+        for pos in 0..3 {
+            let (a, by) = (R::new(40.0, 30.0, 10.0, 10.0), turn_in(pos, (3.0, 5.0)));
+            let (p, q) = (Dock::out(pos, 100.0, a), Dock::out(pos, 100.0, R { x: a.x + by.0, y: a.y + by.1, ..a }));
+            assert_eq!((q.x - p.x, q.y - p.y), (3.0, 5.0));
+        }
+        assert!(tag_of("甲") == tag_of("甲") && tag_of("甲") != tag_of("乙"));
     }
     #[test]
     fn magnify_keeps_point_under_mouse() {

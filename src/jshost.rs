@@ -787,6 +787,15 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
+    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64| -> rquickjs::Result<()> {
+        let mut q = q.borrow_mut();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        if !(id >= 1.0 && id <= u32::MAX as f64) { return Ok(()); }
+        let n = |v: f64| if v.is_finite() { format!("{:.1}", v.clamp(-1000.0, 1000.0)) } else { "null".into() };
+        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}", id as u32, n(x), n(y)));
+        Ok(())
+    })?)?;
+    let q = s.clone();
     o.set("peers", Function::new(c.clone(), move |c: Ctx<'js>, filter: String| -> rquickjs::Result<String> {
         let q = q.borrow();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
@@ -956,6 +965,7 @@ const desk = {
     const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
+  dock: { poke: (id, v) => n.poke(Number(id), v == null ? NaN : Number(v.x) || 0, v == null ? NaN : Number(v.y) || 0) },
   peers: (id = '') => parse(n.peers(text(id))),
   send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
   hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
@@ -1293,6 +1303,16 @@ mod tests {
         t.load("a", src, "\"layer\"");
         let go = |id: &str| format!(r#"{{"t":"event","id":"{id}","name":"space","data":{{"w":9}}}}"#);
         assert_eq!(t.send(&go("a")), "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":9,\"draw\":[\"a\",\"b\"]}}\n{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":null}");
+        t.load("b", src, "");
+        assert!(t.send(&go("b")).contains("permissions=layer"));
+    }
+    #[test]
+    fn pokes() {
+        let mut t = T::new("pokes");
+        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); });";
+        let go = |id: &str| format!("{{\"t\":\"event\",\"id\":\"{id}\",\"name\":\"space\",\"data\":{{\"dock\":{{\"items\":[{{\"id\":4}}]}}}}}}");
+        t.load("a", src, "\"layer\"");
+        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}");
         t.load("b", src, "");
         assert!(t.send(&go("b")).contains("permissions=layer"));
     }

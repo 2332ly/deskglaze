@@ -13,6 +13,16 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
+impl Hit {
+    /// 告诉插件这一块是什么；空着的地方不说
+    pub fn kind(&self) -> Option<&'static str> {
+        Some(match self {
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::Ime => "ime",
+            Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
+        })
+    }
+}
+
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
 

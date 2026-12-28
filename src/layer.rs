@@ -5,6 +5,9 @@
 //! 贴着桌面的图层拖动时会吸附到旁边的图层，按住 Alt 不吸附；按住 Ctrl 点击可以多选，再从右键菜单里一起对齐。
 //! 对齐后收到 type 为 place 的 layer 事件，带新的 x、y：照这个位置放并存下来，下次启动才还在那里。
 //! near 写一个距离：鼠标离画布这么近时收到 type 为 near 的 layer 事件（带鼠标位置），走远了收到一次 far。
+//! 清单里写了 api=8 的，space 事件里还有每一块的位置：dock.items 是 Dock 上的图标，bar.parts 是顶栏上的各块，都是 { id, kind, x, y, w, h }，
+//! 坐标和图层一样是屏幕上的；id 这次运行里不变，同一个应用在两边一样。有 window 权限的再带上 name（应用或插件的名字）。
+//! desk.dock.poke(id, { x, y }) 把 Dock 上的图标往那边拨一下，它自己晃着弹回来；不写往哪边就朝屏幕里弹。
 use crate::app::*;
 use crate::canvas::{self, Op};
 use crate::gfx::*;
@@ -140,7 +143,9 @@ impl App {
             if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() { l.surf.show(false); l.dirty = true; }
         }
-        let now = self.space();
+        // 老插件收到的和以前一样；要名字的另写一份
+        let (parts, names) = self.plugins.wants_parts();
+        let now = [self.space(0), if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
         let wins = if self.plugins.wants_layout() { self.space_wins() } else { String::new() };
         self.plugins.space(&now, &wins);
         self.layer_near();
@@ -159,8 +164,31 @@ impl App {
         }
     }
 
-    /// 周围的布局。看不见的不写：全屏、自动隐藏收起了的
-    fn space(&self) -> String {
+    /// 顶栏上的各块：(键, 是什么, 名字, 相对顶栏的位置)
+    fn bar_parts(&self) -> Vec<(String, &'static str, &str, R)> {
+        use crate::bar::Hit;
+        self.bar.hits.iter().filter_map(|(r, h)| {
+            let kind = h.kind()?;
+            let item = match h {
+                Hit::Task(k) => self.dock.items.iter().find(|i| i.key == *k),
+                Hit::Win(w) => self.dock.items.iter().chain(&self.dock.others).find(|i| i.wins.contains(w)),
+                _ => None,
+            };
+            // 应用按钮用应用自己的键，和 Dock 上的对得上；插件用标识，前面的插件关了也不会变
+            let (key, name) = match h {
+                Hit::Task(k) => (k.clone(), item.map_or("", |i| i.name.as_str())),
+                Hit::Plug(i) => { let p = self.plugins.list.get(*i)?; (format!("#bar {}", p.id), p.name.as_str()) }
+                h => (format!("#bar {h:?}"), item.map_or("", |i| i.name.as_str())),
+            };
+            Some((key, kind, name, *r))
+        }).collect()
+    }
+    /// 周围的布局。看不见的不写：全屏、自动隐藏收起了的。more：0 只有大块，1 加上每一块的位置，2 再加上名字
+    fn space(&self, more: u8) -> String {
+        let part = |key: &str, kind: &str, name: &str, at: String| {
+            let name = if more > 1 && !name.is_empty() { format!(",\"name\":{}", crate::live::quote(&name.chars().take(80).collect::<String>())) } else { String::new() };
+            format!("{{\"id\":{},\"kind\":\"{kind}\",{at}{name}}}", crate::dock::tag_of(key))
+        };
         let (s, q, c) = (self.scale, self.screen, &self.cfg);
         let (sw, sh) = ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s);
         let mut o = format!("\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
@@ -172,12 +200,24 @@ impl App {
             let used = busy(self.bar.hits.iter().filter(|h| h.1 != crate::bar::Hit::Gap).map(|h| (h.0.x, h.0.x + h.0.w)).collect());
             let used: Vec<String> = used.iter().map(|(a, b)| format!("{{\"x\":{:.0},\"w\":{:.0}}}", a.floor(), (b - a).ceil())).collect();
             o += &format!(",\"bar\":{{{},\"low\":{},\"items\":[{}]}}", rect((a.left - q.left) as f32 / s, y, (a.right - a.left) as f32 / s, c.bar_h), c.low(), used.join(","));
+            if more > 0 {
+                o.pop();
+                let x = (a.left - q.left) as f32 / s;
+                let v: Vec<String> = self.bar_parts().into_iter().map(|(k, kind, name, r)| part(&k, kind, name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
+                o += &format!(",\"parts\":[{}]}}", v.join(","));
+            }
         }
         if c.dock_on() && self.dock.risen() {
             let a = self.dock_area();
             // 底边的 Dock 用底板真正的上沿：占用的高度里还包含间隙
             let top = if c.dock_pos == 0 { (self.dock.surf.y - q.top) as f32 / s + self.dock.plate.y } else { (a.top - q.top) as f32 / s };
             o += &format!(",\"dock\":{{{},\"pos\":{}}}", rect((a.left - q.left) as f32 / s, top, (a.right - a.left) as f32 / s, (a.bottom - q.top) as f32 / s - top), c.dock_pos);
+            if more > 0 {
+                o.pop();
+                let (x, y) = ((self.dock.surf.x - q.left) as f32 / s, (self.dock.surf.y - q.top) as f32 / s);
+                let v: Vec<String> = self.dock.spots().into_iter().map(|(it, kind, r)| part(&it.key, kind, &it.name, rect(x + r.x, y + r.y, r.w, r.h))).collect();
+                o += &format!(",\"items\":[{}]}}", v.join(","));
+            }
         }
         if let Some(i) = self.island.as_ref().filter(|i| i.visible()) {
             let (w, h) = i.size();
@@ -260,6 +300,12 @@ impl App {
             if !l.dirty && l.at != at { let (x, y) = pos(q, self.scale, l.at); l.surf.shift(x, y); }
         }
         self.layer_draw();
+    }
+    /// 插件拨了 Dock 上的图标。关了系统动画、Dock 没露出来时不动
+    pub fn dock_pokes(&mut self) {
+        let v = std::mem::take(&mut self.plugins.pokes);
+        if v.is_empty() || !self.fx_ok() { return; }
+        self.home(|a| if !a.full && a.cfg.dock_on() && a.dock.risen() { for (id, by) in v { a.dock.poke(id, by); } });
     }
     /// 画布重建后全部重画
     pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }

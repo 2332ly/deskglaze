@@ -2814,6 +2814,7 @@ impl App {
                     self.draw_prefs();
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
+                self.dock_pokes();
                 if dirty && self.pop.is_none() {
                     let live = self.live_pics();
                     self.icons.drop_pics(self.prefs.is_some(), &live);

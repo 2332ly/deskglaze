@@ -24,7 +24,7 @@ pub(crate) const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远) */ Poke(u32, Option<(f32, f32)>), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -215,6 +215,10 @@ pub fn parse(s: &str) -> Option<Msg> {
             return Some(Msg { id, what: What::Hints(rev as u32, k, items) });
         }
         "layer" => What::Layer(layer(&o)),
+        "poke" => {
+            let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-1000.0, 1000.0));
+            What::Poke(word(&o, "n").parse().ok()?, n("x").zip(n("y")))
+        }
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
         _ => return None,
@@ -365,6 +369,12 @@ mod tests {
         assert_eq!((i.w, i.draw.len(), i.bare), (180.0, 2, false));
         let bare = |v: &str| out(&format!(r#"{{"t":"out","id":"a","island":{{"text":"a","bare":{v}}}}}"#)).isle.unwrap().unwrap().bare;
         assert!(bare("true") && !bare("false"));
+    }
+    #[test]
+    fn pokes() {
+        let p = |s: &str| parse(&format!(r#"{{"t":"poke","id":"a",{s}}}"#)).map(|m| match m.what { What::Poke(n, by) => (n, by), x => panic!("{x:?}") });
+        assert_eq!((p(r#""n":3,"x":5,"y":-9999"#), p(r#""n":3,"x":null,"y":null"#)), (Some((3, Some((5.0, -1000.0)))), Some((3, None))));
+        assert!(p(r#""n":-1,"x":1,"y":1"#).is_none() && p(r#""x":1,"y":1"#).is_none());
     }
     #[test]
     fn layers() {

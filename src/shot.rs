@@ -772,6 +772,16 @@ pub fn run() {
                 say(format!("拖动: 之前 {p0:.1?} 拖着时 {d:?} 位置未变 {p1:.1?} 松手后 {:.1?} 仍展开 {} 拖动结束 {}", media::get(|n| n.position()), i.open, i.drag.is_none()));
             }),
             // 把展开 / 收起过程隔几帧存下来
+            // 等插件拨了 Dock 上的图标，连着拍下来：dockfilm:名字
+            "dockfilm" => {
+                let t = Instant::now();
+                let mut on = false;
+                while !on && t.elapsed() < Duration::from_secs(12) { pump(4); with(|a| on = a.dock.poked() > 0); }
+                say(format!("拨了={on}，等了 {} ms", t.elapsed().as_millis()));
+                for k in 0..12 { with(|a| { a.dock.surf.save(&out.join(format!("{v}{k:02}-dock.bmp"))); for l in &a.layers { l.surf.save(&out.join(format!("{v}{k:02}-layer.bmp"))); } }); pump(50); }
+                pump(700);
+                with(|a| say(format!("停稳: 还在晃的={} 动画={}", a.dock.poked(), a.dock.moving(&a.cfg))));
+            }
             "islefilm" => {
                 with(|a| if let Some(i) = &mut a.island { i.open = v.starts_with('o'); a.island_update(); });
                 for k in 0..10 { pump(38); with(|a| if let Some(i) = &a.island { i.surf.save(&out.join(format!("{v}{k}-island.bmp"))); }); }
