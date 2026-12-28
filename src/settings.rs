@@ -649,6 +649,7 @@ impl App {
     /// 最大化时左上角的位置，以及最多能有多大：让开顶栏和一直显示的 Dock
     fn prefs_room(&self) -> ((f32, f32), (f32, f32)) {
         let (c, s) = (&self.cfg, self.scale);
+        if let Some((_, w)) = self.other(self.prefs_on) { return ((w.x + 8.0, w.y + 6.0), (w.w - 16.0, w.h - 12.0)); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { self.dock.reserve(c) } else { 0.0 };
         let (l, r) = (side(1), side(2));
@@ -796,6 +797,8 @@ impl App {
             p.grab.0 = ((p.grab.0 as f32 / p.surf.w as f32) * (small.0 + 2.0 * M) * s) as i32;
             (nx, ny) = (c.x - p.grab.0, c.y - p.grab.1);
         }
+        // 标题栏的中点到了哪块屏，窗口就归哪块屏
+        self.prefs_on = crate::view::mon_at(nx + (if back { small.0 / 2.0 + M } else { p.surf.w as f32 / s / 2.0 } * s) as i32, ny + ((M + 20.0) * s) as i32);
         p.at = At::Free((nx - o.0) as f32 / s + M, (ny - o.1) as f32 / s + M);
         // 刚开始拖：先换成不带玻璃的样子
         if p.surf.lift(true) || back { self.draw_pop(); }
@@ -2793,6 +2796,7 @@ impl App {
             // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
             self.glide = Default::default();
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
+            self.prefs_on = 0;
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
