@@ -52,6 +52,7 @@ mod pinyin;
 mod live;
 mod plog;
 mod plugin;
+mod seam;
 mod seek;
 mod popup;
 mod qrc;

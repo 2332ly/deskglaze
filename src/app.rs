@@ -1516,7 +1516,14 @@ impl App {
     }
 
     /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色
-    fn over(&mut self) { self.each(|a| a.over_one()); }
+    fn over(&mut self) {
+        let mut mons = vec![];
+        self.each(|a| {
+            a.over_one();
+            if a.cfg.bar_on() && !a.cfg.low() && !a.full { mons.push(a.mon); }
+        });
+        crate::seam::sync(mons);
+    }
     fn over_one(&mut self) {
         let k = self.cfg.bar_max;
         let mut n = None;
@@ -1570,6 +1577,7 @@ impl App {
             if !full { a.bar.dirty = true; a.draw_bar(); a.dock.dirty = true; }
         });
         if !any { return; }
+        self.over();
         // 每块屏都全屏时插件全部暂停，退出后继续
         self.plug_tick();
         if self.full != was {
