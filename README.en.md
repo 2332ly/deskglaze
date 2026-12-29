@@ -86,6 +86,7 @@ DeskGlaze ships without plugins. Browse **Settings → Plugins → Plugin store*
 
 - **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
 - **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.
+- **Widget appearance** — In Desktop widgets 1.1.0, right-click a widget and choose **Manage widgets** to change its material, background opacity and blur, or choose Paper or No background. Desktop liquid glass uses background blur and highlights so windows moving in front stay out of the reflection.
 
 <details>
 <summary>Build a top bar plugin that shows CPU and memory usage</summary>

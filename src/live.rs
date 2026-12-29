@@ -248,7 +248,22 @@ fn layer(m: &JsonObject) -> crate::layer::Put {
     let name = word(m, "name").chars().take(40).collect();
     let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
     let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
-    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
+    // 外层 None 是没写，Some(None) 是撤销覆盖，重新跟随主程序。
+    let material = get(&o, "material").and_then(|v| {
+        use crate::config::{FROST, LIQUID, CLEAR, SOLID};
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        Some(match v.GetString().ok()?.to_string().as_str() {
+            "follow" => None, "frost" => Some(FROST), "liquid" => Some(LIQUID),
+            "clear" => Some(CLEAR), "solid" => Some(SOLID), _ => return None,
+        })
+    });
+    let unit = |key: &str| {
+        let v = get(&o, key)?;
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        let n = v.GetNumber().ok()?;
+        n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
+    };
+    crate::layer::Put { name, material, alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -504,6 +519,17 @@ mod tests {
             assert_eq!(l(bad).near, Some(0.0));
         }
         assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        let mut p = l(r#"{"material":"liquid","alpha":0.25,"blur":1.5}"#);
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"x":4,"material":"bad","alpha":"NaN","blur":false}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"material":"follow","alpha":null,"blur":null}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(None), Some(None), Some(None)));
+        assert_eq!(l(r#"{"material":null}"#).material, Some(None));
+        assert_eq!(l(r#"{"alpha":-1}"#).alpha, Some(Some(0.0)));
+        for (name, style) in [("frost", 0), ("liquid", 1), ("clear", 2), ("solid", 3)] {
+            assert_eq!(l(&format!(r#"{{"material":"{name}"}}"#)).material, Some(Some(style)));
+        }
         // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
         let mut v = vec![];
         let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };

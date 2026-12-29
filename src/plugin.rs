@@ -20,7 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
 /// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键、选行预览（sel_act、preview_act、esc_act）、只写管道、desk.hints 下拉建议、图层插件之间的 desk.peers 和 desk.send，8 起 space 事件里有 Dock 图标和顶栏各块的位置（dock.items、bar.parts），能用 desk.dock.poke 拨图标
-const API: &str = "8";
+/// 9 起图层能单独设置材质、底色浓度和模糊度，画布支持 #RRGGBBAA。
+const API: &str = "9";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过

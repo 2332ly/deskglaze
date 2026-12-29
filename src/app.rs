@@ -715,7 +715,7 @@ fn import_pins() -> Vec<Pin> {
 }
 
 /// 把外观设置同步到绘图层
-fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
+fn look(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
     g.dark = c.dark();
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
@@ -728,9 +728,16 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
-    g.enable_glass(c.needs_glass());
-    crate::lens::set(c.lens && g.can_lens() && c.any_liquid(), ctl);
+    sync_glass(g, c, ctl, layers);
     crate::tile::ON.store(c.tile, SeqCst);
+}
+
+pub(crate) fn sync_glass(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
+    let was = (g.has_glass(), crate::lens::on());
+    let (glass, liquid) = crate::layer::effects(layers);
+    g.enable_glass(c.needs_glass() || glass);
+    crate::lens::set(c.lens && g.can_lens() && (c.any_liquid() || liquid), ctl);
+    if was != (g.has_glass(), crate::lens::on()) { crate::layer::refresh_glass(g, layers, was.0 != g.has_glass()); }
 }
 
 fn save_retry(tries: &mut u8) -> Option<u32> {
@@ -958,7 +965,7 @@ impl App {
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new(cfg.render)?;
-        look(&mut g, &cfg, ctl);
+        look(&mut g, &cfg, ctl, &mut []);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
@@ -1325,7 +1332,7 @@ impl App {
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
         let glass = (self.g.has_glass(), crate::lens::on());
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
-        look(&mut self.g, &self.cfg, self.ctl);
+        look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
@@ -1368,7 +1375,11 @@ impl App {
         self.sync_dock();
         self.plug_sync();
         if n.isle_multi != old.isle_multi { self.island_update(); }
-        if n.desk_ink != old.desk_ink { self.layer_redraw(); }
+        let layer_look = |c: &Config| (
+            (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
+            (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
+        );
+        if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
         if glass != (self.g.has_glass(), crate::lens::on()) {
             self.tray_drag_cancel();
             self.toast = None;
@@ -2471,8 +2482,9 @@ impl App {
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
-                look(&mut self.g, &self.cfg, self.ctl);
+                look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
                 self.plugins.theme(self.g.dark);
+                self.layer_redraw();
                 self.redraw_all();
             }
             Ev::Power => {
@@ -2615,6 +2627,7 @@ impl App {
         if crate::lens::on() {
             crate::lens::set(false, self.ctl);
             crate::lens::set(true, self.ctl);
+            crate::layer::refresh_glass(&self.g, &mut self.layers, false);
             if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
                 self.bar.surf = b.surf;
                 self.bar.sensor = b.sensor;
@@ -2827,13 +2840,13 @@ impl App {
             NOTE_WALL => {
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
-                    look(&mut self.g, &self.cfg, self.ctl);
+                    look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
                     if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
                 }
                 self.draw_prefs();
                 self.draw_bars();
                 self.dirty_docks();
-                if self.cfg.desk_ink { self.home(|a| a.layer_redraw()); }
+                if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
                 self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
