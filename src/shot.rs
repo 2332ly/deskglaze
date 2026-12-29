@@ -1749,6 +1749,15 @@ pub fn run() {
                 // answer before comparing the actual positions of its controls.
                 let tabs = || {
                     pump(650);
+                    // Live playback can invalidate the revision just before sampling.
+                    // Wait only for that reply, never retry a current frame with missing hits.
+                    for _ in 0..10 {
+                        let mut pending = false;
+                        with(|a| pending = a.plugins.isle().is_some_and(|p| !p.js.is_empty())
+                            && a.plugins.island_frame().is_none_or(|f| f.rev != a.plugins.island_rev));
+                        if !pending { break; }
+                        pump(10);
+                    }
                     let mut buttons=vec![];
                     with(|a| if let Some(i)=&a.island {
                         for (q,d) in &i.hits {
@@ -1760,6 +1769,8 @@ pub fn run() {
                     buttons
                 };
                 with(|a| {
+                    // The previous drag-out audit may have scheduled a delayed collapse.
+                    a.isle.keep = true;
                     if let Some(i)=&mut a.island { i.open=true; }
                     a.isle_do(island::Do::Page(island::A::Tools));
                 });
