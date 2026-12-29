@@ -38,7 +38,7 @@ pub fn versions() -> String {
     let s = |k| reg(k).unwrap_or_default();
     format!("DeskGlaze {} {} · Windows {} {} {}.{}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, if crate::sys::win10() { 10 } else { 11 }, s(w!("DisplayVersion")), s(w!("CurrentBuildNumber")), ubr())
 }
-fn cards() -> &'static str {
+pub(crate) fn cards() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| unsafe {
         use windows::Win32::Graphics::Dxgi::*;

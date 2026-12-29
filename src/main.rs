@@ -465,6 +465,19 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
     unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None) }
 }
 
+/// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。
+unsafe fn pump_frame(m: &mut MSG) -> bool {
+    let start = std::time::Instant::now();
+    let budget = glide::first_dt() * 0.4;
+    while PeekMessageW(m, None, 0, 0, PM_REMOVE).as_bool() {
+        if m.message == WM_QUIT { return false; }
+        let _ = TranslateMessage(m);
+        DispatchMessageW(m);
+        if start.elapsed().as_secs_f32() >= budget { break; }
+    }
+    true
+}
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
@@ -497,11 +510,7 @@ unsafe fn run() -> windows::core::Result<()> {
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                if m.message == WM_QUIT { return Ok(()); }
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+            if !pump_frame(&mut m) { return Ok(()); }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

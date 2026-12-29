@@ -35,6 +35,11 @@ impl R {
 }
 
 pub type C = D2D1_COLOR_F;
+pub fn blend(a: C, b: C, t: f32) -> C {
+    let f = |x, y| x + (y - x) * t;
+    C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) }
+}
+pub fn opacity(c: C, k: f32) -> C { C { a: c.a * k, ..c } }
 pub const fn rgba(hex: u32, a: f32) -> C {
     C { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a }
 }
@@ -471,14 +476,16 @@ impl Gfx {
             let p = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
             let o = p.Open().ok()?;
             let c = |a: Vector2, b: Vector2, c: Vector2| o.AddBezier(&D2D1_BEZIER_SEGMENT { point1: a, point2: b, point3: c });
+            // 负值为朝内的上圆角，过零后变成向外的肩部。
+            let depth = s.abs();
             o.BeginFigure(v(l - s, t), if open { D2D1_FIGURE_BEGIN_HOLLOW } else { D2D1_FIGURE_BEGIN_FILLED });
-            c(v(l - s * k, t), v(l, t + s * k), v(l, t + s));
+            c(v(l - s * k, t), v(l, t + depth * k), v(l, t + depth));
             o.AddLine(v(l, d - b));
             c(v(l, d - b * k), v(l + b * k, d), v(l + b, d));
             o.AddLine(v(e - b, d));
             c(v(e - b * k, d), v(e, d - b * k), v(e, d - b));
-            o.AddLine(v(e, t + s));
-            c(v(e, t + s * k), v(e + s * k, t), v(e + s, t));
+            o.AddLine(v(e, t + depth));
+            c(v(e, t + depth * k), v(e + s * k, t), v(e + s, t));
             o.EndFigure(if open { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
             o.Close().ok()?;
             p.cast().ok()
@@ -1080,6 +1087,43 @@ fn align_part_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<(REC
 /// 返回局部重绘经过 Surface 像素网格对齐后的实际清除逻辑矩形（与绘制共用同一公式）
 pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option<R> {
     align_part_rect(part, surf_w, surf_h, scale).map(|(_, r)| r)
+}
+
+/// 从已提交的分层窗口位图截取消失的区域。只在删除时上传一次，
+/// 不再访问旧应用，也不再为旧内容注册点击区域。
+#[derive(Default)]
+pub struct Departures(Vec<(String, R, ID2D1Bitmap)>);
+
+impl Departures {
+    pub fn take(&mut self, surf: &Surface, g: &Gfx, go: &crate::glide::Glide, id: String, r: R) {
+        if go.still.get() || !surf.shown.get() || surf.direct() || self.0.len() >= 24 { return; }
+        let s = surf.scale;
+        surf.bits(|px, (w, h)| {
+            let x = (r.x * s).round().max(0.0) as i32;
+            let y = (r.y * s).round().max(0.0) as i32;
+            let right = (((r.x + r.w) * s).round() as i32).min(w);
+            let bottom = (((r.y + r.h) * s).round() as i32).min(h);
+            if right <= x || bottom <= y { return; }
+            let mut part = Vec::with_capacity(((right - x) * (bottom - y) * 4) as usize);
+            for row in y..bottom {
+                part.extend_from_slice(&px[((row * w + x) * 4) as usize..((row * w + right) * 4) as usize]);
+            }
+            if let Some(image) = g.bitmap_wh((right - x) as u32, (bottom - y) as u32, &part) {
+                self.0.retain(|e| e.0 != id);
+                go.put(&id, 1.0);
+                go.at_len(&id, 0.0, crate::glide::QUICK);
+                self.0.push((id, R::new(x as f32 / s, y as f32 / s, (right-x) as f32 / s, (bottom-y) as f32 / s), image));
+            }
+        });
+    }
+    pub fn draw(&mut self, g: &Gfx, go: &crate::glide::Glide) {
+        self.0.retain(|(id, r, image)| {
+            let k = go.at_len(id, 0.0, crate::glide::QUICK);
+            if k <= 0.0 { go.lose(id); return false; }
+            g.image(image, *r, k);
+            true
+        });
+    }
 }
 
 impl Surface {

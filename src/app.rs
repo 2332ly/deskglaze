@@ -2130,9 +2130,9 @@ impl App {
     }
     /// 面板的打开、关闭动画按现在的设置来；打开或关闭面板之前调用
     pub fn pop_fx(&self) {
-        let mut on = windows::core::BOOL(1);
-        if self.cfg.panel_fx { unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); } }
-        crate::fade::set(if self.cfg.panel_fx && on.as_bool() && !sys::saver() { self.cfg.speed } else { 0.0 });
+        let motion = self.fx_ok();
+        self.glide.still.set(!motion);
+        crate::fade::set(if self.cfg.panel_fx && motion { self.cfg.speed } else { 0.0 });
     }
     pub fn tick(&mut self) {
         // 音柱跟着音乐一直在跳，不算
@@ -2163,7 +2163,7 @@ impl App {
         let whole = self.prefs.as_ref().is_some_and(|p| p.stale && !p.bit);
         if self.prefs_moving() || self.prefs.as_ref().is_some_and(|p| p.stale) {
             if self.glide.wheel.get().is_some() { self.glide.rolls(); }
-            if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.wheel.set(None); }
+            if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.cancel_wheel(); }
             self.glide.frame();
             if whole { self.glide.part.set(None); }
             self.draw_prefs();
@@ -2214,7 +2214,10 @@ impl App {
         if !matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { return self.lift.borrow_mut().clear(); }
         {
             let mut v = self.lift.borrow_mut();
-            v.iter_mut().for_each(|l| l.step(dt, self.cfg.apps_fx == 2));
+            for l in v.iter_mut() {
+                if self.cfg.apps_fx == 3 { l.highlight(dt); }
+                else { l.step(dt, self.cfg.apps_fx == 2); }
+            }
             v.retain(|l| l.hot || l.moving());
         }
         self.pop_soon();
@@ -2438,7 +2441,7 @@ impl App {
             Ev::Timer(T_OSD) => {
                 self.untimer(T_OSD);
                 self.pop_fx();
-                if let Some(mut o) = self.osd.take() { crate::fade::bury(&mut o, &[], std::mem::replace(&mut self.osd_fade, crate::fade::Fade::new())); }
+                if let Some(mut o) = self.osd.take() { crate::fade::bury(&mut o, &[], std::mem::replace(&mut self.osd_fade, crate::fade::Fade::new()), None); }
             }
             Ev::Timer(T_SWITCH) => self.switcher_poll_any(),
             Ev::Timer(T_SWITCH_SHOW) => self.switcher_show_due(),
@@ -2892,7 +2895,7 @@ impl App {
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
-                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
+                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
@@ -2929,7 +2932,7 @@ impl App {
                 self.next_toast();
                 self.dirty_docks();
                 self.draw_bars();
-                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.draw_pop(); });
+                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.pop_soon(); });
                 self.isle_notes_changed();
             }
             NOTE_ICON => {
@@ -2958,7 +2961,7 @@ impl App {
             }),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
             // 面板或横幅的玻璃画好了第一帧
-            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
+            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.pop_soon(); } if !a.away() { a.draw_toast(); } }),
             NOTE_BIN => {
                 let full = tasks::bin_cached();
                 let mut changed = false;
@@ -2987,7 +2990,7 @@ impl App {
                 self.draw_prefs();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
-            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.draw_pop(); }); self.anim(); }
+            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
                 self.plugin_requests();
