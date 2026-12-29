@@ -28,6 +28,14 @@ The Split tiles theme gives each app its own background. Shelf puts the same row
 
 Scroll down to **My setups** under **Appearance → Themes** to save up to three combinations of layout, theme, pinned apps and enabled plugins. Save your current setup before experimenting so you can switch back.
 
+### Plugin store and desktop interactions
+
+Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Browse categories or search in **Settings → Plugins → Plugin store**. **After installation, return to Plugins and switch the plugin on.**
+
+Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
+
+![A scroll through the plugin store followed by the top bar controls and desktop interactions for Youtuan, Origami Pets, Capybara, Desktop aquarium, Dock pinball, Falling Seasons and Wooden fish, shown in Chinese](assets/fun-zh.gif)
+
 ## Getting started
 
 1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
@@ -94,7 +102,9 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 
 ## Plugins
 
-DeskGlaze ships without plugins. Browse **Settings → Plugins → Plugin store** for weather, lyrics, to-do lists and Dynamic island. **After installation, enable each plugin on the Plugins page.** You can configure and update it there. Plugins that run scripts have your user permissions, so check that you trust the author.
+DeskGlaze ships without plugins. Open the **Plugin store** in **Settings → Plugins** and search by name, description or author. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
+
+Return to **Plugins** to switch a plugin on, adjust its settings with the gear button or check for updates. You can turn individual plugins off and back on without reinstalling them.
 
 Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
 
