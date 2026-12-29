@@ -156,7 +156,7 @@ pub const NOTE_HOT: usize = 41;
 pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
-pub const NOTE_DESKTOP_CLICK: usize = 65;
+pub const NOTE_DESKTOP_CLICK: usize = 67;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
