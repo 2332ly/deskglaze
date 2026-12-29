@@ -430,7 +430,12 @@ pub type Used = HashMap<String, (u32, u64)>;
 pub struct Lift { at: (i32, i32), name: String, pub x: f32, v: f32, pub hot: bool }
 impl Lift {
     pub fn moving(&self) -> bool { let to = self.hot as u8 as f32; (self.x - to).abs() > 0.004 || self.v.abs() > 0.05 }
+    pub fn highlight(&mut self, dt: f32) {
+        self.v = 0.0;
+        self.x = crate::glide::approach(self.x, self.hot as u8 as f32, dt, 0.025 / crate::glide::speed());
+    }
     pub fn step(&mut self, dt: f32, bouncy: bool) {
+        let dt = if self.v == 0.0 { crate::glide::first_dt() } else { dt } * crate::glide::speed();
         // 弹跳只在抬起时来回晃，放下时干脆
         let (w, z) = match (self.hot, bouncy) { (true, true) => (20.0, 0.28), (true, false) => (24.0, 0.62), _ => (20.0, 1.0) };
         let to = self.hot as u8 as f32;
@@ -854,7 +859,7 @@ impl App {
             // 还没到：一块淡淡的底上有微光扫过，看得出正在读；不拿字母顶替
             AppIcon::Wait => {
                 let q = q.inset(q.w * 0.05);
-                if !self.fx_ok() { return g.fill(q, q.w * 0.22, g.card()); }
+                if self.glide.still.get() { return g.fill(q, q.w * 0.22, g.card()); }
                 self.loading.set(true);
                 g.shine(q, q.w * 0.22, ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0));
             }
@@ -871,10 +876,16 @@ impl App {
     /// 画悬浮底色，返回图标此刻的位置
     pub fn app_lift(&self, g: &Gfx, name: &str, r: R, q: R, rad: f32, hot: bool) -> R {
         let fx = self.cfg.apps_fx;
-        if fx == 3 { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
+        if self.glide.still.get() { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
         let at = (r.x as i32, r.y as i32);
         let mut v = self.lift.borrow_mut();
-        let i = v.iter().position(|l| l.at == at && l.name == name);
+        let i = v.iter().position(|l| l.at == at && l.name == name).or_else(|| {
+            // 滚动时接续同一目标的抬起进度，已被另一格占用的同名项不复用。
+            if !hot { return None; }
+            let i = v.iter().position(|l| !l.hot && l.name == name)?;
+            v[i].at = at;
+            Some(i)
+        });
         let k = match i {
             Some(i) => { v[i].hot = hot; v[i].x }
             // 省电模式下不做动画，直接到位
@@ -883,6 +894,7 @@ impl App {
         };
         let h = g.hover();
         g.fill(r.inset(3.0), rad, crate::gfx::C { a: h.a * k.clamp(0.0, 1.0), ..h });
+        if fx == 3 { return q; }
         let (s, up) = match fx { 1 => (1.04, 6.0), 2 => (1.10, 7.0), _ => (1.17, 0.0) };
         let w = q.w * (1.0 + (s - 1.0) * k);
         R::new(q.x + (q.w - w) / 2.0, q.y + (q.h - w) / 2.0 - up * k, w, w)
@@ -1547,7 +1559,9 @@ impl App {
 
     /// 悬停气泡提示：长名称被截断、隐藏应用名或无文字图标按钮时显示完整内容
     fn draw_apps_tip(&self, g: &Gfx, p: &Popup, geo: &AppsGeo, (w, h): (f32, f32)) {
-        if g.dry.get() || !p.tip_ready || self.sub.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on) { return; }
+        if g.dry.get() { return; }
+        if !p.tip_ready { p.go.lose("app-tip"); return; }
+        if self.sub.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on) { return; }
         let Some((anchor, text, key)) = &geo.tip else { return };
         if *key != p.tip_key || text.is_empty() { return; }
         let max_tw = (w - 40.0).clamp(100.0, 300.0);
@@ -1563,6 +1577,8 @@ impl App {
             (anchor.y - ph - 4.0).max(M + 6.0)
         };
         let b = R::new(x, y, pw, ph);
+        let k = p.go.come("app-tip");
+        if k < 1.0 { g.sheer(b.inset(-5.0), k); }
         let rad = g.soft(8.0).min(12.0);
         for (d, a) in [(2.5, 0.08), (1.0, 0.12)] { g.fill(R::new(b.x - d, b.y - d + 1.0, b.w + 2.0 * d, b.h + 2.0 * d), rad + d, rgba(0, a)); }
         g.fill(b, rad, if g.dark { rgba(0x2B2B2E, 0.97) } else { rgba(0xFCFCFE, 0.98) });
@@ -1574,6 +1590,7 @@ impl App {
                 g.text(line, R::new(b.x + 10.0, b.y + 5.0 + i as f32 * 17.0, tw + 2.0, 17.0), 12.0, false, Al::L, g.fg());
             }
         }
+        if k < 1.0 { g.unlayer(); }
     }
 
     pub fn apps(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {

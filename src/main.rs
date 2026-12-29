@@ -155,6 +155,7 @@ pub const NOTE_HOT: usize = 41;
 pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
+pub const NOTE_DESKTOP_CLICK: usize = 65;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
@@ -350,6 +351,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 fn shutdown_clean(keep_shots: bool) {
+    fx::desktop_clicks(false);
+    desk::restore_visibility(None);
     if !cfg!(feature = "shot") {
         if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
     }
@@ -462,15 +465,30 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
     unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None) }
 }
 
+/// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。
+unsafe fn pump_frame(m: &mut MSG) -> bool {
+    let start = std::time::Instant::now();
+    let budget = glide::first_dt() * 0.4;
+    while PeekMessageW(m, None, 0, 0, PM_REMOVE).as_bool() {
+        if m.message == WM_QUIT { return false; }
+        let _ = TranslateMessage(m);
+        DispatchMessageW(m);
+        if start.elapsed().as_secs_f32() >= budget { break; }
+    }
+    true
+}
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
+    desk::restore_visibility(None);
     fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
-    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
     unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;
@@ -492,11 +510,7 @@ unsafe fn run() -> windows::core::Result<()> {
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                if m.message == WM_QUIT { return Ok(()); }
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+            if !pump_frame(&mut m) { return Ok(()); }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

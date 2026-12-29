@@ -109,6 +109,7 @@ pub struct Bar {
     pub go: crate::glide::Glide,
     /// 上次画的任务按钮有哪些；增减后正在让位
     tasks: Vec<String>, flow: bool,
+    departures: std::cell::RefCell<crate::gfx::Departures>,
     /// 鼠标正停在哪个托盘图标上
     pub on_tray: Option<(isize, u32)>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
@@ -135,7 +136,7 @@ impl Bar {
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
             slot: Default::default(),
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -151,12 +152,10 @@ impl Bar {
         self.hide != self.hide_to(c, busy) || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     pub fn step(&mut self, c: &crate::config::Opts, busy: bool) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        let dt = self.last.elapsed().as_secs_f32();
         self.last = std::time::Instant::now();
         let to = self.hide_to(c, busy);
-        let t = 0.07 / c.speed;
-        let n = self.hide + (to - self.hide) * (1.0 - (-dt / t).exp());
-        self.hide = if !c.slide_fx || (n - to).abs() < 0.004 { to } else { n };
+        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::approach(self.hide, to, dt, 0.07 / c.speed) };
         self.dirty = false;
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
@@ -408,7 +407,7 @@ impl App {
     }
     /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
     fn stand_in(&self, m: &str) -> Option<Piece> {
-        let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
+        let i = self.plugins.replacement(&self.cfg, m)?;
         self.plug_piece(i)
     }
     /// 有没有插件要在顶栏上显示
@@ -546,7 +545,14 @@ impl App {
         if now != self.bar.tasks {
             self.bar.flow = !fresh && self.bar.carry.is_none();
             // 关掉的忘掉：再打开时重新淡入
-            for k in self.bar.tasks.iter().filter(|k| !now.contains(k)) { self.bar.go.lose(&format!("x0{k}")); self.bar.go.lose(&format!("k0{k}")); }
+            for k in self.bar.tasks.iter().filter(|k| !now.contains(k)) {
+                if self.bar.flow {
+                    if let Some((r, _)) = self.bar.hits.iter().find(|(_, hit)| name(hit) == *k) {
+                        self.bar.departures.borrow_mut().take(&self.bar.surf, &self.g, &self.bar.go, format!("exit{k}"), *r);
+                    }
+                }
+                for prefix in ["x0", "k0", "h"] { self.bar.go.lose(&format!("{prefix}{k}")); }
+            }
             self.bar.tasks = now;
         }
         let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
@@ -622,6 +628,7 @@ impl App {
                     }
                 }
             }
+            b.departures.borrow_mut().draw(g, &b.go);
             // 分两遍：拿着的最后画，压在别的上面
             for last in [false, true] {
                 for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
@@ -923,6 +930,7 @@ impl App {
                     1 => { let f = self.front(); if f != 0 { tasks::zoom(f); } }
                     2 => { let w = (self.screen.right - self.screen.left) as f32 / self.scale; self.open(Kind::Apps, At::Mid(w / 2.0)); }
                     3 => tasks::system(":desktop"),
+                    4 => tasks::launch("taskmgr.exe", ""),
                     _ => {}
                 }
                 return;
