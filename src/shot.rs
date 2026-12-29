@@ -1591,6 +1591,19 @@ pub fn run() {
             }
             "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
+            // 配合外部测试窗口核对最大化、遮挡、全屏及跨屏切换后的实际绘制和命中状态。
+            "isleavoid" => {
+                with(|a| {
+                    a.refresh();
+                    a.check_full_for(unsafe { GetForegroundWindow() });
+                    a.isle_second();
+                });
+                pump(800);
+                with(|a| if let Some(i) = &a.island {
+                    let pass = unsafe { GetWindowLongW(i.surf.hwnd, GWL_EXSTYLE) } & WS_EX_TRANSPARENT.0 as i32 != 0;
+                    say(format!("岛避让 {v} full={} shown={} pass={} size={}x{}", a.full, i.surf.shown.get(), pass, i.surf.w, i.surf.h));
+                });
+            }
             "mon" => {
                 let s = monitor::SNAP.lock().unwrap().clone().unwrap_or_default();
                 say(format!("监视: cpu {:?} 核心 {} 内存 {:.0}% 显卡 {:?} 显存 {} 网 {:?} 读写 {:.0}/{:.0} 磁盘 {} 进程 {}/{} 电池 {:?}", s.cpu.back(), s.cores.len(), s.mem.back().unwrap_or(&0.0), s.gpu.back(), monitor::size(s.vram), s.down.back(), s.read, s.write, s.disks.iter().map(|d| d.0).collect::<String>(), s.count, s.procs.len(), sys::battery_info().map(|b| (b.pct, b.note(), b.watt))));

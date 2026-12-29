@@ -584,6 +584,11 @@ impl App {
     fn isle_h(&self) -> f32 { if self.cfg.bar_on() && !self.cfg.low() { if self.notch() { self.cfg.bar_gap + self.cfg.bar_h } else { (self.cfg.bar_h - 2.0).max(26.0) } } else { 32.0 } }
     /// 贴住屏幕上沿的刘海；否则是悬浮的胶囊
     fn notch(&self) -> bool { self.isle_opt("shape") == 0 }
+    fn isle_y(&self) -> f32 {
+        if self.notch() { 0.0 } else if self.cfg.bar_on() && !self.cfg.low() {
+            self.cfg.bar_gap + (self.cfg.bar_h - self.isle_h()) / 2.0
+        } else { 6.0 }
+    }
     /// 收起时的 (宽, 高)；没有内容返回 None
     fn island_compact(&self) -> Option<(f32, f32)> {
         let i = self.island.as_ref()?;
@@ -594,9 +599,12 @@ impl App {
             None => {}
         }
         if self.isle_line() { return Some(LINE_BOX); }
+        Some((self.capsule_width(), h))
+    }
+    fn capsule_width(&self) -> f32 {
         let v = self.isle_side();
-        if !v.is_empty() { return Some((v.iter().map(|x| x.1).sum::<f32>() + (v.len() - 1) as f32 * SIDE_GAP, h)); }
-        Some((self.isle_item_w(self.stage().0), h))
+        if !v.is_empty() { return v.iter().map(|x| x.1).sum::<f32>() + (v.len() - 1) as f32 * SIDE_GAP; }
+        self.isle_item_w(self.stage().0)
     }
     /// 收起时并排显示的活动和各自的宽度；没开这个功能、只有一个活动时是空的
     fn isle_side(&self) -> Vec<(A, f32)> {
@@ -777,8 +785,8 @@ impl App {
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
         self.isle_progress();
         if let Some(i) = &mut self.island { i.peek = false; i.wait_exit = false; }
-        self.isle.context = if want { self.island_context() } else { Default::default() };
         self.isle.rest = if want { self.isle_rest() } else { vec![] };
+        self.isle.context = if want { self.island_context() } else { Default::default() };
         self.island_update();
     }
 
@@ -786,6 +794,17 @@ impl App {
         let Some(a)=self.acts().into_iter().find(|a|self.act_key(*a).as_deref()==Some(id)) else {return false};
         self.isle_do(Do::Page(a));
         true
+    }
+    pub(crate) fn island_full_changed(&mut self) {
+        if self.island.is_none() { return; }
+        if self.full {
+            self.update_input();
+            self.island_draw();
+        } else {
+            self.isle.context = self.island_context();
+            self.island_update();
+            self.isle_top();
+        }
     }
     /// 内容变化后重新计算目标尺寸并重绘
     pub fn island_update(&mut self) {
@@ -1364,6 +1383,7 @@ impl App {
     pub fn island_draw(&mut self) {
         if self.away() { return self.home(|a| a.island_draw()); }
         let full = self.full;
+        let full_line = full && behavior::auto_avoid(self.isle_opt("avoid"));
         if !full && self.island.as_ref().is_some_and(|i| i.pending_layout.is_some()) { return; }
         let level = self.level;
         let vol = self.accent_fg();
@@ -1381,7 +1401,7 @@ impl App {
         let logos: Vec<_> = if act==A::Notes && provider.is_some_and(|p|p.may("notifications")) {
             self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
         } else { vec![] };
-        let hh = self.isle_h();
+        let (hh, y) = (self.isle_h(), self.isle_y());
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
@@ -1401,7 +1421,7 @@ impl App {
         let shell = frame.map(|f| &f.shell);
         let interactive = big && i.open && frame.is_some_and(|f|f.rev==self.plugins.island_rev);
 
-        if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
+        if (full && !full_line) || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             i.go = motion::Fade::new();
             i.resources = Default::default();
             if i.surf.shown.get() { i.surf.show(false); }
@@ -1411,12 +1431,13 @@ impl App {
         let bub = if i.flash.is_none() && !i.open { rest.len() as f32 * (hh + 6.0) } else { 0.0 };
         let (cw, ch) = if i.moving() { i.canvas } else { i.cur };
         let top_bar = self.cfg.bar_on() && !self.cfg.low();
-        let on_bar = top_bar && self.cfg.bar_gap < 1.0;
+        let on_bar = !full && top_bar && self.cfg.bar_gap < 1.0;
         let sensor_h = if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 };
         let line_color = |ink: C, hot: bool| if on_bar {
             C { a: if hot { 0.75 } else { 0.38 }, ..ink }
         } else { rgba(0xFFFFFF, if hot { 0.9 } else { 0.6 }) };
-        if line && !i.moving() {
+        if full_line || line && !i.moving() {
+            let (cw, sensor_h) = if full_line { LINE_BOX } else { (cw, sensor_h) };
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
             let (zw, zh) = (cw * 2.0, sensor_h);
             let (pw, ph) = ((zw * s).round() as i32, (zh * s).round() as i32);
@@ -1434,8 +1455,8 @@ impl App {
             let hot = i.mouse.is_some();
             i.surf.draw(g, |g| {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
-                g.fill(R::new(0.0, 0.0, zw, zh), 0.0, rgba(if g.lit() { 0 } else { 0xFFFFFF }, 0.01));
-                if let Some(f)=shell.filter(|f|!f.sensor.is_empty()) {
+                if !full { g.fill(R::new(0.0, 0.0, zw, zh), 0.0, rgba(if g.lit() { 0 } else { 0xFFFFFF }, 0.01)); }
+                if let Some(f)=shell.filter(|f|!full && !f.sensor.is_empty()) {
                     let q=R::new((zw-cw)/2.,0.,cw,LINE_BOX.1);
                     g.ink.set(if on_bar {self.bar.ink}else{1});
                     crate::canvas::draw(g,q,1.,s,&f.sensor,|_,_|None);
@@ -1462,8 +1483,6 @@ impl App {
         let shared = pairs.clone().next().is_some();
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
-        let top = self.cfg.bar_on() && !self.cfg.low();
-        let y = if notch { 0.0 } else if top { self.cfg.bar_gap + (self.cfg.bar_h - hh) / 2.0 } else { 6.0 };
         // 悬浮的胶囊：窗口仍从屏幕上沿开始，上面那条空隙也归岛管
         let off = if notch { 0 } else { (y * s).round() as i32 - (2.0 * s) as i32 };
         let lead = off.max(0) as f32 / s;
@@ -1486,7 +1505,7 @@ impl App {
             _=>frame.or(old).map_or(rgba(0,0.97),color)
         };
         let soft = small.or(expanded).is_none_or(|f|f.bg.is_none() || f.blend)
-            && top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate };
+            && top_bar && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate };
         let dk = if i.flash.is_some() { 1.0 }
             else if let Some(m)=spec { (0.5 + (p-split)/m.blend).clamp(0.,1.) }
             else { (p/0.22).min(1.) };

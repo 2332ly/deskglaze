@@ -2123,8 +2123,7 @@ impl App {
         // 每块屏都全屏时插件全部暂停。退出后等顶栏、Dock 滑到位再一起恢复，不和动画抢时间
         if self.all_full() { self.back = false; self.untimer(T_BACK); self.plug_tick(); } else { self.back = true; self.timer(T_BACK, 350); }
         if self.full != was {
-            self.island_draw();
-            if !self.full { self.isle_top(); }
+            self.island_full_changed();
             self.anim();
         }
     }
