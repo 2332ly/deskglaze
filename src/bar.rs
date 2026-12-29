@@ -11,13 +11,13 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, ImeMode, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 impl Hit {
     /// 告诉插件这一块是什么；空着的地方不说
     pub fn kind(&self) -> Option<&'static str> {
         Some(match self {
-            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::Ime | Hit::ImeMode => "ime",
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
             Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
         })
     }
@@ -215,15 +215,15 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
 
-/// 输入法图标（或名称）归系统输入指示器，旁边的模式按钮归输入法。普通键盘只有语言缩写。
+/// 右键输入法图标或名称打开它自己的菜单，右键中／英或语言缩写打开系统设置。
 fn ime_pieces(mode: &str, name: &str, icon: Option<f32>, bold: bool, width: impl Fn(&str) -> f32) -> Vec<Piece> {
     let label = |s: &str, hit, pad| Piece { w: width(s).max(14.0) + pad, hit, d: D::Text(s.to_owned(), bold, Al::C) };
     let brand = match icon {
-        Some(n) => Piece { w: n + 11.0, hit: Hit::Ime, d: D::Ime },
-        None if !name.is_empty() => label(name, Hit::Ime, 11.0),
-        None => return vec![label(mode, Hit::Ime, 16.0)],
+        Some(n) => Piece { w: n + 11.0, hit: Hit::ImeProvider, d: D::Ime },
+        None if !name.is_empty() => label(name, Hit::ImeProvider, 11.0),
+        None => return vec![label(mode, Hit::ImeSystem, 16.0)],
     };
-    vec![brand, label(mode, Hit::ImeMode, 10.0)]
+    vec![brand, label(mode, Hit::ImeSystem, 10.0)]
 }
 enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
 
@@ -931,7 +931,7 @@ impl App {
     pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
 
     pub fn ime_fallback(&mut self) {
-        let r = self.bar.rect(&Hit::ImeMode);
+        let r = self.bar.rect(&Hit::ImeProvider);
         if r.w > 0.0 { self.open(Kind::Menu(ime_unavailable_menu()), At::Mid(r.x + r.w / 2.0)); }
     }
     /// btn：0 左 1 右 2 中 3 双击
@@ -991,15 +991,15 @@ impl App {
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
-            Hit::Ime if btn == 1 => self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)),
-            Hit::ImeMode if btn == 1 => {
+            Hit::ImeSystem if btn == 1 => self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)),
+            Hit::ImeProvider if btn == 1 => {
                 self.close_pop();
                 let b = &self.bar.surf;
                 let px = |n: f32| (n * b.scale).round() as i32;
                 let area = RECT { left: b.x + px(r.x), top: b.y + px(r.y), right: b.x + px(r.x + r.w), bottom: b.y + px(r.y + r.h) };
                 sys::ime_context(b.hwnd.0 as isize, unsafe { GetForegroundWindow() }.0 as isize, self.st.tip, POINT { x: b.x + x, y: b.y + y }, area);
             }
-            Hit::Ime | Hit::ImeMode => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
+            Hit::ImeSystem | Hit::ImeProvider => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
             Hit::Desk => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_TAB]); }
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
@@ -1455,12 +1455,12 @@ mod tests {
     fn ime_separate_targets() {
         let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);
         for pair in [pieces("中", "微信", Some(17.0)), pieces("英", "微信", None)] {
-            assert_eq!(pair.iter().map(|p| &p.hit).collect::<Vec<_>>(), [&Hit::Ime, &Hit::ImeMode]);
+            assert_eq!(pair.iter().map(|p| &p.hit).collect::<Vec<_>>(), [&Hit::ImeProvider, &Hit::ImeSystem]);
             assert!(pair.iter().all(|p| p.hit.kind() == Some("ime")));
         }
         let keyboard = pieces("ENG", "", None);
         assert_eq!(keyboard.len(), 1);
-        assert_eq!(keyboard[0].hit, Hit::Ime);
+        assert_eq!(keyboard[0].hit, Hit::ImeSystem);
     }
     #[test]
     fn one_dot_per_window() {

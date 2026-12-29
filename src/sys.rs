@@ -539,9 +539,17 @@ pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: REC
         if fg.0.is_null() || !tip_fits(&tip, fg) { return fallback(); }
         let tid = GetWindowThreadProcessId(focus_of(fg), None);
         if tid == 0 || CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
-        let shown = with_ime_button(tid, tip, |button| button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok());
+        const WETYPE: GUID = GUID::from_u128(0x86598fb9_66a2_463e_b9c2_aeb906d477ad);
+        let mut place_menu = false;
+        let shown = with_ime_button(tid, tip, |button| {
+            place_menu = tip.clsid == WETYPE && crate::flyout::wetype_menu().is_none();
+            button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
+        });
         CoUninitialize();
-        if shown.is_none() { fallback(); }
+        if shown.is_none() { return fallback(); }
+        if place_menu {
+            crate::flyout::place_wetype_menu(area, windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(bar as _)));
+        }
     }).is_err() { fallback(); }
 }
 
