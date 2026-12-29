@@ -55,7 +55,7 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
-| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running, and you can still start timers from the right-click menu |
+| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
 | System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
@@ -89,6 +89,8 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 ## Plugins
 
 DeskGlaze ships without plugins. Browse **Settings → Plugins → Plugin store** for weather, lyrics, to-do lists and Dynamic island. **After installation, enable each plugin on the Plugins page.** You can configure and update it there. Plugins that run scripts have your user permissions, so check that you trust the author.
+
+Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
 
 - **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
 - **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.

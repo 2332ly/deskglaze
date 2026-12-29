@@ -1488,11 +1488,23 @@ impl App {
     pub fn icon_own(&self, i: &Item) -> bool { !i.icon.is_empty() && !self.icon_lent(i) }
     /// 通知用的应用图标
     pub fn note_pic(&self, n: &crate::notify::Note) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
-        if n.aumid.is_empty() { return None; }
+        if n.plug().is_some() { return None; }
+        // Resolve app IDs against known executables. Never use the display name
+        // as a path or change the launch target of a notification.
+        let direct = n.aumid.contains(":\\");
+        let mapped = if direct || !n.has_chat_alias() { None } else {
+            self.wins.iter().find(|w| n.matches_icon(&w.exe, &w.aumid)).map(|w| w.exe.clone())
+                .or_else(|| self.dock.items.iter().find(|i| n.matches_icon(&i.exe, &i.aumid)).map(|i| i.exe.clone()))
+                .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| n.matches_icon(&i.exe, &i.aumid)).map(|i| i.exe.clone()))
+                .or_else(|| APPS.lock().unwrap().iter().find(|i| i.tier == 0 && n.matches_icon(&i.exe, "")).map(|i| i.target.clone()))
+        };
+        if n.aumid.is_empty() && mapped.is_none() { return None; }
         let t = crate::notify::target(&n.aumid);
-        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), crate::iconset::prog(&t), exe] };
-        let own = if n.plug().is_some() { None } else { self.art(&[&t], names) };
-        own.and_then(|f| self.icons.custom(f)).or_else(|| self.icons.get(&t, &t, 0, 64))
+        let source = mapped.as_deref().unwrap_or(&t);
+        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), crate::iconset::prog(&t), crate::iconset::prog(source), exe] };
+        self.art(&[&t,source],names).and_then(|f| self.icons.custom(f))
+            .or_else(|| self.icons.get(source,source,0,64))
+            .or_else(|| if source!=t && !n.aumid.is_empty() { self.icons.get(&t,&t,0,64) } else {None})
     }
     /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
     pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {

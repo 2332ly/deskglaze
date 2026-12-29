@@ -2471,6 +2471,7 @@ impl App {
         r.y += 4.0;
         r.switch(t!("set.enable"), if x.desc.is_empty() { t!("set.plugins.nodesc") } else { &x.desc }, x.on, Act::Plug(x.id.clone()));
         r.end();
+        if x.needs_island_update() { r.note(t!("set.isle.upgrade")); }
         let tip = self.plug_tip(&crate::store::SHOP.lock().unwrap(), x);
         if let Some((t, act)) = &tip.up {
             r.row();

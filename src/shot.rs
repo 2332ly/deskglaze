@@ -1510,10 +1510,29 @@ pub fn run() {
                 pump(300);
                 let t = notify::now_filetime();
                 let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                if matches!(v,"app"|"banner") {
+                    let exe=std::env::var("DG_SHOT_NOTE_EXE").unwrap_or_else(|_|std::env::current_exe().unwrap().to_string_lossy().into_owned());
+                    let note=n(0xF0000001,"微信",&exe,"本地测试","这是一条模拟通知",0);
+                    if v=="app" {
+                        *notify::LIST.lock().unwrap()=vec![note,n(882,"微信","Tencent.WeChat","应用标识测试","这是一条模拟通知",1)];
+                        with(|a| a.isle_do(island::Do::Page(island::A::Notes)));
+                    } else {
+                        notify::remember(&note);
+                        with(|a| { a.isle_note(&note); });
+                    }
+                    pump(950);
+                    continue;
+                }
+                if v=="flash" {
+                    let note=n(991,"DeskGlaze",&std::env::current_exe().unwrap().to_string_lossy(),"本地测试","通知图标和点击区域",0);
+                    with(|a| a.island_flash(island::Flash::Msg(0xEA8F,0x317EEA,note.title.clone(),note.body.clone(),Some(note.act()))));
+                    pump(650);
+                    continue;
+                }
                 *notify::LIST.lock().unwrap() = if v == "0" { vec![] } else { vec![
                     n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0),
                     n(4, "示例邮件", "", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！下周一上午十点开会，会议室另行通知", 42),
-                    n(5, "旧程序", "", "下载完成", "", 130),
+                    n(5, "DeskGlaze", &std::env::current_exe().unwrap().to_string_lossy(), "下载完成", "", 130),
                     n(6, "示例日历", "", "一个特别特别特别特别特别特别特别特别特别特别特别特别长的标题", "第一行\n第二行\n第三行", 1500),
                     n(7, "太旧的", "", "不该出现", "", 9000),
                 ] };
@@ -1677,7 +1696,31 @@ pub fn run() {
             // 后台查中转站里的文件还在不在，走真实的消息
             "islegone" => { with(|a| { island::gone_for(a, true); }); pump(1500); with(|a| say(format!("不在的文件 {} 个，应为 1", island::gone_for(a, false)))); }
             // 岛的操作逐条核对
-            "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
+            "isleaudit" => {
+                // Provider hit regions expire on revision changes. Let the plugin
+                // answer before comparing the actual positions of its controls.
+                let tabs = || {
+                    pump(650);
+                    let mut buttons=vec![];
+                    with(|a| if let Some(i)=&a.island {
+                        for (q,d) in &i.hits {
+                            if matches!(d,island::Do::Page(_) | island::Do::Browse) {
+                                buttons.push((*d,q.x.round() as i32,q.y.round() as i32));
+                            }
+                        }
+                    });
+                    buttons
+                };
+                with(|a| a.isle_do(island::Do::Page(island::A::Tools)));
+                let before=tabs();
+                with(|a| a.island_flash(island::Flash::Msg(0xE716,0x57DE98,"示例".into(),String::new(),None)));
+                let after=tabs();
+                with(|a| {
+                    let mut b=island::audit(a);
+                    if before.is_empty() || before!=after {b.push(format!("按钮位置变化 {before:?} -> {after:?}"));}
+                    say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") }));
+                });
+            }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
             // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动

@@ -8,6 +8,11 @@ pub fn key(s: &str) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
+    pub shell: Shell,
+    pub body_height: Option<f32>,
+    pub status: String,
+    pub body: Vec<crate::canvas::Op>,
+    pub controls: Vec<Region>,
     pub rev: u64,
     pub bg: Option<u32>,
     pub radius: Option<f32>,
@@ -15,6 +20,27 @@ pub struct Frame {
     pub compact: Vec<crate::canvas::Op>,
     pub header: Vec<crate::canvas::Op>,
     pub buttons: Vec<([f32;4],String)>,
+}
+mod shell;
+pub use shell::*;
+
+/// Body hit regions are resolved by the host only for the active page.
+/// Plugins cannot target another plugin or inject a window handle or a path.
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub rect: [f32;4],
+    pub bind: String,
+    pub act: String,
+}
+
+fn controls(v: &Value) -> Vec<Region> {
+    v.as_array().into_iter().flatten().take(64).filter_map(|b| {
+        let rect=shell::rect(b)?;
+        let bind=text(&b["bind"]);
+        let act=text(&b["act"]);
+        if key(&bind)==key(&act) || (!bind.is_empty() && !act.is_empty()) {return None;}
+        Some(Region{rect,bind,act})
+    }).collect()
 }
 fn ops(v: &Value) -> Vec<crate::canvas::Op> {
     let Some(a) = v.as_array() else {return vec![]};
@@ -27,9 +53,14 @@ impl Frame {
     fn read(v: &Value) -> Option<Self> {
         Some(Self {
             rev: v.get("rev")?.as_u64()?,
+            shell: Shell::read(v),
             bg: hex(&text(&v["bg"])),
             radius: v["radius"].as_f64().map(|r| r.clamp(2., 48.) as f32),
             draw: ops(&v["draw"]),
+            body: ops(&v["body"]),
+            status: text(&v["status"]).chars().take(12).collect(),
+            body_height: v["bodyHeight"].as_f64().map(|h| h.clamp(36.,420.) as f32),
+            controls: controls(&v["controls"]),
             compact: ops(&v["compact"]),
             header: ops(&v["header"]),
             buttons: v["buttons"].as_array().into_iter().flatten().take(16).filter_map(|b| {
@@ -150,7 +181,7 @@ impl Extensions {
         if let Some(commands)=v["commands"].as_object() {
             self.dynamic=commands.iter().filter(|(k,_)|key(k)).take(32).map(|(k,t)|(k.clone(),text(t))).filter(|(_,t)|!t.is_empty()).collect();
         }
-        if let Some(island) = &mut self.island { island.frame = Frame::read(&v["frame"]); }
+        if let (Some(island),Some(frame)) = (&mut self.island,v.get("frame")) { island.frame = Frame::read(frame); }
         if let Some(k) = &self.dock {
             let d = &v["dock"][k.as_str()];
             self.dock_sub = text(&d["sub"]);

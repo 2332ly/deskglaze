@@ -1278,7 +1278,8 @@ impl App {
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
-        if isle && run { self.island_draw(); }
+        // 开合和换页时 island_tick 会绘制最新的歌词和音柱，每帧只画一次。
+        if isle && run && !self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) { self.island_draw(); }
         // 正在换句时逐帧，其余时候等到下一句
         let wait = media::get(|n| { let (v, c) = n.lines(); let p = n.position() + 0.15; let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0); let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0); if open && since < crate::island::SLIDE + 0.03 { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) } }).unwrap_or(250);
         if run && isle { self.timer(T_ANIM, wait); } else { self.untimer(T_ANIM); }

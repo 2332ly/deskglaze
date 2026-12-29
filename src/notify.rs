@@ -112,6 +112,40 @@ static SHOWN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub const RECENT: usize = 5;
 fn forget(f: impl Fn(&Note) -> bool) { SHOWN.lock().unwrap().retain(|n| !f(n)); }
 pub fn forget_all() { forget(|_| true); }
+pub fn shown_app(id: u32) -> String {
+    SHOWN.lock().unwrap().iter().find(|n| n.id == id).map(|n| n.app.clone()).unwrap_or_default()
+}
+
+/// The desktop app has used both WeChat.exe and Weixin.exe. Match complete
+/// names only, so unrelated apps such as the input method cannot claim its icon.
+fn chat_name(name: &str) -> bool {
+    ["微信","wechat","weixin","wechat.exe","weixin.exe","tencent.wechat","tencent.weixin"].iter().any(|s| name.trim().eq_ignore_ascii_case(s))
+}
+impl Note {
+    pub fn has_chat_alias(&self) -> bool { chat_name(&self.app) || chat_name(&self.aumid) }
+    pub fn matches_icon(&self, exe: &str, app_id: &str) -> bool {
+        if self.plug().is_some() || exe.is_empty() { return false; }
+        if !self.aumid.is_empty() && (self.aumid.eq_ignore_ascii_case(exe) || self.aumid.eq_ignore_ascii_case(app_id)) { return true; }
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+        chat_name(name) && self.has_chat_alias()
+    }
+}
+
+#[test]
+fn notification_icon_aliases_are_exact() {
+    let mut n = Note { id: 77, app: "微信".into(), aumid: "Tencent.WeChat".into(), title: String::new(), body: String::new(), time: 0 };
+    assert!(n.matches_icon(r"D:\Apps\Weixin.exe", ""));
+    assert!(n.matches_icon("WECHAT.EXE", ""));
+    assert!(!n.matches_icon("WeChatAppEx.exe", ""));
+    n.app = "微信输入法".into();
+    n.aumid.clear();
+    assert!(!n.matches_icon("Weixin.exe", ""));
+    n.aumid = "Sample.Publisher".into();
+    assert!(n.matches_icon("demo.exe", "sample.publisher"));
+    n.id = PLUG;
+    assert!(!n.matches_icon("demo.exe", "sample.publisher"));
+}
+
 pub fn remember(n: &Note) {
     let mut n = n.clone();
     // 插件的提醒、本程序的提示没有时间
