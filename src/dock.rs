@@ -927,7 +927,6 @@ impl App {
         // 真正画出来的底板：半截的只到图标腰部
         let face = if c.finish == STAND { let cut = snap(plate_h * 0.46); R::new(plate.x, plate.y + cut, plate.w, plate_h - cut) } else { plate };
         let rad = (plate_h * c.radius).min(face.h / 2.0);
-        self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(face)).filter(|_| c.finish != TILES), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时

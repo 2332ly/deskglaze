@@ -505,7 +505,6 @@ impl App {
             (0, None) if see => crate::wall::get().map(|w| if (if c.low() { w.bot } else { w.top }) > 0.62 { 2 } else { 1 }).unwrap_or(0),
             (k, _) => k,
         };
-        self.bar.surf.liquid.set(look.0 == crate::config::LIQUID);
         self.bar.surf.glass((look.0 < crate::config::CLEAR && full < 1.0).then_some(plate), rad, c.blur);
 
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用

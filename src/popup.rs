@@ -795,13 +795,8 @@ impl App {
             p.quiet = quiet;
             p.from = if switcher && self.switcher.prev_fg != 0 { self.switcher.prev_fg } else { from };
             if switcher { p.fade.snap(); }
-            // 玻璃的第一帧画好前先用系统模糊，画好后收到通知再换上。控制中心的高度会随设备信息改变，每次都等
-            if matches!(p.kind, Kind::Control) { p.surf.defer_lens(crate::NOTE_INFO, false); } else if !switcher { p.surf.defer_lens(crate::NOTE_GLASS, true); }
             p
         };
-        if switcher && self.pop_look(&Kind::Switcher).0 == crate::config::LIQUID && crate::lens::on() {
-            p.surf.reset_lens(crate::NOTE_GLASS);
-        }
         let h = p.surf.hwnd;
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
@@ -1270,7 +1265,7 @@ impl App {
         match k {
             Kind::Apps if c.apps_style > 0 => (c.apps_style - 1, c.apps_alpha),
             Kind::Switcher if c.switcher_style > 0 => (c.switcher_style - 1, c.switcher_alpha),
-            // 设置窗口字多、开得久：不用实时折射的玻璃，边栏是磨砂的，而且浓一些，什么壁纸上都看得清
+            // 设置窗口字多、开得久：边栏是磨砂的，而且浓一些，什么壁纸上都看得清
             Kind::Settings => match self.g.panel() {
                 (crate::config::LIQUID | crate::config::FROST, a) => (crate::config::FROST, a.max(if self.g.dark { 0.66 } else { 0.72 })),
                 x => x,
@@ -1295,7 +1290,6 @@ impl App {
         let mut thumbs = vec![];
         let kind = self.pop_look(&p.kind).0;
         self.g.look.set(kind);
-        p.surf.liquid.set(kind == crate::config::LIQUID);
         self.g.dry.set(true);
         #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
@@ -1360,9 +1354,9 @@ impl App {
         let was = (p.surf.w, p.surf.h);
         let sw_dirty = if matches!(p.kind, Kind::Switcher) { self.switcher.dirty_rects.borrow_mut().take() } else { None };
         // 面板、菜单、设置都在原地淡入淡出；只有通知横幅从屏幕边上滑进来。
-        // 实时折射的玻璃也不滑：每滑一步玻璃都要跟着重画，实测掉帧多出一半。Windows 10 的亚克力同样挪不得
+        // Windows 10 的亚克力窗口不滑动
         let (ux, uy) = match p.at {
-            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.refracts() || p.surf.heavy() => (0.0, 0.0),
+            _ if !matches!(p.kind, Kind::Toast(_)) || p.surf.heavy() => (0.0, 0.0),
             At::Corner(1) => (0.0, -1.0),
             At::Corner(2) => (-1.0, 0.0),
             _ => (1.0, 0.0),
@@ -1423,7 +1417,7 @@ impl App {
         let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
         let mut look = self.pop_look(&p.kind);
         // 铺满时没有边缘，液态玻璃的亮边和折射没有意义
-        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; p.surf.liquid.set(false); }
+        if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; }
         let (blur, op) = (look.0 < crate::config::CLEAR, if look.0 == crate::config::LIQUID { self.g.blur.max(0.75) } else { 1.0 });
         // 通知中心由一张张分离的卡片组成，没有整块底板
         let loose = matches!(p.kind, Kind::Notes);
@@ -1828,7 +1822,6 @@ impl App {
                         "dnd" => (oo(self.cfg.dnd), ic, self.cfg.dnd, Act::Toggle("dnd")),
                         "hide" => (oo(self.cfg.autohide), ic, self.cfg.autohide, Act::Toggle("autohide")),
                         "genie" => (oo(self.cfg.genie), ic, self.cfg.genie, Act::Toggle("genie")),
-                        "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     } };
                     // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者

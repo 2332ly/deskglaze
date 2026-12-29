@@ -882,7 +882,7 @@ pub fn run() {
                 a.next_toast();
                 let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
                 let was = at(a);
-                a.note(NOTE_GLASS);
+                a.draw_toast();
                 say(format!("横幅 {was:?} 重画后 {:?} 不变={}", at(a), was.is_some() && was == at(a)));
                 a.toast = None;
                 unsafe {
@@ -907,7 +907,7 @@ pub fn run() {
                 for i in all.iter().filter(|i| i.tier == 0) { match a.icons.app(&a.g, &i.target) { app::AppIcon::Ready(_) => n[0] += 1, app::AppIcon::Wait => n[1] += 1, app::AppIcon::Missing => { n[2] += 1; miss.push(i.name.clone()); } } }
                 say(format!("应用图标: 有 {} 等待 {} 无 {} {miss:?}", n[0], n[1], n[2]));
             }),
-            // 上屏约 1 秒：捕获里应该看不到我们自己（只比较像素差，不保存画面）
+            // 上屏约 1 秒：确认显示 Dock 后截图会变化（只比较像素差，不保存画面）
             "self" => {
                 let peek = || { let mut v = vec![]; with(|a| v = a.dock.surf.peek()); v };
                 let diff = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 12)).count() * 100 / (a.len() / 4).max(1);
@@ -920,7 +920,7 @@ pub fn run() {
                 let b = peek();
                 with(|a| a.dock.surf.show(false));
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
-                say(format!("真玻璃={} 自然变化 {}% 显示 Dock 后截图变化 {}%", lens::on(), diff(&a0, &a1), diff(&a1, &b)));
+                say(format!("自然变化 {}% 显示 Dock 后截图变化 {}%", diff(&a0, &a1), diff(&a1, &b)));
             }
             "state" => with(|a| say(format!("面板={:?} 子菜单={} 设置={:?} 样式={} 可撤销={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some(), a.prefs.as_ref().map(|p| p.tab), a.cfg.apps_view, a.undo.is_some()))),
             // 拖顶栏模块：mod:第几个/横,竖（逻辑像素，都是 0 就是点一下）
@@ -1591,14 +1591,6 @@ pub fn run() {
             "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
-            // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面
-            "lens" => {
-                let n = |x: &std::sync::atomic::AtomicU32| x.load(std::sync::atomic::Ordering::Relaxed);
-                pump(1500);
-                let (a, b, c) = (n(&lens::SEEN), n(&lens::DREW), cpu());
-                pump(5000);
-                say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
-            }
             // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动
             "isleel" => { with(|a| a.isle_do(island::Do::El(v.parse().unwrap_or(0)))); pump(2500); }
             // 按坐标点插件页里第几个按钮；-1 是标题

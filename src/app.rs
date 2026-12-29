@@ -730,29 +730,27 @@ fn import_pins() -> Vec<Pin> {
 }
 
 /// 把外观设置同步到绘图层
-fn look(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
+fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
     g.dark = c.dark();
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
-    crate::lens::set_power(c.lens_power);
+    crate::wall::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font);
     fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
-    sync_glass(g, c, ctl, layers);
+    sync_glass(g, c, layers);
     crate::tile::ON.store(c.tile, SeqCst);
 }
 
-pub(crate) fn sync_glass(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
-    let was = (g.has_glass(), crate::lens::on());
-    let (glass, liquid) = crate::layer::effects(layers);
-    g.enable_glass(c.needs_glass() || glass);
-    crate::lens::set(c.lens && g.can_lens() && (c.any_liquid() || liquid), ctl);
-    if was != (g.has_glass(), crate::lens::on()) { crate::layer::refresh_glass(g, layers, was.0 != g.has_glass()); }
+pub(crate) fn sync_glass(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
+    let was = g.has_glass();
+    g.enable_glass(c.needs_glass() || crate::layer::effects(layers));
+    if was != g.has_glass() { crate::layer::refresh_glass(g, layers); }
 }
 
 fn save_retry(tries: &mut u8) -> Option<u32> {
@@ -967,8 +965,6 @@ impl App {
         // 上次导入到一半就断了的，先放回原来的再读设置
         crate::backup::recover(&crate::config::dir());
         let mut cfg = Config::load();
-        // 要赶在开玻璃之前
-        let fell = crate::lens::recover(&mut cfg);
         if cfg.first_run {
             cfg.pins = import_pins();
             cfg.save();
@@ -980,7 +976,7 @@ impl App {
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new(cfg.render)?;
-        look(&mut g, &cfg, ctl, &mut []);
+        look(&mut g, &cfg, &mut []);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
@@ -1038,10 +1034,6 @@ impl App {
         if !a.cfg.plugins.is_empty() {
             a.sync_dock();
             a.plug_sync();
-        }
-        if fell {
-            notify::FRESH.lock().unwrap().push(notify::Note { id: crate::update::NOTE_LENS, app: "DeskGlaze".into(), aumid: String::new(), title: t!("lens.fell").into(), body: t!("lens.fell.sub").into(), time: 0 });
-            a.timer(T_TOAST, 4000);
         }
         Ok(a)
     }
@@ -1346,9 +1338,9 @@ impl App {
         if self.cfg.plugins != old.plugins { self.plugins.sync(&self.cfg.plugins, false); }
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
-        let glass = (self.g.has_glass(), crate::lens::on());
+        let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
-        look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+        look(&mut self.g, &self.cfg, &mut self.layers);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
@@ -1396,7 +1388,7 @@ impl App {
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
         );
         if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
-        if glass != (self.g.has_glass(), crate::lens::on()) {
+        if glass != self.g.has_glass() {
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
@@ -1782,7 +1774,7 @@ impl App {
         self.each(|a| {
             a.bar.fit = None;
             if a.cfg.dodge() { on = true } else { a.dock.blocked = false }
-            if a.cfg.dock_bends() && !crate::lens::on() { on = true } else { a.dock.over_win = false }
+            if a.cfg.dock_bends() { on = true } else { a.dock.over_win = false }
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
         });
@@ -1840,7 +1832,7 @@ impl App {
             let on = if self.cfg.bar_hide_when == 2 { self.covered(b) } else { self.maxed() };
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
-        let bends = self.cfg.dock_bends() && !crate::lens::on();
+        let bends = self.cfg.dock_bends();
         if !bends && !self.cfg.dodge() { return; }
         let d = self.dock_area();
         if bends {
@@ -2512,7 +2504,7 @@ impl App {
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
-                look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+                look(&mut self.g, &self.cfg, &mut self.layers);
                 self.plugins.theme(self.g.dark);
                 self.layer_redraw();
                 self.redraw_all();
@@ -2633,7 +2625,6 @@ impl App {
         self.each(|a| a.close_pop());
         self.switcher_cache = None;
         self.toast = None;
-        let lens = crate::lens::on();
         let stale = self.stale(&all);
         if k != self.scale {
             let same = (&i.id, s) == (&self.id, self.screen);
@@ -2656,21 +2647,9 @@ impl App {
             (self.eq, self.eq2) = (None, None);
             self.island = None;
         }
-        // 分辨率或主屏变了：重新捕获
-        if crate::lens::on() {
-            crate::lens::set(false, self.ctl);
-            crate::lens::set(true, self.ctl);
-            crate::layer::refresh_glass(&self.g, &mut self.layers, false);
-            if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
-                self.bar.surf = b.surf;
-                self.bar.sensor = b.sensor;
-                self.dock.surf = d.surf;
-                self.dock.sensor = d.sensor;
-            }
-        }
         (self.screen, self.id, self.mon, self.hz) = (s, i.id, i.mon, i.hz);
         // 旧屏的占位和窗口一起释放，再按现在接着的屏重建
-        if stale || lens { self.rebuild_rest(&all); }
+        if stale { self.rebuild_rest(&all); }
         self.mask();
         self.wall();
         taskbar::keep_hidden();
@@ -2873,7 +2852,7 @@ impl App {
             NOTE_WALL => {
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
-                    look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+                    look(&mut self.g, &self.cfg, &mut self.layers);
                     if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
                 }
                 self.draw_prefs();
@@ -2937,14 +2916,10 @@ impl App {
                 if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher, .. })) { a.pop_soon(); }); }
             }
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.pop_soon(); }); self.icons.apps_fill(); }
-            // 显卡出错等：退回系统模糊
-            NOTE_LENS => { self.switcher_cancel_any(0); self.each(|a| a.close_pop()); self.switcher_cache = None; self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             NOTE_AWAY => self.each(|a| {
                 if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
             }),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
-            // 面板或横幅的玻璃画好了第一帧
-            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_BIN => {
                 let full = tasks::bin_cached();
                 let mut changed = false;
