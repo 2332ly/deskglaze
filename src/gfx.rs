@@ -1210,6 +1210,27 @@ impl Surface {
             }
         }
     }
+    /// 系统截图等临时界面退出时，可能只把玻璃提到内容前面。
+    /// 两者都有置顶样式，普通遮挡检查会漏掉。只下移自己的玻璃，不提顶、不激活内容。
+    pub(crate) fn repair_under(&self) -> bool {
+        if !self.shown.get() { return false; }
+        let Some(back) = self.under() else { return false; };
+        unsafe {
+            if GetWindow(self.hwnd, GW_HWNDNEXT).ok() == Some(back) { return false; }
+            if !IsWindowVisible(self.hwnd).as_bool() || !IsWindowVisible(back).as_bool() { return false; }
+            let mut cur = self.hwnd;
+            for _ in 0..128 {
+                let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else { break };
+                if prev == back {
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                    return SetWindowPos(back, Some(self.hwnd), 0, 0, 0, 0, flags).is_ok();
+                }
+                if prev == self.hwnd || prev == cur { break; }
+                cur = prev;
+            }
+        }
+        false
+    }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
         #[cfg(feature = "shot")]
@@ -2127,6 +2148,20 @@ mod tests {
             assert_ne!(g.comp.is_some(), g.acrylic);
             assert_eq!(g.comp.is_some(), !g.old_icons);
             assert!(Acrylic::new().is_ok());
+            // 真实的两层窗口。模拟截图后底板压住内容，再验证恢复顺序且不会反复重排。
+            {
+                let mut s = Surface::new(&g, w!("STATIC"), false, 1.0).unwrap();
+                s.place(-30000, -30000, 80, 40);
+                s.show(true);
+                let back = s.under().unwrap();
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                SetWindowPos(back, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
+                assert!(s.repair_under());
+                assert_eq!(GetWindow(s.hwnd, GW_HWNDNEXT).unwrap(), back);
+                assert!(!s.repair_under());
+                s.show(false);
+                assert!(!s.repair_under());
+            }
             // 亚克力：拖动时留在原地不动，松手后先归位再显示
             if g.acrylic {
                 let mut s = Surface::new(&g, crate::GLASS_CLASS, false, 1.0).unwrap();
