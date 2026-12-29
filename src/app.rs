@@ -2845,10 +2845,8 @@ impl App {
         self.raise_overlays(&affected, true);
     }
 
-    /// 系统的窗口次序偶尔会乱：我们明明带着置顶标记，却排到了普通窗口下面，之后也不会自己回来。
-    /// 顶栏、Dock、岛被没置顶的窗口盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
+    /// 恢复顶栏、Dock 和灵动岛的层级；有系统菜单、输入法在上面时先避让，下次再看。
     fn lift_sunk(&self) {
-        let sunk = |s: &Surface| s.coverage(s.bounds(), |h, _| !gfx::on_top(h)) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
         for (_, b, d) in views.filter(|v| !v.0) {
@@ -2856,7 +2854,7 @@ impl App {
                 if let Some(reason) = surface.chrome_repair_reason() { lost.push((surface, name, reason)); }
             }
         }
-        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| gfx::on_top(i.surf.hwnd) && sunk(&i.surf));
+        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| i.surf.overlay_sunk());
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

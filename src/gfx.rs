@@ -1031,7 +1031,7 @@ fn chrome_repair(coverage: Coverage, desktop: bool, topmost: bool) -> Option<&'s
 }
 
 /// 带着置顶标记
-pub(crate) fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
+fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 /// 从上往下第一个没置顶的窗口，和它前后各三个的类名，写日志用
 pub(crate) fn band_edge() -> String {
     let (mut v, mut edge, mut h) = (Vec::new(), None, unsafe { GetTopWindow(None) }.ok());
@@ -1313,6 +1313,10 @@ impl Surface {
     /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
     pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
         self.coverage(area, |h, _| !ignore(h)) == Coverage::Covered
+    }
+    /// 灵动岛的置顶标记也可能丢失，按预期层级判断；仍须被普通窗口遮挡，并避让桌面、菜单等。
+    pub(crate) fn overlay_sunk(&self) -> bool {
+        self.top.get() && self.covered_by(self.bounds(), on_top)
     }
     /// 目标当前范围上方存在临时系统界面或无法确认安全时，应避让本次提顶。
     pub fn blocked_by_transient(&self) -> bool {
@@ -2385,6 +2389,38 @@ mod tests {
         assert!(on_top(bar.hwnd) && bar.chrome_repair_reason().is_none());
         bar.normal();
         assert!(bar.chrome_repair_reason().is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn expanded_island_recovers_after_losing_topmost() {
+        let _lock = crate::fx::z_test_lock();
+        // 屏外模拟最大化窗口：让出顶栏，只盖住岛向下展开的部分。
+        let window = |y, h| {
+            let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+            s.place(-27000, -27000 + y, 120, h);
+            s.poke(|px, _, _| px.fill(255));
+            s
+        };
+        let mut island = window(0, 100);
+        let app = window(30, 170);
+        assert!(!island.overlay_sunk(), "不抢其他置顶窗口的层级");
+        app.normal();
+        unsafe { SetWindowPos(island.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap(); }
+        app.raise();
+        assert!(!on_top(island.hwnd));
+        island.place(-27000, -27000, 120, 30);
+        island.poke(|px, _, _| px.fill(255));
+        assert!(!island.overlay_sunk(), "收起时没有遮挡");
+        island.place(-27000, -27000, 120, 100);
+        island.poke(|px, _, _| px.fill(255));
+        assert!(!on_top(island.hwnd) && island.overlay_sunk());
+        assert!(island.raise_unless_transient());
+        assert!(on_top(island.hwnd) && !island.overlay_sunk());
+        island.normal();
+        app.raise();
+        assert!(!island.overlay_sunk(), "主动改为普通窗口时不恢复置顶");
     }
 
     #[test]
