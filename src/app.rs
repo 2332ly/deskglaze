@@ -965,6 +965,7 @@ impl App {
         let fell = crate::lens::recover(&mut cfg);
         if cfg.first_run {
             cfg.pins = import_pins();
+            if !cfg!(feature = "shot") { crate::settings::onboarding::prepare(&mut cfg); }
             cfg.save();
         }
         crate::catalog::recover(&crate::config::dir());
@@ -1037,6 +1038,7 @@ impl App {
             notify::FRESH.lock().unwrap().push(notify::Note { id: crate::update::NOTE_LENS, app: "DeskGlaze".into(), aumid: String::new(), title: t!("lens.fell").into(), body: t!("lens.fell.sub").into(), time: 0 });
             a.timer(T_TOAST, 4000);
         }
+        if a.cfg.first_run && !cfg!(feature = "shot") { a.open_guide(); }
         Ok(a)
     }
 

@@ -31,8 +31,10 @@ macOS 布局把 Dock 放在底部中央，Ubuntu 把它移到左侧，给文档�
 ## 快速上手
 
 1. 在 **Windows 11 或 Windows 10 22H2** 上，从 [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) 下载。推荐安装包 `setup.exe`，x64 和 ARM 通用，装好后直接看第 3 步。想免安装就下载压缩包，大多数电脑选 `x64.zip`，Windows on ARM 设备选 `arm64.zip`。
-2. 用压缩包时**完整解压**，保留同目录的 `恢复系统任务栏.cmd`，双击 `deskglaze.exe`。默认会隐藏 Windows 任务栏，显示顶栏和 Dock。
-3. 首次运行时，Windows 可能询问是否安装管理员助手。它让 DeskGlaze 能控制以管理员身份运行的窗口。选「否」仍可正常使用，之后可在「设置 → 系统 → 常规」中开启。
+2. 用压缩包时**完整解压**，保留同目录的 `恢复系统任务栏.cmd`，双击 `deskglaze.exe`。
+3. 初次启动保留 Windows 任务栏并显示 Dock。跟随「使用引导」预览布局和风格，点击桌面标记了解功能，最后确认应用。管理员助手和通知访问按需开启。跳过或关闭会放弃向导中尚未应用的选择。切换语言和在完整设置中修改选项会立即生效。
+
+在「DeskGlaze 设置 → 关于」可以重新打开引导或查看新功能。引导中可用方向键前后切换，按 `Esc` 跳过。打开完整设置或插件商店后，点「继续引导」返回。在设置中，部分修改过的选项旁会出现回转箭头，点击即可恢复该项默认值。
 
 | 想做什么 | 操作 |
 | --- | --- |
