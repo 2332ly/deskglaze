@@ -1889,6 +1889,15 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    // 工具窗口最小化时系统会把标题条排到桌面左下角。让预览用例的窗口始终留在屏幕外。
+    unsafe extern "system" fn preview_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_WINDOWPOSCHANGING {
+            let pos = &mut *(l.0 as *mut WINDOWPOS);
+            if !pos.flags.contains(SWP_NOMOVE) { pos.x = crate::sys::test_window_x(); }
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+
     #[test]
     fn launch_directories() {
         assert_eq!(launch_dir(r"C:\Program Files\Music\play.exe", r#""D:\Songs\a.mp3""#), r"C:\Program Files\Music");
@@ -2192,11 +2201,10 @@ mod tests {
         let tmp = cache.with_extension("tmp");
 
         let hwnd = unsafe {
-            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazeShotPrivacyFixture");
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let wc = WNDCLASSW { lpfnWndProc: Some(preview_proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
             let _ = RegisterClassW(&wc);
-            CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze shot privacy fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 320, 240, None, None, None, None).unwrap()
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("deskglaze shot privacy fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, crate::sys::test_window_x(), 80, 320, 240, None, None, None, None).unwrap()
         };
         let id = hwnd.0 as isize;
         let bgra = vec![200u8; 32 * 24 * 4];
@@ -2256,7 +2264,7 @@ mod tests {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             let t = std::thread::spawn(move || unsafe {
-                let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeShotPrivacyFixture"), w!("deskglaze shot stuck fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 320, 240, None, None, None, None).unwrap();
+                let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("DeskGlazeShotPrivacyFixture"), w!("deskglaze shot stuck fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, crate::sys::test_window_x(), 80, 320, 240, None, None, None, None).unwrap();
                 tx.send(h.0 as isize).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(900));
                 let mut m = MSG::default();
@@ -2394,11 +2402,10 @@ mod tests {
     #[test]
     fn snapshot_keeps_a_frame_after_minimize() {
         unsafe {
-            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazePreviewFixture");
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let wc = WNDCLASSW { lpfnWndProc: Some(preview_proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
             let _ = RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, crate::sys::test_window_x(), 80, 640, 480, None, None, None, None).unwrap();
             let id = hwnd.0 as isize;
             let shot = snapshot(id);
             let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -2423,7 +2430,7 @@ mod tests {
             }
             let class = w!("DeskGlazeSelfDrawnFixture");
             let _ = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() });
-            let new = |s| CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, class, w!("deskglaze self drawn fixture"), s, 80, 80, 200, 120, None, None, None, None).unwrap();
+            let new = |s| CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, w!("deskglaze self drawn fixture"), s, crate::sys::test_window_x(), 80, 200, 120, None, None, None, None).unwrap();
             let h = new(WS_POPUP);
             let dc = CreateCompatibleDC(None);
             let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 200, biHeight: -120, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
@@ -2459,11 +2466,10 @@ mod tests {
     #[test]
     fn minimized_window_still_has_a_dwm_thumbnail() {
         unsafe {
-            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazeMinimizedThumbFixture");
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let wc = WNDCLASSW { lpfnWndProc: Some(preview_proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
             let _ = RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze minimized thumb fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("deskglaze minimized thumb fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, crate::sys::test_window_x(), 80, 640, 480, None, None, None, None).unwrap();
             let dest = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("deskglaze thumb dest"), WS_POPUP, 0, 0, 32, 32, None, None, None, None).unwrap();
             let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             assert!(IsIconic(hwnd).as_bool());
@@ -2681,7 +2687,7 @@ mod prog_tests {
         assert_eq!(steady(&at("0.15.1")), at("0.15.1"));
         let link = |v: &str| {
             let _ = std::fs::remove_dir(app.join("current"));
-            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(app.join("current")).arg(app.join(v)).output().unwrap().status.success());
+            assert!(crate::sys::test_command("cmd").args(["/c", "mklink", "/J"]).arg(app.join("current")).arg(app.join(v)).output().unwrap().status.success());
         };
         let key = at("current").to_lowercase();
         for v in ["0.15.1", "0.15.2"] {

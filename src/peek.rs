@@ -230,7 +230,7 @@ mod tests {
             unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazePeekFixture");
             let _ = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() });
-            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, w!("deskglaze peek fixture"), WS_OVERLAPPEDWINDOW, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, w!("deskglaze peek fixture"), WS_OVERLAPPEDWINDOW, crate::sys::test_window_x(), 80, 640, 480, None, None, None, None).unwrap();
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             let _ = UpdateWindow(h);
             tx.send(h.0 as isize).unwrap();

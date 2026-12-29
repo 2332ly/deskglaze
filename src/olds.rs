@@ -201,7 +201,7 @@ mod tests {
         let out = root.join("外面");
         std::fs::create_dir_all(&out).unwrap();
         for (n, b) in F { std::fs::write(out.join(n), b).unwrap(); }
-        let join = |at: &Path, to: &Path| assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).stdout(std::process::Stdio::null()).status().unwrap().success());
+        let join = |at: &Path, to: &Path| assert!(crate::sys::test_command("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).stdout(std::process::Stdio::null()).status().unwrap().success());
         let real = aside(&root, "a-1700000000000", "a", &F);
         let l = old(&root).join("b-1700000000000");
         join(&l, &out);

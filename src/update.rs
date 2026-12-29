@@ -1077,7 +1077,7 @@ pub mod tests {
         let d = room("swap");
         let exe = d.join("deskglaze.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        let mut c = Command::new(&exe).args(["--ignored", "--exact", "update::tests::sleeper"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut c = crate::sys::test_command(&exe).args(["--ignored", "--exact", "update::tests::sleeper"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         // 程序正在运行时替换
         swap(&exe, b"new").unwrap();
         assert!(c.try_wait().unwrap().is_none() && side(&exe, "old").exists() && !side(&exe, "new").exists());
@@ -1108,7 +1108,7 @@ pub mod tests {
         undo(&exe).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         // 文件夹不允许新建文件
-        let acl = |a: &[&str]| assert!(Command::new("icacls").arg(&d).args(a).stdout(std::process::Stdio::null()).status().unwrap().success());
+        let acl = |a: &[&str]| assert!(crate::sys::test_command("icacls").arg(&d).args(a).stdout(std::process::Stdio::null()).status().unwrap().success());
         acl(&["/deny", "*S-1-1-0:(WD)"]);
         let r = swap(&exe, b"new");
         acl(&["/remove:d", "*S-1-1-0"]);

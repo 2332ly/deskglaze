@@ -805,6 +805,21 @@ pub fn shutdown(arg: &'static str) {
 #[allow(dead_code)]
 fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as Interface>::IID; None }
 
+/// Windows 子系统的测试程序没有可继承的控制台，单独重定向输出仍可能弹出终端。
+#[cfg(test)]
+pub(crate) fn test_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    cmd
+}
+
+/// 保留真实可见窗口的绘制和消息处理，放在所有显示器左边。
+#[cfg(test)]
+pub(crate) fn test_window_x() -> i32 {
+    unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) - 1024 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{nic_ok, nics, octets, parse_hotkey};
