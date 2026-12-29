@@ -2,29 +2,15 @@
 //! 队列及时间格式参考 BrimDeck 的 SodaMusicLyrics.cs。
 use super::{get, kept, player_id, ONLINE};
 use serde_json::Value;
-use std::{io::Read, path::PathBuf, sync::{Arc, atomic::Ordering::Relaxed}, time::Duration};
+use std::{io::Read, path::PathBuf, sync::atomic::Ordering::Relaxed, time::Duration};
 
-#[derive(Debug, PartialEq)]
-pub(super) struct Word {
-    at: u32,
-    duration: u32,
-    end: usize, // 原文 UTF-8 字节边界
-}
-pub(super) type Words = Arc<Vec<Vec<Word>>>;
-pub(super) type Sheet = (Vec<(f64, String)>, Words);
+use super::timed::{krc as parse, Sheet};
 
 const MAX_QUEUE: usize = 16 << 20;
 const MAX_TEXT: usize = 512 << 10;
 
 fn queue_path() -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::*;
-    // 体验版有自己的 APPDATA，播放器仍写入当前用户的漫游目录。
-    unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
-        let path = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
-        Some(PathBuf::from(path?).join(r"SodaMusic\LunaStorage\QueueCache"))
-    }
+    Some(super::roaming()?.join(r"SodaMusic\LunaStorage\QueueCache"))
 }
 
 fn unpack(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -132,53 +118,10 @@ pub(super) fn lookup(artist: &str, title: &str, duration: f64) -> Option<Sheet> 
     Some(sheet)
 }
 
-fn number(s: &str) -> Option<u32> {
-    if s.len() > 9 { return None; }
-    s.parse().ok()
-}
-fn line(s: &str) -> Option<(u32, String, Vec<Word>)> {
-    let (head, body) = s.trim().strip_prefix('[')?.split_once(']')?;
-    let (at, duration) = head.split_once(',')?;
-    let at = number(at)?;
-    number(duration)?;
-    let mut text = String::new();
-    let mut words = Vec::<Word>::new();
-    for chunk in body.split('<').skip(1) {
-        let (tag, value) = chunk.split_once('>')?;
-        let mut fields = tag.split(',');
-        let start = at.checked_add(number(fields.next()?)?)?;
-        let ms = number(fields.next()?)?;
-        if words.last().is_some_and(|w| start < w.at) { return None; }
-        if value.is_empty() { continue; }
-        text.push_str(value);
-        if text.len() > 4096 || words.len() >= 512 { return None; }
-        words.push(Word { at: start, duration: ms, end: text.len() });
-    }
-    if text.trim().is_empty() { return None; }
-    Some((at, text, words))
-}
-
-fn parse(content: &str) -> Option<Sheet> {
-    let mut rows: Vec<_> = content.trim_start_matches('\u{feff}').lines().filter_map(line).take(4096).collect();
-    if rows.is_empty() { return None; }
-    rows.sort_by_key(|r| r.0);
-    let (lines, words) = rows.into_iter().map(|(ms, text, words)| ((ms as f64 / 1000., text), words)).unzip();
-    Some((lines, Arc::new(words)))
-}
-
-pub(super) fn progress(words: &[Word], pos: f64) -> Option<(usize, usize, f32)> {
-    let ms = (pos * 1000.) as u32;
-    let i = words.partition_point(|w| w.at <= ms).saturating_sub(1);
-    let word = words.get(i)?;
-    let from = i.checked_sub(1).map_or(0, |p| words[p].end);
-    let k = if ms < word.at { 0. } else if word.duration == 0 { 1. }
-        else { ((ms - word.at) as f32 / word.duration as f32).min(1.) };
-    Some((from, word.end, k))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::timed::progress;
 
     #[test]
     fn queue_format_and_crc() {

@@ -35,7 +35,7 @@ pub struct Now {
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
     pub lyrics_pending: bool,
-    words: soda::Words,
+    words: timed::Words,
     /// 封面主色；播放器是否允许拖进度；播放器的应用标识
     pub tone: u32,
     pub seek: bool,
@@ -88,7 +88,7 @@ static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, soda::Sheet), Seek(f64), Stop }
+enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -136,6 +136,23 @@ pub fn fake(playing: bool) {
     tell();
 }
 
+/// 隔离自检只用指定的播放器样本，不控制真实播放器。
+#[cfg(feature = "shot")]
+pub fn word_fixture(app: &str) {
+    let (app, id) = match app {
+        "ncm" => ("cloudmusic.exe", Some("316100")),
+        "qq" => ("Tencent.QQMusic", None),
+        "kugou" => ("KuGou.exe", None),
+        _ => return,
+    };
+    FAKE.store(true, Relaxed);
+    let (lines, words) = lyrics(app, "Artist", "Track", 180., id);
+    let pos = lines.iter().zip(words.iter()).find(|(l,w)| l.0 > 10. && w.len() > 1).map_or(1., |(l,_)| l.0);
+    *NOW.lock().unwrap() = Some(Now { title:"Track".into(), artist:"Artist".into(), playing:true, app:app.into(),
+        at:Some(Instant::now()), pos, dur:300., lyrics:lines, words, ..Default::default() });
+    tell();
+}
+
 pub fn get<R>(f: impl FnOnce(&Now) -> R) -> Option<R> { NOW.lock().unwrap().as_ref().map(f) }
 /// 当前正在监听的媒体会话（可能是同应用里带封面的插件会话，而非系统默认会话）
 pub fn session() -> Option<Session> { ACTIVE.lock().unwrap().clone() }
@@ -156,7 +173,7 @@ impl Now {
         let pos = self.position();
         let (lines, i) = self.lines_at(pos);
         let i = i?;
-        let (start, end, ratio) = soda::progress(self.words.get(i)?, pos)?;
+        let (start, end, ratio) = timed::progress(self.words.get(i)?, pos)?;
         Some((&lines[i].1, start, end, ratio))
     }
     pub fn name(&self) -> String { if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) } }
@@ -206,6 +223,19 @@ fn has_cover(s: &Session) -> bool {
 
 mod players;
 mod soda;
+pub(crate) mod timed;
+mod sources;
+
+pub(crate) fn roaming() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::*;
+    // 体验版有自己的 APPDATA，播放器仍写入当前用户的漫游目录。
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
+        let path = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        path.map(PathBuf::from)
+    }
+}
 pub use players::player_id;
 
 fn priority(playing: bool, current: bool, cover: bool, skip: bool) -> (bool, bool, bool, bool) {
@@ -403,10 +433,9 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
 fn start_lyrics(n: &Now, key: &str, tx: &Sender<Msg>) -> bool {
     if n.title.is_empty() || !LYRICS.load(Relaxed) { return false; }
     let (p, a, t, d, k, tx) = (n.app.clone(), n.artist.clone(), n.title.clone(), n.dur, key.to_owned(), tx.clone());
+    let ncm_id = n.local.as_ref().map(|local| local.1.clone());
     std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || {
-        let v = if player_id(&p) == "sodamusic" {
-            soda::lookup(&a, &t, d)
-        } else { None }.unwrap_or_else(|| (lyrics(&p, &a, &t, d), Default::default()));
+        let v = lyrics(&p, &a, &t, d, ncm_id.as_deref());
         let _ = tx.send(Msg::Lyric(k, v));
     }).is_ok()
 }
@@ -431,7 +460,7 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
         let mut n = Now { app: "cloudmusic.exe".into(), title, artist, playing, dur: s.dur, pos: s.pos, at: Some(Instant::now()), local: Some(source), ..Default::default() };
         if let Some(old) = now.as_ref() {
             n.rev = old.rev;
-            if !fresh { n.lyrics = old.lyrics.clone(); n.lyrics_pending = old.lyrics_pending; }
+            if !fresh { n.lyrics = old.lyrics.clone(); n.words = old.words.clone(); n.lyrics_pending = old.lyrics_pending; }
         }
         n
     };
@@ -629,41 +658,6 @@ fn from_qq(artist: &str, title: &str, dur: f64) -> Option<String> {
     (parse_lrc(&l).len() > 2).then_some(l)
 }
 
-/// 网易云按歌曲编号取，不会拿错版本
-fn from_ncm(id: &str) -> Option<String> {
-    let l = json_str(&text(&format!("https://music.163.com/api/song/lyric?id={}&lv=1&tv=-1", enc(id)))?, "lyric")?;
-    (parse_lrc(&l).len() > 2).then_some(l)
-}
-/// 播放器自己的歌词。刚切歌时它们还没准备好（QQ 音乐还没存下歌词，网易云的日志还没写到），等一会儿再看
-fn native(app: &str, artist: &str, title: &str, dur: f64) -> Option<Vec<(f64, String)>> {
-    let me = format!("{artist}\n{title}");
-    // 已经换成别的歌了就不必再等
-    let mine = || get(|n| format!("{}\n{}", n.artist, n.title) == me);
-    if app.to_lowercase().contains("qqmusic") {
-        let d = crate::qrc::dir()?;
-        for i in 0..8 {
-            if i > 0 { std::thread::sleep(Duration::from_millis(600)); }
-            if mine() == Some(false) { return None; }
-            // 刚切歌时时长可能还是上一首的，每次都取最新的
-            if let Some(v) = crate::qrc::local(&d, artist, title, get(|n| n.dur).filter(|_| mine() == Some(true)).unwrap_or(dur)) { return Some(v); }
-        }
-    } else if crate::ncm::is(app) {
-        for i in 0..8 {
-            if i > 0 { std::thread::sleep(Duration::from_millis(600)); }
-            if mine() == Some(false) { return None; }
-            let Some(s) = crate::ncm::now(title) else { continue };
-            let f = dir().join(format!("ncm-{}.lrc", s.id));
-            if let Ok(l) = std::fs::read_to_string(&f) { return Some(parse_lrc(&l)); }
-            if !ONLINE.load(Relaxed) { return None; }
-            let l = from_ncm(&s.id)?;
-            let _ = std::fs::create_dir_all(dir());
-            let _ = std::fs::write(f, &l);
-            return Some(parse_lrc(&l));
-        }
-    }
-    None
-}
-
 /// 酷狗的公开歌词：同一首歌的各个版本都带时长，挑时长对得上的
 fn from_kugou(artist: &str, title: &str, dur: f64) -> Option<String> {
     let s = text(&format!("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}", enc(&format!("{title} {artist}"))))?;
@@ -703,10 +697,21 @@ fn tidy(mut v: Vec<(f64, String)>, title: &str) -> Vec<(f64, String)> {
     v
 }
 
-fn lyrics(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> { tidy(find(app, artist, title, dur), title) }
-fn find(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
-    if let Some(s) = players::own_lrc(&dir(), artist, title) { return s; }
-    if let Some(v) = native(app, artist, title, dur) { return v; }
+fn lyrics(app: &str, artist: &str, title: &str, dur: f64, ncm_id: Option<&str>) -> timed::Sheet {
+    let player = player_id(app);
+    if let Some(sheet) = sources::local(&dir(), &player, artist, title) { return sheet; }
+    if player == "sodamusic" {
+        if let Some(sheet) = soda::lookup(artist, title, dur) { return sheet; }
+    }
+    if let Some(sheet) = sources::native(&player, artist, title, dur, ncm_id) {
+        if !sheet.1.is_empty() { return sheet; }
+        return (tidy(sheet.0, title), Default::default());
+    }
+    let lines = players::own_lrc(&dir(), artist, title).unwrap_or_else(|| fallback(artist, title, dur));
+    (tidy(lines, title), Default::default())
+}
+
+fn fallback(artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
     let f = players::lrc_name(&format!("{artist} - {title}"));
     if let Some(s) = cached(&kept(), &f) { return parse_lrc(&s); }
     if !ONLINE.load(Relaxed) || artist.is_empty() { return vec![]; }
@@ -851,7 +856,7 @@ mod tests {
         println!("酷狗 {:?}", n(from_kugou("王小乱", "一生有你 (DJ小鱼儿版)", 243.85)));
         println!("酷狗（时长对不上） {:?}", n(from_kugou("王小乱", "一生有你 (DJ小鱼儿版)", 300.0)));
         println!("QQ {:?}", n(from_qq("王小乱", "一生有你 (DJ小鱼儿版)", 243.85)));
-        println!("网易云 {:?}", n(from_ncm("316100")));
+        println!("网易云时间行数 {:?}", sources::fetch_ncm("316100").map(|v| v.0.len()));
     }
     #[test]
     fn kugou() {

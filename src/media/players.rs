@@ -42,10 +42,13 @@ pub(super) fn lrc_name(name: &str) -> String {
     format!("{safe}.lrc")
 }
 
+pub(super) fn lyric_names(artist: &str, title: &str) -> [String; 3] {
+    [format!("{artist} - {title}"), format!("{title} - {artist}"), title.to_owned()]
+}
+
 /// 只在用户的 lyrics 目录中查找，避免把缓存里其他版本的同名歌当成当前曲目。
 pub(super) fn own_lrc(dir: &Path, artist: &str, title: &str) -> Option<Vec<(f64, String)>> {
-    let names = [format!("{artist} - {title}"), format!("{title} - {artist}"), title.to_owned()];
-    for name in names {
+    for name in lyric_names(artist, title) {
         let path = dir.join(lrc_name(&name));
         if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 2 << 20) { continue; }
         if let Ok(text) = std::fs::read_to_string(path) {

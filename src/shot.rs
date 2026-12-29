@@ -1809,6 +1809,7 @@ pub fn run() {
             // 输入法没有图标时写名字：imename:搜狗拼音
             "imename" => { with(|a| { (a.st.ime, a.st.ime_pic, a.st.ime_name) = ("中".into(), String::new(), v.into()); a.draw_bar(); a.bar.surf.save(&out.join("imename-bar.bmp")); }); }
             "fake" => { media::fake(v == "1"); pump(700); }
+            "wordfixture" => { media::word_fixture(v); pump(500); }
             "lyricstate" => with(|a| {
                 let state = media::get(|n| {
                     let (lines, index) = n.lines();
