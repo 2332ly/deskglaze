@@ -2439,6 +2439,23 @@ impl App {
             self.hotkey_row(r, t!("set.hotkey.panel"), &format!(":plugin:{}", x.id));
             r.end();
         }
+        if x.ext.dock.is_some() && x.place==plugin::Place::Bar {
+            for (key,title,hidden) in [(":bar",t!("set.plugin.bar"),x.ext.hide_bar),(":dock",t!("set.plugin.dock"),x.ext.hide_dock)] {
+                r.switch(title,"",!hidden,Act::PlugSet(key.into(),if hidden {"1"} else {"0"}.into()));
+            }
+            r.end();
+        }
+        for (id, title) in x.ext.commands() {
+            self.hotkey_row(r, title, &format!(":command:{}:{id}",x.id));
+            r.end();
+        }
+        if !x.ext.stats.is_empty() {r.note(&x.ext.stats);}
+        for warning in &x.ext.diagnostics {r.note(warning);}
+        for m in &x.replaces {
+            if let Some(winner) = self.plugins.replacement(&self.cfg,m).map(|i| &self.plugins.list[i]).filter(|p|x.on && p.id!=x.id) {
+                r.note(&format!("{m} → {}",winner.name));
+            }
+        }
         if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
             r.note(t!("slot.shared"));
         }
@@ -2448,9 +2465,12 @@ impl App {
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
-        if x.id == plugin::ISLE {
+        if x.is_provider() {
+            let active = self.plugins.isle().is_some_and(|p| p.id == x.id);
+            if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
+            if active { r.note(t!("set.isle.active")); }
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
-            let smart = self.cfg.val(plugin::ISLE, plugin::ISLE_SMART) != Some("0");
+            let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
@@ -2472,8 +2492,11 @@ impl App {
         if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }
         let log = crate::plog::last(&x.id, 8);
         if !log.is_empty() { r.note(t!("set.plugins.log")); for l in &log { r.note(l); } }
-        r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
-        r.note(t!("set.uninstall.note"));
+        let mut buttons=vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new()))];
+        let instance=x.dir.file_name().is_some_and(|n|n.to_string_lossy()!=x.id);
+        if !instance { buttons.push((t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))); }
+        r.btns(buttons);
+        if !instance {r.note(t!("set.uninstall.note"));}
     }
 
     /// 灵动岛的设置页：哪些活动能上岛、谁在前
@@ -2515,7 +2538,7 @@ impl App {
 
     /// 灵动岛的设置页：视频要不要上岛，哪些应用的播放、进度不上岛
     fn isle_hush(&self, r: &mut Rows) {
-        let val = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        let val = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
         r.head(t!("set.isle.hush"));
         let on = val(plugin::ISLE_VIDEO) == "1";
         r.switch(t!("set.isle.video"), t!("set.isle.video.sub"), on, Act::PlugSet(plugin::ISLE_VIDEO.into(), if on { "0" } else { "1" }.into()));
@@ -3033,6 +3056,7 @@ impl App {
             Act::FindClear => { if let Some(p) = self.prefs_mut() { p.unfind(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
+                self.plugins.live.event(&id,"metrics","{}");
                 crate::store::scan(self.ctl.0 as isize);
                 if id == crate::store::PAGE { self.store_list(false, 5); }
                 self.load_prefs_plugins();
@@ -3058,7 +3082,8 @@ impl App {
                         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
                     }
                 }
-                self.cfg.put(&page, &k, v);
+                let shared = matches!(k.as_str(), plugin::ISLE_SMART | plugin::ISLE_VIDEO | plugin::PROVIDER);
+                self.cfg.put(if shared { plugin::ISLE_PREFS } else { &page }, &k, v);
             }
             Act::PlugReset => {
                 self.plugins.reset_sets(&page);
@@ -3079,8 +3104,12 @@ impl App {
             // 设置值留着，重新装回来还能用
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }
-                self.cfg.plugins.retain(|p| *p != id);
-                self.cfg.forget(&id);
+                for p in &self.plugins.list {
+                    if p.id==id || p.dir==plugin::user_dir().join(&id) {
+                        self.cfg.plugins.retain(|other|other!=&p.id);
+                        self.cfg.forget(&p.id);
+                    }
+                }
                 if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
                 self.plug_reload(false);
             }
@@ -3166,8 +3195,8 @@ impl App {
             Act::IsleAllow(id) => { let on = self.cfg.val(&id, plugin::ISLE_ON) != Some("0"); self.cfg.put(&id, plugin::ISLE_ON, if on { "0" } else { "1" }.into()); }
             Act::IsleHush(job, app, name) => {
                 let k = if job { plugin::ISLE_NOJOB } else { plugin::ISLE_NOPLAY };
-                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE, k).unwrap_or(""), &app, &name);
-                self.cfg.put(plugin::ISLE, k, v);
+                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or(""), &app, &name);
+                self.cfg.put(plugin::ISLE_PREFS, k, v);
                 self.apply(&old);
                 return self.home(|a| { a.isle_progress(); a.island_update(); a.anim(); });
             }
@@ -3176,7 +3205,7 @@ impl App {
                 let Some(a) = v.iter().position(|x| *x == id) else { return };
                 let Some(b) = a.checked_add_signed(d as isize).filter(|b| *b < v.len()) else { return };
                 v.swap(a, b);
-                self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
+                self.cfg.put(plugin::ISLE_PREFS, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
                 // 被撤销的可以停用，不能再启用
@@ -3185,6 +3214,9 @@ impl App {
                 // 与列表里没记过的排法一致
                 all.sort();
                 self.cfg.plug_flip(&id, &all);
+                if self.cfg.plugins.contains(&id) && self.plugins.list.iter().any(|p| p.id == id && p.is_provider() && !p.too_new()) {
+                    self.cfg.put(plugin::ISLE_PREFS, plugin::PROVIDER, id);
+                }
             }
             _ => return,
         }

@@ -663,6 +663,7 @@ impl App {
         let Some(p) = self.plugins.list.get(i) else { return vec![] };
         let mut v = vec![head(&p.name)];
         if !p.err.is_empty() { v.push(Mi { kind: 3, on: false, ..mi(&shorten(&p.err, 60), Act::None) }); }
+        for (key,title) in p.ext.commands() { v.push(mi(title,Act::PlugAct(p.id.clone(),key.clone()))); }
         for l in p.menu() {
             let t = shorten(&l.text, 60);
             let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == l.open);

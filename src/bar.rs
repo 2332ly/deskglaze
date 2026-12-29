@@ -408,7 +408,7 @@ impl App {
     }
     /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
     fn stand_in(&self, m: &str) -> Option<Piece> {
-        let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
+        let i = self.plugins.replacement(&self.cfg, m)?;
         self.plug_piece(i)
     }
     /// 有没有插件要在顶栏上显示

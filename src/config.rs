@@ -428,7 +428,7 @@ impl Config {
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
-                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a.trim(), b.trim(), x.into()); }
+                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(crate::plugin::settings_owner(a.trim(), b.trim()), b.trim(), x.into()); }
                 }
                 "hotkey" => {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());

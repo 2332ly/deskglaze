@@ -1177,6 +1177,12 @@ impl App {
             return;
         }
         let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
+        if let Some((id,key))=h.target.strip_prefix(":command:").and_then(|t|t.split_once(':')) {
+            if self.plugins.list.iter().any(|p|p.on && p.id==id && p.ext.commands().any(|x|x.0==key)) {
+                self.plugins.act(self.ctl,id,key,"");
+            }
+            return;
+        }
         self.command(&h.target, &h.args);
     }
     /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
@@ -2372,6 +2378,9 @@ impl App {
                 if !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
                 notify::poll();
                 self.isle_second();
+                if let Some(id)=self.prefs_mut().filter(|v|!v.min).and_then(|v|v.page.clone()) {
+                    self.plugins.live.event(&id,"metrics","{}");
+                }
                 if !self.all_full() && self.fg != 0 {
                     self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
                 }
@@ -2454,6 +2463,7 @@ impl App {
                 self.st.battery = sys::battery();
                 self.st.desks = sys::desktops();
                 self.draw_bars();
+                self.plugins.tell("desktop",None,"{}");
             }
             // 提前备好应用面板的缓存，第一次打开也不用等
             Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true); } }
@@ -2513,6 +2523,7 @@ impl App {
             }
             Ev::Power => {
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
+                self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上
                 self.plug_tick();
                 self.draw_bars();
@@ -2889,21 +2900,24 @@ impl App {
             NOTE_STATUS => if !self.status_due { self.status_due = true; self.timer(T_STATUS, 80); },
             NOTE_NET => {
                 let n = *sys::NET.lock().unwrap();
-                if n != self.st.net { self.st.net = n; self.draw_bars(); self.isle_net(n); }
+                if n != self.st.net { self.st.net = n; self.plugins.tell("network",None,"{}"); self.draw_bars(); self.isle_net(n); }
             }
             NOTE_NICS => self.draw_prefs(),
             NOTE_VOLUME => {
                 let old = std::mem::replace(&mut self.st.vol, self.audio.as_ref().and_then(|a| a.get()));
+                if old!=self.st.vol { self.plugins.tell("volume",Some("audio"),"{}"); }
                 self.dirty_bars();
                 if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
             }
             NOTE_AUDIODEV => {
+                self.plugins.tell("outputs",Some("audio"),"{}");
                 if let Some(a) = &mut self.audio { a.rebind(); }
                 self.note(NOTE_VOLUME);
                 self.isle_output();
             }
             NOTE_NOTIF => {
+                self.plugins.tell("notifications",Some("notifications"),"{}");
                 self.wraps.borrow_mut().clear();
                 self.dedup_local_notes();
                 self.next_toast();
@@ -2969,6 +2983,7 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.draw_pop(); }); self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
+                self.plugin_requests();
                 let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
                 let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));

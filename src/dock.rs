@@ -723,7 +723,7 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.lineup(&self.cfg.plugins, plugin::Place::Dock).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.dock_fill() {
             let mut w: Vec<Item> = self.fill_plugs().into_iter().map(|i| &self.plugins.list[i]).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("{FILL}{}", p.id)) }).collect();
@@ -1334,7 +1334,17 @@ impl App {
     pub fn shift_item(&mut self, from: usize, to: usize) {
         let k = self.dock.items[from].k;
         if to == from || class(self.dock.items[to].k) != class(k) || class(k) == 0 { return; }
-        if k == K::Plug { let (a, b) = (self.dock.items[from].target.clone(), self.dock.items[to].target.clone()); self.plug_move(&a, &b); }
+        if k == K::Plug {
+            let (a,b)=(&self.dock.items[from],&self.dock.items[to]);
+            if a.key.starts_with("#plug:") && b.key.starts_with("#plug:") && self.plugins.list.iter().any(|p|p.ext.dock.is_some()) {
+                let mut ids:Vec<_>=self.dock.items.iter().filter(|x|x.key.starts_with("#plug:")).map(|x|x.target.clone()).collect();
+                if let (Some(i),Some(j))=(ids.iter().position(|s|s==&a.target),ids.iter().position(|s|s==&b.target)) {
+                    let id=ids.remove(i);ids.insert(j,id);
+                    self.cfg.put(":dock",":order",ids.join(","));
+                    self.plugins.set(&self.cfg.sets);
+                }
+            } else {self.plug_move(&a.target.clone(),&b.target.clone());}
+        }
         let pin = self.dock.items[to].pinned;
         // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
         if self.dock.items[from].pinned && !pin || pin && !self.dock.items[from].can_open() { return; }
@@ -1548,6 +1558,10 @@ impl App {
             K::Bin => { self.close_pop(); tasks::launch("shell:RecycleBinFolder", ""); }
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.ext.dock_line.as_ref().is_some_and(|l| !l.act.is_empty())) => {
+                let act = self.plugins.list.iter().find(|p| p.id == it.target).unwrap().ext.dock_line.as_ref().unwrap().act.clone();
+                self.plugins.act(self.ctl, &it.target, &act, "");
+            }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => {
                 let float = self.plugins.list.iter().any(|p| p.id == it.target && p.panel_float);
@@ -1805,6 +1819,8 @@ fn tray_icon(g: &Gfx, r: R) {
     g.glyph(0xE70E, q, q.h * 0.40, rgba(0xFFFFFF, 1.0));
 }
 fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
+    let bar = p.ext.dock_line.as_ref().unwrap_or(&p.bar);
+    let sub = if p.ext.dock_line.is_some() { &p.ext.dock_sub } else { &p.sub };
     let q = r.inset(r.w * 0.05);
     let rad = q.w * 0.23;
     if p.cover {
@@ -1813,21 +1829,21 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     g.fill(q, rad, rgba(0x1C1C1E, 0.94));
     g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.16), 1.0);
     let white = rgba(0xFFFFFF, 1.0);
-    let c = p.bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
-    let (t, cx, cy) = (&p.bar.text, q.x + q.w / 2.0, q.y + q.h / 2.0);
+    let c = bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
+    let (t, cx, cy) = (&bar.text, q.x + q.w / 2.0, q.y + q.h / 2.0);
     // 文字按宽度缩小，保证放得下
     let fit = |s: &str, size: f32, w: f32| { let tw = g.width(s, 20.0, true) * size / 20.0; if tw > w { size * w / tw } else { size } };
-    if let Some(v) = p.bar.value {
-        let c = if p.bar.color.is_none() && v >= 85 { rgba(0xFF453A, 1.0) } else { c };
+    if let Some(v) = bar.value {
+        let c = if bar.color.is_none() && v >= 85 { rgba(0xFF453A, 1.0) } else { c };
         let (rr, w) = (q.w * 0.37, q.w * 0.085);
         g.ring(cx, cy, rr, w, 1.0, rgba(0x3A3A3C, 1.0));
         g.ring(cx, cy, rr, w, v as f32 / 100.0, c);
         g.text(t, q, fit(t, q.h * 0.25, q.w * 0.56), true, Al::C, white);
-    } else if !p.sub.is_empty() {
-        g.text(&p.sub, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.30), fit(&p.sub, q.h * 0.20, q.w * 0.88), true, Al::C, c);
+    } else if !sub.is_empty() {
+        g.text(&sub, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.30), fit(&sub, q.h * 0.20, q.w * 0.88), true, Al::C, c);
         g.text(t, R::new(q.x, q.y + q.h * 0.38, q.w, q.h * 0.46), fit(t, q.h * 0.36, q.w * 0.88), true, Al::C, white);
     } else {
-        let ic = if p.bar.icon != 0 { p.bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
+        let ic = if bar.icon != 0 { bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
         if t.is_empty() { return g.glyph(ic, q, q.h * 0.44, white); }
         g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
         g.text(t, R::new(q.x, q.y + q.h * 0.52, q.w, q.h * 0.36), fit(t, q.h * 0.23, q.w * 0.86), true, Al::C, white);
