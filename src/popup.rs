@@ -203,6 +203,13 @@ fn is_recent_system_note(n: &Note, now_ft: i64) -> bool {
     n.is_system() && n.time > 0 && now_ft.saturating_sub(n.time) <= SYS_NOTE_DEDUP_FT
 }
 
+// 接管系统横幅、闪烁提醒和自绘消息预览分别由各自的开关控制。
+fn banner_enabled(n: &Note, cfg: &crate::config::Opts) -> bool {
+    if n.is_preview() { notify::preview::enabled(cfg, &n.aumid) }
+    else if n.is_local() { cfg.tray_notes }
+    else { cfg.own_toasts }
+}
+
 /// 同应用开着多个窗口时，用窗口标题中除去应用名后的有效片段与通知标题/正文做通用子串匹配（返回最长匹配字符数）
 fn title_match_score(win_title: &str, app: &str, note_title: &str, note_body: &str) -> usize {
     let hay = format!("{}\n{}", note_title.to_lowercase(), note_body.to_lowercase());
@@ -1016,7 +1023,7 @@ impl App {
     }
 
     /// 解析通知对应的桌面程序路径：优先直接取路径或 AppsFolder 目标，其次从已匹配窗口/托盘反查（排除 UWP 宿主）
-    fn note_exe(&self, aumid: &str) -> Option<String> {
+    pub(crate) fn note_exe(&self, aumid: &str) -> Option<String> {
         if let Some(e) = tasks::aumid_exe(aumid) { return Some(e); }
         if aumid.is_empty() { return None; }
         let real_exe = |e: &str| (!e.is_empty() && !e.to_ascii_lowercase().ends_with("\\applicationframehost.exe")).then(|| e.to_string());
@@ -1026,6 +1033,7 @@ impl App {
     fn note_matches_exe(&self, n: &Note, exe: &str) -> bool {
         if exe.is_empty() || n.aumid.is_empty() || n.plug().is_some() { return false; }
         if n.aumid.eq_ignore_ascii_case(exe) { return true; }
+        if n.is_qq() && n.matches_icon(exe, "") { return true; }
         self.note_exe(&n.aumid).is_some_and(|e| e.eq_ignore_ascii_case(exe))
     }
     fn remember_note_open(&mut self, exe: &str) {
@@ -1062,13 +1070,18 @@ impl App {
     }
     /// 真实系统通知到达时，清掉同一应用代记的「有新消息」（含正在显示的通用横幅与待落定队列），避免重复提醒或双卡片
     pub fn dedup_local_notes(&mut self) {
-        let fresh_sys: Vec<String> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).map(|n| n.aumid.clone()).collect();
+        let fresh_sys: Vec<Note> = notify::FRESH.lock().unwrap().iter().filter(|n| n.is_system()).cloned().collect();
         if fresh_sys.is_empty() { return; }
         let mut seen_aumids: Vec<String> = vec![];
-        for aumid in fresh_sys {
-            if seen_aumids.iter().any(|a| a.eq_ignore_ascii_case(&aumid)) { continue; }
+        for n in fresh_sys {
+            let aumid = &n.aumid;
+            if seen_aumids.iter().any(|a| a.eq_ignore_ascii_case(aumid)) { continue; }
             seen_aumids.push(aumid.clone());
-            let Some(exe) = self.note_exe(&aumid) else { continue };
+            let Some(exe) = self.note_exe(aumid).or_else(|| {
+                if !n.is_qq() { return None; }
+                self.wins.iter().find(|w| n.matches_icon(&w.exe, "")).map(|w| w.exe.clone())
+                    .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| n.matches_icon(&i.exe, "")).map(|i| i.exe.clone()))
+            }) else { continue };
             self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
             notify::seen(&exe);
             if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && n.aumid.eq_ignore_ascii_case(&exe)) {
@@ -1167,14 +1180,29 @@ impl App {
         }
         for exe in ready { self.commit_alert(&exe); }
     }
+    pub fn chat_previews(&mut self) {
+        for msg in notify::preview::drain() {
+            let exe = &msg.exe;
+            if self.is_fg_exe(exe) || self.has_recent_sys_note(exe) || recently_opened(&self.note_opened, exe, Instant::now()) { continue; }
+            self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(exe));
+            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && !n.is_preview() && n.aumid.eq_ignore_ascii_case(exe)) {
+                self.toast = None;
+                self.untimer(T_TOAST);
+            }
+            let name = self.chat_name(exe);
+            notify::put_local(&name, exe, true, Some((msg.title, msg.body)));
+        }
+    }
+    fn chat_name(&self, exe: &str) -> String {
+        self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w))
+            .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| i.name()))
+            .unwrap_or_else(|| std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().into())
+    }
     fn commit_alert(&mut self, exe: &str) {
         if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(exe) { return; }
         if recently_opened(&self.note_opened, exe, Instant::now()) || self.has_recent_sys_note(exe) { return; }
         let banner = !self.has_own_popup(exe);
-        let name = self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w))
-            .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| i.name()))
-            .unwrap_or_else(|| std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().into());
-        notify::local(&name, exe, banner);
+        notify::local(&self.chat_name(exe), exe, banner);
     }
 
     // ---------- 横幅 ----------
@@ -1185,12 +1213,19 @@ impl App {
         // 插件的提醒单独排队，与「用 Dock 样式显示通知」无关。勿扰时不弹；全屏时留着，退出后再弹
         if self.cfg.dnd { self.plugins.hush(); }
         if let Some(n) = (!self.full).then(|| self.plugins.say()).flatten() { return self.show_note(n); }
-        let n = { let mut f = notify::FRESH.lock().unwrap(); if f.is_empty() { None } else { Some(f.remove(0)) } };
-        let Some(n) = n else { return };
-        if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { return self.next_toast(); }
-        if n.is_local() && self.has_own_popup(&n.aumid) { return self.next_toast(); }
-        if !self.cfg.own_toasts || self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
-        self.show_note(n);
+        if self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
+        loop {
+            let n = {
+                let mut f = notify::FRESH.lock().unwrap();
+                f.retain(|n| banner_enabled(n, &self.cfg));
+                if f.is_empty() { return; }
+                f.remove(0)
+            };
+            if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { continue; }
+            // 原应用的横幅还在时，只在灵动岛展示已识别的正文，避免在角落再叠一张卡片。
+            if n.is_local() && !(n.is_preview() && self.island.is_some() && self.feat_note()) && self.has_own_popup(&n.aumid) { continue; }
+            return self.show_note(n);
+        }
     }
     fn show_note(&mut self, n: Note) {
         // 弹过的留给灵动岛的通知页回看，不管是弹在岛上还是横幅
@@ -4289,6 +4324,21 @@ mod tests {
         assert_eq!(pick_note_window(&wins, &flash, &mru, "Other.Uwp_8wekyb3d8bbwe!App", None, None), None);
         // 闪烁代记（路径直接作 aumid）也能按 exe 命中并避开 PWA
         assert_eq!(pick_note_window(&wins, &flash, &mru, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None), Some(20));
+    }
+    #[test]
+    fn note_local_banner_does_not_require_system_banner_replacement() {
+        let mut cfg = crate::config::Opts { own_toasts: false, tray_notes: true, ..Default::default() };
+        let sys = Note { id: 2, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: String::new(), body: String::new(), time: 0 };
+        let local = Note { id: 0xF000_0001, aumid: r"C:\Apps\Weixin.exe".into(), ..sys.clone() };
+        let preview = Note { id: 0xF700_0001, aumid: "Lark.exe".into(), ..sys.clone() };
+        let mut queue = vec![sys.clone(), local.clone(), preview.clone()];
+        queue.retain(|n| banner_enabled(n, &cfg));
+        assert_eq!(queue, [local.clone()]);
+        cfg.tray_notes = false;
+        cfg.preview_feishu = true;
+        assert!(banner_enabled(&preview, &cfg) && !banner_enabled(&local, &cfg));
+        cfg.own_toasts = true;
+        assert!(banner_enabled(&sys, &cfg) && !banner_enabled(&local, &cfg));
     }
     #[test]
     fn note_open_grace_and_recent_system_dedup() {

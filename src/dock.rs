@@ -306,6 +306,40 @@ pub fn tag_of(key: &str) -> u32 {
 /// 停多久算要合成一组（毫秒）
 const MERGE: u32 = 160;
 
+#[derive(Clone, Copy)]
+enum Bounce { Launch(Instant), Message(Instant) }
+
+impl Bounce {
+    fn height(self, now: Instant) -> f32 {
+        let (start, period, height, decay) = match self {
+            Self::Launch(t) => (t, 0.6, 0.38, 2.2),
+            Self::Message(t) => (t, 0.45, 0.28, 1.15),
+        };
+        let t = now.saturating_duration_since(start).as_secs_f32();
+        if t >= self.duration() { return 0.0; }
+        (t * std::f32::consts::PI / period).sin().abs() * height * (1.0 - t / decay)
+    }
+    fn duration(self) -> f32 { match self { Self::Launch(_) => 1.8, Self::Message(_) => 0.9 } }
+    fn active(self, c: &Opts, now: Instant) -> bool {
+        let start = match self {
+            Self::Launch(t) => t,
+            Self::Message(t) if c.notify_bounce && !c.dnd => t,
+            _ => return false,
+        };
+        now.saturating_duration_since(start).as_secs_f32() < self.duration()
+    }
+}
+
+// 先按应用标识匹配，再用程序路径。浏览器安装的网页应用不能共用浏览器的提醒。
+fn message_target(item: &Item, note: &notify::Note, exe: &str, fg: isize) -> bool {
+    if item.k == K::Group { return item.kids.iter().any(|kid| message_target(kid, note, exe, fg)); }
+    if item.k != K::App || item.wins.contains(&fg) || note.aumid.is_empty() { return false; }
+    if item.aumid.eq_ignore_ascii_case(&note.aumid) || item.key.eq_ignore_ascii_case(&note.aumid) { return true; }
+    if item.key.contains('|') || note.aumid.contains("_crx_") || note.aumid.contains("-pwa") { return false; }
+    let path = if item.exe.is_empty() { &item.key } else { &item.exe };
+    note.matches_icon(path, &item.aumid) || !exe.is_empty() && (path.eq_ignore_ascii_case(exe) || tray::matches_key(&item.key, exe, ""))
+}
+
 pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
@@ -320,7 +354,7 @@ pub struct Dock {
     amp: f32,
     pub hide: f32,
     pub dirty: bool,
-    bounce: HashMap<String, Instant>,
+    bounce: HashMap<String, Bounce>,
     /// 插件拨过的图标：(哪个, 往哪边拨多远, 何时)
     pokes: Vec<(String, (f32, f32), Instant)>,
     pub drag: Option<Drag>,
@@ -440,11 +474,11 @@ impl Dock {
         let go = |v, to, t| if self.go.still.get() { to } else { crate::glide::approach(v, to, dt, t) };
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
         self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
-        self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
+        self.bounce.retain(|_, b| b.active(c, self.last));
         self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
         self.dirty = true;
     }
-    pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Instant::now()); self.dirty = true; }
+    pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Bounce::Launch(Instant::now())); self.dirty = true; }
 
     /// 每个图标：(条目, 是什么, 窗口内的逻辑坐标)。按上次画的来，分隔线不算
     pub fn spots(&self) -> Vec<(&Item, &'static str, R)> {
@@ -654,6 +688,25 @@ fn stay_next(stay: Option<Instant>, now: Instant, back: bool, over: bool, wait: 
 }
 
 impl App {
+    /// 只消费这次到达的通知，和系统横幅、灵动岛用同一套静音规则。
+    pub fn bounce_notifications(&mut self) {
+        let notes = notify::take_arrivals();
+        if notes.is_empty() || !self.cfg.notify_bounce || self.cfg.dnd || !self.fx_ok() { return; }
+        for note in notes {
+            if note.is_local() && !notify::waiting(&note.aumid) { continue; }
+            if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&note)) { continue; }
+            let exe = if note.is_local() { note.aumid.clone() } else { self.note_exe(&note.aumid).unwrap_or_default() };
+            if !exe.is_empty() && self.cfg.mutes.iter().any(|m| m.eq_ignore_ascii_case(&exe)) { continue; }
+            self.each(|a| {
+                if !a.cfg.dock_on() || a.dock.hidden() { return; }
+                let Some(it) = a.dock.items.iter().find(|it| message_target(it, &note, &exe, a.fg)) else { return };
+                // 连续到达的消息共用一次动画，不打断正在进行的启动弹跳。
+                a.dock.bounce.entry(it.key.clone()).or_insert_with(|| Bounce::Message(Instant::now()));
+                a.dock.dirty = true;
+            });
+        }
+    }
+
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
         self.home(|a| a.listers = a.find_listers());
@@ -1055,9 +1108,8 @@ impl App {
                     let look = match c.style { CLEAR => (CLEAR, plate_alpha), SOLID => (SOLID, c.alpha), _ => (FROST, c.alpha.max(0.6)) };
                     g.plate(out(q), q.w.min(q.h) * c.radius, look);
                 }
-                if let Some(t) = bounce.get(&it.key) {
-                    let t = t.elapsed().as_secs_f32();
-                    r.y -= (t * std::f32::consts::PI / 0.6).sin().abs() * c.icon * 0.38 * (1.0 - t / 2.2);
+                if let Some(b) = bounce.get(&it.key) {
+                    r.y -= b.height(Instant::now()) * c.icon;
                 }
                 let by = if top == Some(i) { (0.0, 0.0) } else { swayed(pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, p.2.elapsed().as_secs_f32())), c.icon) };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
@@ -2424,6 +2476,37 @@ mod tests {
 #[cfg(test)]
 mod groups {
     use super::*;
+    #[test]
+    fn message_bounce_hits_app_or_group_but_not_foreground_or_sibling_pwa() {
+        let n = notify::Note { id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };
+        let wx = Item { wins: vec![21], exe: r"C:\Apps\Weixin.exe".into(), ..app("wx", "1") };
+        let group = Item::pack(vec![wx, app("other", "1")]);
+        assert!(message_target(&group, &n, "", 0));
+        assert!(!message_target(&group, &n, "", 21));
+        let local = notify::Note { aumid: r"c:\apps\Weixin.exe".into(), ..n.clone() };
+        assert!(message_target(&group, &local, "", 0));
+        let pwa = Item { exe: "browser.exe".into(), aumid: "app_crx_first".into(), ..app("browser.exe|app_crx_first", "") };
+        let mut web = notify::Note { aumid: "app_crx_second".into(), app: "Web".into(), ..n };
+        assert!(!message_target(&pwa, &web, "browser.exe", 0));
+        web.aumid = "app_crx_first".into();
+        assert!(message_target(&pwa, &web, "browser.exe", 0));
+    }
+    #[test]
+    fn message_bounce_settles_in_two_hops_and_respects_settings() {
+        let start = Instant::now();
+        let b = Bounce::Message(start);
+        let mut c = Opts::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(b.height(start), 0.0);
+        assert!(b.height(at(225)) > b.height(at(675)) && b.height(at(675)) > 0.0);
+        assert!(b.height(at(450)) < 0.001 && b.active(&c, at(899)));
+        assert!(!b.active(&c, at(900)) && b.height(at(900)) == 0.0);
+        c.dnd = true;
+        assert!(!b.active(&c, start));
+        c.dnd = false;
+        c.notify_bounce = false;
+        assert!(!b.active(&c, start) && Bounce::Launch(start).active(&c, start));
+    }
     pub(super) fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
     fn names(v: &[Item]) -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() }
     #[test]

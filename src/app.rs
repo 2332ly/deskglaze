@@ -1370,6 +1370,13 @@ impl App {
         if !n.tray_drag { self.tray_drag_cancel(); }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
         if n.own_toasts != old.own_toasts { notify::own(n.own_toasts); }
+        if n.preview_feishu != old.preview_feishu || n.preview_dingtalk != old.preview_dingtalk {
+            notify::clear_disabled_previews(&n);
+            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(note), .. }) if note.is_preview() && !notify::preview::enabled(&n, &note.aumid)) {
+                self.toast = None;
+                self.untimer(T_TOAST);
+            }
+        }
         if n.previews != old.previews || tasks::shots_enabled() != n.previews {
             tasks::set_shots_enabled(n.previews);
             if !n.previews {
@@ -2392,9 +2399,10 @@ impl App {
                     6 if c & 0x8000 != 0 => {
                         let live_fg = if cfg!(feature = "shot") { self.fg } else { unsafe { GetForegroundWindow() }.0 as isize };
                         if h != self.fg && h != live_fg && self.flash.insert(h) {
-                            // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
-                            let exe = self.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).unwrap_or_default();
-                            if tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) {
+                            // 微信缩到托盘时，闪烁的窗口可能不在任务列表里，托盘图标也可能尚未登记。
+                            let exe = self.wins.iter().find(|w| w.hwnd == h && !w.exe.is_empty()).map(|w| w.exe.clone())
+                                .or_else(|| tasks::exe_of(taskbar::pid_of(tasks::hw(h)))).unwrap_or_default();
+                            if compat::wechat(&exe) || !exe.is_empty() && tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) {
                                 notify::poll();
                                 self.alert(&exe);
                             }
@@ -3007,10 +3015,12 @@ impl App {
                 self.note(NOTE_VOLUME);
                 self.isle_output();
             }
+            NOTE_CHAT_PREVIEW => self.chat_previews(),
             NOTE_NOTIF => {
                 self.plugins.tell("notifications",Some("notifications"),"{}");
                 self.wraps.borrow_mut().clear();
                 self.dedup_local_notes();
+                self.bounce_notifications();
                 self.next_toast();
                 self.dirty_docks();
                 self.draw_bars();

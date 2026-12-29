@@ -69,6 +69,12 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 
 **Notification center** groups alerts by app. Reading Windows notifications requires permission in Windows privacy settings. When DeskGlaze shows its own banners, it temporarily disables the corresponding Windows banners and restores them when you turn the option off or quit.
 
+**Chat previews**
+
+- In QQ's message settings, choose Windows notifications and enable message details. Allow Windows to receive QQ notifications.
+- Turn on Feishu (Lark) and DingTalk previews individually in DeskGlaze's notification settings. Both are off by default. Enable desktop banners and message details in each app. DeskGlaze uses Windows accessibility APIs to read visible message labels, leaves the original pop-up in place and keeps the latest preview per app in the notification center. You can also show previews on the island.
+- If the app skips a banner, hides details or provides no accessible text, the full message is unavailable. Enable icon flash alerts to get a generic reminder when the app flashes.
+
 <details>
 <summary>Hotkeys, hot corners and config.ini examples</summary>
 

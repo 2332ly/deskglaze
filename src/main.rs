@@ -157,6 +157,7 @@ pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
 pub const NOTE_DESKTOP_CLICK: usize = 67;
+pub const NOTE_CHAT_PREVIEW: usize = 68;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -394,6 +395,7 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
 }
 /// 窗口动画需要的系统事件；关掉对应开关就不监听
 pub fn watch_windows(cfg: &config::Opts, active: bool) {
+    notify::preview::watch(cfg, active);
     let (genie, wobble) = (active && cfg.genie_enabled(), active && cfg.wobble);
     fx::configure(cfg);
     if taskbar::safe_graphics() { return; }

@@ -15,10 +15,14 @@ fn game(exe: &str, class: &str, title: &str) -> bool {
     renderer && (java || title.starts_with("Minecraft"))
 }
 
+pub fn wechat(exe: &str) -> bool {
+    let name = file(exe);
+    name.eq_ignore_ascii_case("WeChat.exe") || name.eq_ignore_ascii_case("Weixin.exe")
+}
+
 /// 微信主窗口允许神奇效果，保留对小程序浮层、菜单等辅助窗口的兼容处理。
 fn wechat_auxiliary(exe: &str, style: impl FnOnce() -> u32) -> bool {
-    let name = file(exe);
-    if !name.eq_ignore_ascii_case("WeChat.exe") && !name.eq_ignore_ascii_case("Weixin.exe") { return false; }
+    if !wechat(exe) { return false; }
     let main = WS_MINIMIZEBOX.0 | WS_THICKFRAME.0;
     style() & (main | WS_CHILD.0) != main
 }

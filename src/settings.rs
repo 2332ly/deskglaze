@@ -1393,6 +1393,7 @@ impl App {
             r.flip(t!("set.labels"), "labels");
             if !self.cfg.magnify { r.flip(t!("set.hover"), "hover_box"); }
             r.flip(t!("set.bounce"), "bounce");
+            r.flip(t!("set.notify.bounce"), "notify_bounce");
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
             r.flip(t!("set.click_min"), "click_min");
             if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
@@ -1734,6 +1735,9 @@ impl App {
         r.slide(t!("set.toast.secs"), "toast_secs", |v| t!("set.seconds", format!("{v:.0}")));
         if !notify::allowed() { r.note(t!("set.notes.allow")); }
         r.head(t!("set.chat"));
+        r.note(t!("set.chat.qq"));
+        r.switch(t!("set.chat.feishu"), t!("set.chat.preview"), self.cfg.preview_feishu, Act::Toggle("preview_feishu"));
+        r.switch(t!("set.chat.dingtalk"), t!("set.chat.preview"), self.cfg.preview_dingtalk, Act::Toggle("preview_dingtalk"));
         r.switch(t!("set.chat.flash"), t!("set.chat.sub"), self.cfg.tray_notes, Act::Toggle("tray_notes"));
         r.switch(t!("set.chat.blink"), t!("set.chat.blink.sub"), self.cfg.tray_blink, Act::Toggle("tray_blink"));
         r.note(t!("set.notes.note"));

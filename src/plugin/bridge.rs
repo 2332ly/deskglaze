@@ -93,7 +93,7 @@ impl App {
             "launch"=>{require("apps")?;let k=string()?;
                 let a=APPS.lock().unwrap().iter().find(|a|a.target==k).cloned().ok_or("unknown app")?;
                 crate::tasks::launch(&a.target,"");}
-            "notifications"=>{require("notifications")?;return Ok(V::Array(crate::notify::LIST.lock().unwrap().iter().take(32).map(|n|json!({"id":n.id,"app":n.app,"title":n.title,"body":n.body})).collect()))}
+            "notifications"=>{require("notifications")?;return Ok(V::Array(crate::notify::LIST.lock().unwrap().iter().filter(|n| !n.is_preview()).take(32).map(|n|json!({"id":n.id,"app":n.app,"title":n.title,"body":n.body})).collect()))}
             "wallpaper"=>{require("wallpaper")?;return Ok(json!(crate::wall::get().map(|w|format!("#{:06X}",w.tone))))}
             "bus"=>{
                 require("bus")?;

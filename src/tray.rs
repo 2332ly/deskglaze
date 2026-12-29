@@ -72,6 +72,8 @@ pub struct Icon {
     pub before_blank: Option<(Instant, (u32, Vec<u8>))>,
     /// 最近一次「灭」的时间和连续次数
     pub blink: Option<(Instant, u32)>,
+    /// 微信也可能在两张非空图标之间交替。仅在托盘线程跟踪。
+    pub alternate: Option<(Instant, u64, u32)>,
     pub seat: Seat,
     /// 登记的时间；对账时补上的占位图标没有
     pub since: Option<Instant>,
@@ -882,7 +884,7 @@ unsafe fn sync_slots(h: HWND) {
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, before_blank: None, blink: i.blink, seat: i.seat, since: i.since, wont: i.wont,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, before_blank: None, blink: i.blink, alternate: None, seat: i.seat, since: i.since, wont: i.wont,
     }).collect()
 }
 /// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
@@ -1358,6 +1360,18 @@ fn blink(b: &mut Option<(Instant, u32)>, now: Instant) -> bool {
     n == 2
 }
 
+/// 限定为短时间内 A → B → A → B。普通状态切换、重复提交和多帧动画不算。
+fn alternating(b: &mut Option<(Instant, u64, u32)>, old: u64, new: u64, now: Instant) -> bool {
+    if old == 0 || new == 0 { *b = None; return false; }
+    if old == new { return false; }
+    let n = match *b {
+        Some((at, expected, count)) if expected == new && now.duration_since(at) < Duration::from_millis(1500) => count.saturating_add(1),
+        _ => 1,
+    };
+    *b = Some((now, old, n));
+    n == 3
+}
+
 /// 仅合并同一进程的 Intel 托盘图标。其他程序可能有多个独立图标，也可能多开。
 fn intel_slot(l: &[Icon], pid: u32) -> Option<usize> {
     if pid == 0 { return None; }
@@ -1424,6 +1438,7 @@ fn record(d: &TrayData) -> bool {
             if hwnd != 0 { i.hwnd = hwnd; }
             if d.msg == 0 { i.uid = uid; }
             let lit = !i.hidden && !i.blank;
+            let old = i.wont.now;
             if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
             if n.flags & 2 != 0 {
                 // 必须立即拷贝像素，应用返回后可能销毁句柄
@@ -1438,7 +1453,13 @@ fn record(d: &TrayData) -> bool {
                 // 重新登记时没声明隐藏，不再沿用旧图标的隐藏位。普通更新仍保留原状态。
                 i.hidden = false;
             }
-            if lit && i.rev != 0 && (i.hidden || i.blank) && blink(&mut i.blink, Instant::now()) { ALERT.lock().unwrap().push(i.exe.clone()); }
+            let dark = i.hidden || i.blank;
+            let now = Instant::now();
+            let flash = lit && i.rev != 0 && dark && blink(&mut i.blink, now);
+            if !lit || dark { i.alternate = None; }
+            let swap = lit && !dark && old != i.wont.now && crate::compat::wechat(&i.exe)
+                && alternating(&mut i.alternate, old, i.wont.now, now);
+            if flash || swap { ALERT.lock().unwrap().push(i.exe.clone()); }
         }
         2 => l.retain(|i| !same(i)),
         4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
@@ -2249,6 +2270,17 @@ mod tests {
         assert!(!state.active());
     }
 
+    #[test]
+    fn blinking_between_visible_icons_reports_once_per_burst() {
+        let (mut state, start) = (None, Instant::now());
+        let mut step = |a, b, ms| alternating(&mut state, a, b, start + Duration::from_millis(ms));
+        assert!(!step(1, 2, 0) && !step(2, 2, 100) && !step(2, 1, 500));
+        assert!(step(1, 2, 1000));
+        assert!(!step(2, 1, 1500) && !step(1, 2, 2000));
+        assert!(!step(2, 1, 4000) && !step(1, 2, 4500) && step(2, 1, 5000));
+        assert!(!step(1, 3, 5500) && !step(3, 4, 6000) && !step(4, 1, 6500));
+        assert!(!step(1, 0, 7000) && !step(0, 1, 7500) && !step(1, 0, 8000));
+    }
     #[test]
     fn blinking() {
         let _one = ONE.lock().unwrap();

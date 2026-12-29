@@ -136,6 +136,7 @@ macro_rules! opts {
 
 opts! {
     flag {
+        preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
@@ -836,6 +837,24 @@ mod tests {
         assert!(!text.lines().any(|l| l.starts_with("lens=")));
         assert!(text.contains("control2=genie,media\n"));
         assert!(text.contains("control_order=media,genie\n"));
+    }
+    #[test]
+    fn message_bounce_is_independent_of_launch_bounce() {
+        let mut c = Config::parse("bounce=0");
+        assert!(c.notify_bounce && !c.bounce);
+        c.notify_bounce = false;
+        c.bounce = true;
+        let saved = Config::parse(&c.text());
+        assert!(!saved.notify_bounce && saved.bounce);
+    }
+    #[test]
+    fn chat_preview_is_opt_in_per_app() {
+        let mut c = Config::parse("");
+        assert!(!c.preview_feishu && !c.preview_dingtalk);
+        c.preview_feishu = true;
+        let saved = Config::parse(&c.text());
+        assert!(saved.preview_feishu && !saved.preview_dingtalk);
+        assert!(!look_ok("preview_feishu", "1") && !look_ok("preview_dingtalk", "1"));
     }
     #[test]
     fn genie_and_tray_options_round_trip() {
