@@ -90,6 +90,7 @@ pub const T_SWITCH: usize = 45;
 pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
+const T_LOGON_LENS: usize = 48;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -975,6 +976,7 @@ impl App {
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new(cfg.render)?;
+        g.defer_lens = cfg.lens && std::env::args_os().nth(1).is_some_and(|s| s == crate::autostart::ARG);
         look(&mut g, &cfg, ctl, &mut []);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
@@ -1023,6 +1025,10 @@ impl App {
         a.timer(T_RESERVE, 1200);
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
+        if a.g.defer_lens {
+            log("登录启动，先使用系统模糊，20 秒后再尝试实时折射");
+            a.timer(T_LOGON_LENS, 20_000);
+        }
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         fx::desktop_clicks(a.cfg.desk_dbl);
@@ -2490,6 +2496,19 @@ impl App {
             Ev::Timer(T_PANEL_IN) => self.on_pop(|a| a.panel_input_flush()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
+            Ev::Timer(T_LOGON_LENS) => {
+                self.untimer(T_LOGON_LENS);
+                if !std::mem::take(&mut self.g.defer_lens) { return; }
+                // 重新读取当前设置，期间关闭了玻璃就不启动取景。
+                sync_glass(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+                if crate::lens::on() {
+                    log("登录启动，已启用实时折射");
+                    self.switcher_cache = None;
+                    self.rebuild_surfaces();
+                    self.layer_draw();
+                }
+                self.draw_prefs();
+            }
             Ev::Timer(T_SAVE) => { self.untimer(T_SAVE); if self.cfg_unsaved { self.save_cfg(); } }
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
@@ -3048,6 +3067,7 @@ impl App {
 
     /// 全屏、省电、系统里关了动画时都不做窗口动画
     pub fn fx_ok(&self) -> bool {
+        if taskbar::safe_graphics() { return false; }
         let mut on = windows::core::BOOL(1);
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()

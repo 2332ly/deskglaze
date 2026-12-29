@@ -170,6 +170,8 @@ pub struct Gfx {
     d2d: ID2D1Factory,
     /// 实际用的是哪种画法，见 RENDER_*
     pub kind: u8,
+    /// 登录时先使用系统模糊，等显示环境稳定再开始屏幕取景。
+    pub defer_lens: bool,
     /// 显卡上的画布坏了，等界面线程来重建
     pub lost: std::cell::Cell<bool>,
     fails: std::cell::Cell<u8>,
@@ -235,6 +237,7 @@ impl Gfx {
     unsafe fn backend(d2d: &ID2D1Factory, mode: u8) -> Result<(ID2D1RenderTarget, Option<ID2D1DCRenderTarget>, Option<Gpu>, u8)> {
         // 自检和排查问题时用环境变量指定
         let mode = match std::env::var("DESKGLAZE_RENDER").as_deref() { Ok("gpu") => RENDER_GPU, Ok("warp") => RENDER_CPU, Ok("soft") => RENDER_OLD, _ => mode };
+        let mode = if crate::taskbar::safe_graphics() { mode.max(RENDER_CPU) } else { mode };
         for k in [RENDER_GPU, RENDER_CPU] {
             if mode > k { continue; }
             match Gpu::new(d2d, k == RENDER_CPU) {
@@ -267,7 +270,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, defer_lens: false, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -316,7 +319,7 @@ impl Gfx {
     }
     pub fn has_glass(&self) -> bool { self.comp.is_some() || self.acrylic }
     /// 真正的液态玻璃要靠合成器，Windows 10 上没有
-    pub fn can_lens(&self) -> bool { self.comp.is_some() }
+    pub fn can_lens(&self) -> bool { self.comp.is_some() && !self.defer_lens && !crate::taskbar::safe_graphics() }
 
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
