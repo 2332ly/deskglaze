@@ -1011,6 +1011,25 @@ pub fn transient(class: &str) -> bool {
     crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
 }
 
+/// 仅对顶栏和 Dock，桌面是需要修复的遮挡。菜单、输入法及任务切换界面仍须让行。
+fn chrome_transient(class: &str, desktop: &mut bool) -> bool {
+    if crate::view::desktop_class(class) {
+        *desktop = true;
+        return false;
+    }
+    transient(class) || matches!(class, "MultitaskingViewFrame" | "TaskSwitcherWnd")
+}
+
+fn chrome_repair(coverage: Coverage, desktop: bool, topmost: bool) -> Option<&'static str> {
+    match coverage {
+        Coverage::SkipRaise => None,
+        _ if desktop => Some("桌面遮挡"),
+        _ if !topmost => Some("置顶标记丢失"),
+        Coverage::Covered => Some("普通窗口遮挡"),
+        Coverage::Clear => None,
+    }
+}
+
 /// 带着置顶标记
 pub(crate) fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 /// 从上往下第一个没置顶的窗口，和它前后各三个的类名，写日志用
@@ -1040,7 +1059,7 @@ pub(crate) enum Coverage { Clear, Covered, SkipRaise }
 
 /// 无关窗口不占用遮挡判断的预算。窗口链在遍历中可能改变，另设硬上限。
 fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: impl Fn(T) -> Option<RECT>,
-    temporary: impl Fn(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
+    mut temporary: impl FnMut(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
     let mut checked = 0;
     let mut covered = false;
     for _ in 0..1024 {
@@ -1261,6 +1280,15 @@ impl Surface {
         !shown && self.shown.get()
     }
     pub(crate) fn coverage(&self, area: RECT, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        self.coverage_with(area, transient, counts)
+    }
+    pub(crate) fn chrome_repair_reason(&self) -> Option<&'static str> {
+        if !self.top.get() || !self.shown.get() || self.w <= 0 || self.h <= 0 { return None; }
+        let mut desktop = false;
+        let coverage = self.coverage_with(self.bounds(), |class| chrome_transient(class, &mut desktop), |h, _| !on_top(h));
+        chrome_repair(coverage, desktop, on_top(self.hwnd))
+    }
+    fn coverage_with(&self, area: RECT, mut temporary: impl FnMut(&str) -> bool, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
         if !self.shown.get() { return Coverage::SkipRaise; }
         if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
         #[cfg(feature = "shot")]
@@ -1280,7 +1308,7 @@ impl Surface {
             (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
                 && intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
                 && crate::tasks::cloaked(p) == 0).then_some(r)
-        }, |p| transient(&crate::tasks::class_of(p)), counts)
+        }, |p| temporary(&crate::tasks::class_of(p)), counts)
     }
     /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
     pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
@@ -2313,6 +2341,50 @@ mod tests {
         let orig = pm;
         premultiply_if_straight(&mut pm);
         assert_eq!(pm, orig);
+    }
+
+    #[test]
+    fn desktop_repair_only_affects_covered_chrome_and_yields_to_menus() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let main = RECT { left: 0, top: 0, right: 2880, bottom: 1920 };
+        let check = |area: RECT, windows: &[(RECT, &str)], topmost| {
+            let mut desktop = false;
+            let coverage = scan_above(windows.iter().copied().map(Ok),
+                |(r, _)| intercepts(area, r, 0).then_some(r),
+                |(_, class)| chrome_transient(class, &mut desktop), |_, _| false);
+            chrome_repair(coverage, desktop, topmost)
+        };
+        for area in [RECT { bottom: 40, ..screen }, RECT { top: 995, ..screen }] {
+            for cls in ["Progman", "WorkerW", "SHELLDLL_DefView", "#32769"] {
+                assert!(transient(cls)); // 普通弹层仍保留原来的避让规则
+                assert!(check(area, &[(screen, cls)], true).is_some());
+                assert!(check(area, &[(main, cls)], true).is_none());
+                for menu in ["#32768", "IME", "MSCTFIME UI", "Windows.UI.Core.CoreWindow", "TaskSwitcherWnd"] {
+                    assert!(check(area, &[(screen, cls), (screen, menu)], false).is_none());
+                    assert!(check(area, &[(screen, cls), (main, menu)], true).is_some());
+                }
+            }
+        }
+        assert!(chrome_repair(Coverage::Clear, false, true).is_none());
+        assert!(chrome_repair(Coverage::Covered, false, true).is_some());
+        assert!(chrome_repair(Coverage::SkipRaise, true, false).is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn chrome_restores_lost_topmost_on_its_own_window() {
+        let _lock = crate::fx::z_test_lock();
+        let mut bar = Surface::bare(w!("STATIC"), false, 1.25).unwrap();
+        bar.place(-24000, -24000, 80, 16);
+        assert!(bar.chrome_repair_reason().is_none());
+        bar.show(true);
+        unsafe { SetWindowPos(bar.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap(); }
+        assert!(!on_top(bar.hwnd) && bar.chrome_repair_reason().is_some());
+        bar.raise();
+        assert!(on_top(bar.hwnd) && bar.chrome_repair_reason().is_none());
+        bar.normal();
+        assert!(bar.chrome_repair_reason().is_none());
     }
 
     #[test]

@@ -2031,12 +2031,24 @@ impl App {
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
     }
 
-    fn check_full(&mut self) {
+    fn check_full(&mut self) { self.check_full_for(unsafe { GetForegroundWindow() }); }
+
+    pub(crate) fn check_full_for(&mut self, foreground: HWND) {
         let (was, mut any) = (self.full, false);
+        let front = view::FullWindow::read(foreground);
         self.each(|a| {
-            a.full_win = a.full_now();
+            let previous = a.full_win;
+            a.full_win = a.full_now(&front);
             let full = a.full_win != 0;
             if full == a.full { return; }
+            // 只记多屏上的状态变化，限制日志量，不采集标题和进程路径。
+            static CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if !a.rest.is_empty() && CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                let s = a.screen;
+                let class = tasks::class_of(tasks::hw(if full { a.full_win } else { previous }));
+                log(&format!("全屏避让 {} 屏幕=({}, {}) {}×{} 窗口类={class}", if full { "进入" } else { "退出" },
+                    s.left, s.top, s.right - s.left, s.bottom - s.top));
+            }
             any = true;
             a.full = full;
             // check_reserve 跳过全屏的显示器，副屏单独退出全屏也要补查。
@@ -2830,13 +2842,20 @@ impl App {
         let sunk = |s: &Surface| s.coverage(s.bounds(), |h, _| !gfx::on_top(h)) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
-        for (_, b, d) in views.filter(|v| !v.0) { lost.extend([&b.surf, &d.surf].into_iter().filter(|s| gfx::on_top(s.hwnd) && sunk(s))); }
+        for (_, b, d) in views.filter(|v| !v.0) {
+            for (name, surface) in [("顶栏", &b.surf), ("Dock", &d.surf)] {
+                if let Some(reason) = surface.chrome_repair_reason() { lost.push((surface, name, reason)); }
+            }
+        }
         let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| gfx::on_top(i.surf.hwnd) && sunk(&i.surf));
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 { log(&format!("窗口次序乱了，重新置顶: {}", gfx::band_edge())); }
-        for s in lost {
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            let details = lost.iter().map(|(s, name, reason)| format!("{name}({}, {}) {reason}", s.x, s.y)).collect::<Vec<_>>().join(" ");
+            log(&format!("窗口次序乱了，重新置顶: {details} {}", gfx::band_edge()));
+        }
+        for (s, _, _) in lost {
             s.raise();
             self.raise_view_chrome(s);
         }
