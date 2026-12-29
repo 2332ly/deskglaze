@@ -1,5 +1,5 @@
 //! 桌面图标的显隐和位置。顶栏和 Dock 占位会改变屏幕的可用区域，Explorer 随之重排图标，退出后也不会还原，
-//! 多块屏时还可能把副屏的图标挪走。所以占位之前记下位置，占位之后把跑到别的屏的送回去，退出时放回原处。
+//! 多块屏时还可能把副屏的图标挪走。所以占位之前记下位置，占位之后纠正同屏重排和跨屏移动，退出时放回原处。
 //! 主人自己挪过的不动；桌面设成「自动排列图标」时完全不管。
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -207,17 +207,81 @@ impl Memo {
 }
 
 fn has(r: &RECT, p: Pos) -> bool { p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom }
-/// 占位后跑到别的屏、或者哪块屏上都看不到的图标：送回原来那块屏的可用区域。屏是 (整块, 可用区域)
-fn lost(before: &Icons, now: &Icons, all: &[(RECT, RECT)], cell: Pos) -> Icons {
+
+/// 对齐网格时，工作区变高或变矮后行距也可能变化。用 Explorer 当前的网格原点，
+/// 否则按旧行距放回的最后一行会和倒数第二行挤在一起。
+fn grid_origin(now: &Icons, w: RECT, (dx, dy): Pos) -> Option<Pos> {
+    let mut origins = now.values().filter(|&&p| has(&w, p)).map(|&(x, y)|
+        (w.left + (x - w.left) % dx, w.top + (y - w.top) % dy));
+    let origin = origins.next()?;
+    origins.all(|p| p == origin).then_some(origin)
+}
+
+/// 屏是 (整块, 可用区域)。Explorer 有时把同一屏两侧的图标整批排到左边。
+/// 同屏只处理至少两个图标偏离原位超过半格的情况，保留小幅避让和单个图标的拖动。
+fn lost(before: &Icons, now: &Icons, all: &[(RECT, RECT)], cell: Pos, snap: bool) -> Icons {
     let at = |p: Pos| all.iter().position(|s| has(&s.0, p));
-    now.iter().filter_map(|(k, p)| {
-        let b = *before.get(k)?;
-        let i = at(b)?;
-        if at(*p) == Some(i) { return None; }
+    let (dx, dy) = cell;
+    let far = |a: Pos, b: Pos| a.0.abs_diff(b.0) > (dx / 2) as u32 || a.1.abs_diff(b.1) > (dy / 2) as u32;
+    let mut count = vec![0; all.len()];
+    let mut occupied = Vec::new();
+    let mut pending = Vec::new();
+    for (k, &p) in now {
+        let Some(&b) = before.get(k) else { occupied.push(p); continue };
+        let Some(i) = at(b) else { occupied.push(p); continue };
+        let same = at(p) == Some(i);
+        if same && !far(p, b) { occupied.push(p); continue; }
+        if same { count[i] += 1; }
+        pending.push((k, p, b, i, same));
+    }
+    pending.retain(|&(_, p, _, i, same)| {
+        if same && count[i] < 2 { occupied.push(p); return false; }
+        true
+    });
+
+    if pending.is_empty() { return Icons::new(); }
+    let grids: Vec<_> = all.iter().map(|&(_, w)| if snap { grid_origin(now, w, cell) } else { None }).collect();
+    // 先留出原位，再安排需要避开顶栏和 Dock 的图标，避免整行被压在同一个格子里。
+    let fit = |b: Pos, w: RECT| (b.0.min(w.right - dx).max(w.left), b.1.min(w.bottom - dy).max(w.top));
+    pending.sort_unstable_by_key(|&(k, _, b, i, _)| (b != fit(b, all[i].1), i, b.1, b.0, k));
+    let mut moves = Icons::new();
+    let mut crowded = Vec::new();
+    let free = |p: Pos, taken: &[Pos]| !taken.iter().any(|q| p.0.abs_diff(q.0) < dx as u32 && p.1.abs_diff(q.1) < dy as u32);
+    for (k, p, b, i, _) in pending {
         let w = all[i].1;
-        let fit = |v: i32, a: i32, z: i32, c: i32| v.min(z - c).max(a);
-        Some((k.clone(), (fit(b.0, w.left, w.right, cell.0), fit(b.1, w.top, w.bottom, cell.1))))
-    }).collect()
+        let dest = if let Some((x, y)) = grids[i] {
+            let align = |v: i32, start: i32, end: i32, step: i32|
+                start + ((v - start + step / 2) / step).clamp(0, (end - start) / step - 1) * step;
+            if w.right - x < dx || w.bottom - y < dy { return Icons::new(); }
+            (align(b.0, x, w.right, dx), align(b.1, y, w.bottom, dy))
+        } else {
+            if w.right - w.left < dx || w.bottom - w.top < dy { return Icons::new(); }
+            fit(b, w)
+        };
+        if !free(dest, &occupied) {
+            crowded.push((k, p, dest, i));
+            continue;
+        }
+        occupied.push(dest);
+        if dest != p { moves.insert(k.clone(), dest); }
+    }
+    let mut vacancies = HashMap::new();
+    for (k, p, dest, i) in crowded {
+        let slots = vacancies.entry(i).or_insert_with(|| {
+            let w = all[i].1;
+            let (left, top) = grids[i].unwrap_or((w.left, w.top));
+            (top..=w.bottom - dy).step_by(dy as usize).flat_map(|y|
+                (left..=w.right - dx).step_by(dx as usize).map(move |x| (x, y)))
+                .filter(|&q| free(q, &occupied)).collect::<Vec<_>>()
+        });
+        let nearest = slots.iter().enumerate().min_by_key(|&(_, &(x, y))|
+            i64::from(x - dest.0).pow(2) + i64::from(y - dest.1).pow(2));
+        // 这一批可能互换位置，排不下时不能只执行一半，覆盖仍留在原地的图标。
+        let Some((index, _)) = nearest else { return Icons::new() };
+        let q = slots.swap_remove(index);
+        if q != p { moves.insert(k.clone(), q); }
+    }
+    moves
 }
 
 fn screens() -> Vec<(RECT, RECT)> { crate::view::displays().iter().map(|i| (i.rect, crate::view::work_of(i.mon).unwrap_or(i.rect))).collect() }
@@ -315,8 +379,10 @@ pub fn settle() {
     if m.screens != layout() { return forget(); }
     note("整理桌面图标", (|| {
         let d = Desk::open()?;
-        if d.auto() { return Ok(()); }
-        d.put(&lost(&m.before, &d.icons()?, &screens(), d.cell()))?;
+        let flags = unsafe { d.view.GetCurrentFolderFlags()? };
+        if flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Ok(()); }
+        let snap = flags & FWF_SNAPTOGRID.0 as u32 != 0;
+        d.put(&lost(&m.before, &d.icons()?, &screens(), d.cell(), snap))?;
         m.after = d.icons()?;
         m.done = true;
         save(&m);
@@ -470,13 +536,74 @@ mod tests {
         assert_eq!(m.before.len(), 1);
     }
     #[test]
+    fn desktop_reflow_preserves_both_sides_and_bottom_row() {
+        let all = [(r(0, 0, 1920, 1080), r(0, 0, 1920, 1000))];
+        let before = icons(&[("left", (0, 0)), ("right", (1596, 202)), ("far", (1824, 0)), ("bottom", (760, 909))]);
+        let now = icons(&[("left", (0, 294)), ("right", (76, 0)), ("far", (0, 98)), ("bottom", (304, 980))]);
+        let moves = lost(&before, &now, &all, (76, 98), false);
+        assert_eq!(moves, icons(&[("left", (0, 0)), ("right", (1596, 202)), ("far", (1824, 0)), ("bottom", (760, 902))]));
+        let mut settled = now;
+        settled.extend(moves);
+        assert!(lost(&before, &settled, &all, (76, 98), false).is_empty());
+        // 整理后手动拖走的图标，退出时不再放回去。
+        let memo = Memo { before, after: settled.clone(), done: true, ..Default::default() };
+        settled.insert("far".into(), (300, 400));
+        assert_eq!(memo.undo(&settled), icons(&[("bottom", (760, 909))]));
+    }
+
+    #[test]
+    fn snapped_reflow_keeps_ten_rows_on_both_sides_after_spacing_changes() {
+        let all = [(r(0, 0, 1920, 1080), r(0, 0, 1920, 1000))];
+        let (mut before, mut now) = (Icons::new(), Icons::new());
+        for (index, col) in [0, 1, 2, 3, 21, 22, 23, 24].into_iter().enumerate() {
+            for row in 0..10 {
+                let k = format!("{col}-{row}");
+                before.insert(k.clone(), (14 + col * 76, 7 + row * 101));
+                now.insert(k, (14 + row * 76, 7 + index as i32 * 98));
+            }
+        }
+        now.extend(lost(&before, &now, &all, (76, 98), true));
+        for (k, (x, y)) in before {
+            assert_eq!(now[&k], (x, 7 + (y - 7) / 101 * 98), "{k}");
+        }
+    }
+
+    #[test]
+    fn reflow_skips_the_batch_when_the_work_area_is_full() {
+        let all = [(r(0, 0, 200, 200), r(0, 0, 200, 100))];
+        let before = icons(&[("a", (0, 0)), ("b", (100, 0))]);
+        let now = icons(&[("a", (100, 0)), ("b", (0, 100)), ("new", (0, 0))]);
+        assert!(lost(&before, &now, &all, (100, 100), false).is_empty());
+    }
+
+    #[test]
+    fn reflow_reserves_existing_icons_and_uses_nearest_free_cell() {
+        let all = [(r(0, 0, 400, 400), r(0, 0, 400, 300))];
+        let before = icons(&[("a", (200, 200)), ("b", (200, 300)), ("c", (300, 300))]);
+        let now = icons(&[("a", (0, 0)), ("b", (0, 100)), ("c", (0, 200)), ("new", (100, 200))]);
+        let moves = lost(&before, &now, &all, (100, 100), false);
+        assert_eq!(moves["a"], (200, 200));
+        assert_eq!(moves["c"], (300, 200));
+        assert_eq!(moves["b"], (200, 100));
+        assert!(!moves.contains_key("new"));
+    }
+
+    #[test]
+    fn a_single_drag_on_another_monitor_is_not_a_reflow() {
+        let all = [(r(0, 0, 800, 600), r(0, 0, 800, 600)), (r(-800, 0, 0, 600), r(-800, 30, 0, 600))];
+        let before = icons(&[("a", (200, 0)), ("b", (300, 0)), ("c", (-400, 0)), ("d", (-100, 0))]);
+        let now = icons(&[("a", (0, 0)), ("b", (0, 100)), ("c", (-400, 30)), ("d", (-700, 300))]);
+        assert_eq!(lost(&before, &now, &all, (100, 100), false), icons(&[("a", (200, 0)), ("b", (300, 0))]));
+    }
+
+    #[test]
     fn finds_lost_icons() {
         // 副屏在左边，坐标为负
         let all = [(r(0, 0, 1920, 1080), r(0, 30, 1920, 1000)), (r(-1920, 0, 0, 1080), r(-1920, 30, 0, 1000))];
         let before = icons(&[("a", (10, 0)), ("b", (-1900, 0)), ("c", (-100, 1000)), ("d", (-500, 500))]);
         let now = icons(&[("a", (10, 30)), ("b", (200, 30)), ("c", (5000, 5000)), ("d", (-500, 530)), ("new", (9000, 0))]);
         // 同一块屏里的小挪动不管；跑到主屏的、看不见的送回副屏，并避开顶栏和 Dock
-        assert_eq!(lost(&before, &now, &all, (100, 100)), icons(&[("b", (-1900, 30)), ("c", (-100, 900))]));
+        assert_eq!(lost(&before, &now, &all, (100, 100), false), icons(&[("b", (-1900, 30)), ("c", (-100, 900))]));
     }
     #[test]
     fn memo_roundtrip() {
