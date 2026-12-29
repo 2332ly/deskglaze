@@ -4,7 +4,7 @@
 
 **用 Dock 和顶栏定制 Windows 10 / 11 桌面，也可以保留系统任务栏。**
 
-[**下载 DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) · [English](README.en.md)
+[**下载 DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) · [▶ 观看 2 分钟演示（B 站）](https://www.bilibili.com/video/BV1Fp2gzwEek/) · [English](README.en.md)
 
 [快速上手](#快速上手) · [界面预览](#界面预览) · [常用设置](#常用设置) · [插件](#插件) · [更新与备份](#更新与备份) · [源码构建](#从源码构建)
 
@@ -52,8 +52,6 @@ macOS 布局把 Dock 放在底部中央，Ubuntu 把它移到左侧，给文档�
 想在顶栏看网速、在 Dock 显示专辑封面，或在桌面贴便签？打开「设置 → 插件 → 插件商店」，按分类浏览或搜索。**安装后，回到「插件」页打开对应的开关。**
 
 逛到「趣味」分类，可以叫釉团跳上 Dock，让五只卡皮巴拉叠罗汉，或撒一把鱼食看谁先游过来。点顶栏的插件图标就能打开互动面板。试试右键点击「四季飘落」，选「全部扬起」，把落在 Dock 上的树叶吹起来。
-
-![滚动浏览插件商店，再依次展示釉团、百变折纸、卡皮巴拉、桌面养鱼、Dock 弹球、四季飘落和电子木鱼的顶栏面板与桌面互动](assets/fun-zh.gif)
 
 ## 常用设置
 

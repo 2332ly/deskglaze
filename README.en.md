@@ -4,7 +4,7 @@
 
 **Add a Dock and top bar to Windows 10 or 11, with or without the Windows taskbar.**
 
-[**Download DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases) · [简体中文](README.md)
+[**Download DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases) · [▶ Watch the 2-minute demo on Bilibili](https://www.bilibili.com/video/BV1Fp2gzwEek/) · [简体中文](README.md)
 
 [Getting started](#getting-started) · [Preview](#preview) · [Settings](#settings) · [Plugins](#plugins) · [Updates and backups](#updates-and-backups) · [Build from source](#build-from-source)
 
@@ -52,8 +52,6 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Browse categories or search in **Settings → Plugins → Plugin store**. **After installation, return to Plugins and switch the plugin on.**
 
 Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
-
-![A scroll through the plugin store followed by the top bar controls and desktop interactions for Youtuan, Origami Pets, Capybara, Desktop aquarium, Dock pinball, Falling Seasons and Wooden fish, shown in Chinese](assets/fun-zh.gif)
 
 ## Settings
 
