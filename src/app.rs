@@ -1271,18 +1271,21 @@ impl App {
     pub fn anim(&mut self) {
         if self.away() { return self.home(|a| a.anim()); }
         let bar = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full);
-        let open = self.island.as_ref().is_some_and(|i| i.open);
-        let isle = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none()) && (self.plugins.at(plugin::Place::Island).any(|p| p.anim) || open) && self.isle_hears();
-        let run = !self.full && (bar.is_some() || isle) && media::playing() && !sys::saver();
+        let isle = self.island.as_ref().filter(|i| i.visible() && i.flash.is_none());
+        let active = !self.full && media::playing() && !sys::saver();
+        let visible = active && isle.is_some() && self.isle_hears();
+        // Sampling audio is independent of lyric updates and requires a visible meter.
+        let run = active && (bar.is_some() || visible && isle.is_some_and(|i| i.eq.is_some()));
         crate::beat::want(run);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
-        // 开合和换页时 island_tick 会绘制最新的歌词和音柱，每帧只画一次。
-        if isle && run && !self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) { self.island_draw(); }
-        // 正在换句时逐帧，其余时候等到下一句
-        let wait = media::get(|n| { let (v, c) = n.lines(); let p = n.position() + 0.15; let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0); let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0); if open && since < crate::island::SLIDE + 0.03 { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) } }).unwrap_or(250);
-        if run && isle { self.timer(T_ANIM, wait); } else { self.untimer(T_ANIM); }
+        // Progress is already updated by isle_second. Only schedule extra snapshots at lyric changes.
+        if let Some(seconds) = media::get(|n| n.lyric().1).flatten().filter(|_|visible) {
+            self.timer(T_ANIM, (seconds * 1000.).ceil().clamp(15., 60000.) as u32);
+        } else {
+            self.untimer(T_ANIM);
+        }
     }
     /// 每个显示帧一次：音柱跟着声音走，上得快、落得慢；停止播放后缓缓归零再歇下来
     /// 收起顶栏上的音柱。只藏不销毁：放着音乐进出全屏时，重建窗口要停顿几十毫秒
@@ -1552,7 +1555,7 @@ impl App {
         self.switcher_cache = None;
         self.switcher.clear_bitmaps();
         self.each(|a| { a.bar.tray.borrow_mut().clear(); a.dock.forget_cover(); });
-        if let Some(i) = &mut self.island { i.forget_cover(); }
+        if let Some(i) = &mut self.island { i.forget_resources(); }
         self.redraw_all();
         self.island_update();
         self.draw_toast();
@@ -2535,7 +2538,7 @@ impl App {
             Ev::Timer(T_SPARE) => self.icons.spare_drop(),
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
-            Ev::Timer(T_ANIM) => self.anim(),
+            Ev::Timer(T_ANIM) => { self.island_update(); self.anim(); }
             Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.prefs_soon(); }
             Ev::Timer(T_LOAD) => {
                 self.untimer(T_LOAD);

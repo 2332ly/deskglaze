@@ -10,6 +10,10 @@ pub fn key(s: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub shell: Shell,
+    pub layers: Vec<Visual>,
+    pub transition: Option<Transition>,
+    pub opacity: Option<f32>,
+    pub blend: bool,
     pub body_height: Option<f32>,
     pub status: String,
     pub body: Vec<crate::canvas::Op>,
@@ -22,6 +26,8 @@ pub struct Frame {
     pub header: Vec<crate::canvas::Op>,
     pub buttons: Vec<([f32;4],String)>,
 }
+mod motion;
+pub use motion::*;
 mod shell;
 pub use shell::*;
 
@@ -55,6 +61,10 @@ impl Frame {
         Some(Self {
             rev: v.get("rev")?.as_u64()?,
             shell: Shell::read(v),
+            layers: Visual::list(&v["layers"],8),
+            transition: Transition::read(&v["transition"]),
+            opacity: v["opacity"].as_f64().map(|x| x.clamp(0.,1.) as f32),
+            blend: v["blend"]==true,
             bg: hex(&text(&v["bg"])),
             radius: v["radius"].as_f64().map(|r| r.clamp(2., 48.) as f32),
             draw: ops(&v["draw"]),

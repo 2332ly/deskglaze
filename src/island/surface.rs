@@ -21,6 +21,13 @@ impl App {
         let accent = format!("#{:02X}{:02X}{:02X}", rgb(c.r), rgb(c.g), rgb(c.b));
         let mut v = json!({"page":page,"top":HEAD,"idle":s.rest,"typography":true,"accent":accent});
         self.project_shell(&mut v, p, a, open);
+        v["motion"] = json!(1);
+        v["header"] = json!(self.isle_opt("header").min(96));
+        if matches!(a, A::Music(_)) && p.may("media") {
+            if let Some(tone) = media::get(|n| n.tone).filter(|t| *t != 0) {
+                v["tone"] = json!(format!("#{tone:06X}"));
+            }
+        }
         if !open {
             return Some(v);
         }
@@ -197,99 +204,6 @@ mod tests {
         assert!(s.bind(&p, A::Shelf, "file.C:\\test", &mut acts).is_none());
         assert!(acts.is_empty());
     }
-}
-
-/// Local coordinates from the two provider layouts. Never guess the cover
-/// position for providers that omit art or for multi-activity strips.
-pub(super) struct CoverMotion {
-    small: [f32; 4],
-    large: [f32; 4],
-}
-impl CoverMotion {
-    pub(super) const SPLIT: f32 = 0.42;
-    pub(super) fn opacity(p: f32) -> f32 {
-        let t = if p < Self::SPLIT {
-            1. - p / Self::SPLIT
-        } else {
-            (p - Self::SPLIT) / (1. - Self::SPLIT)
-        };
-        t * t * (3. - 2. * t)
-    }
-    pub(super) fn between(
-        small: Option<&plugin::Frame>,
-        expanded: Option<&plugin::Frame>,
-        header: f32,
-    ) -> Option<Self> {
-        let [slot] = small?.shell.parts.as_slice() else {
-            return None;
-        };
-        let small = slot.cover?;
-        let mut players = expanded?.controls.iter().filter(|c| c.bind == "player");
-        let mut large = players.next()?.rect;
-        if players.next().is_some() {
-            return None;
-        }
-        large[1] += HEAD + header;
-        Some(Self { small, large })
-    }
-    /// Keep the compact text and bars aligned to the moving cover. Both
-    /// offsets become zero at the original provider coordinates.
-    pub(super) fn compact_bounds(&self, bounds: R, art: R) -> R {
-        let [x, y, w, h] = self.small;
-        R::new(
-            art.x + art.w - (x + w),
-            art.y + art.h * 0.5 - (y + h * 0.5),
-            bounds.w,
-            bounds.h,
-        )
-    }
-    pub(super) fn at(&self, bounds: R, p: f32) -> Option<(R, f32)> {
-        let blend = |a: f32, b: f32| a + (b - a) * p;
-        let [x, y, w, h] = std::array::from_fn(|n| blend(self.small[n], self.large[n]));
-        let q = chrome::region(bounds, [x, y, w, h], 1.)?;
-        Some((q, blend(self.small[2] * 0.25, 10.).min(q.w.min(q.h) / 2.)))
-    }
-}
-
-#[test]
-fn cover_follows_provider_slots_in_both_directions() {
-    use plugin::{Frame, Part, Region};
-    let mut small = Frame::default();
-    small.shell.parts.push(Part {
-        draw: vec![],
-        cover: Some([6., 4., 24., 24.]),
-        meter: None,
-    });
-    let mut large = Frame::default();
-    large.controls.push(Region {
-        rect: [18., 5., 74., 74.],
-        bind: "player".into(),
-        act: String::new(),
-    });
-    let motion = CoverMotion::between(Some(&small), Some(&large), 16.).unwrap();
-    let r = R::new(10., 8., 440., 180.);
-    let (first, rad) = motion.at(r, 0.).unwrap();
-    assert_eq!((first, rad), (R::new(16., 12., 24., 24.), 6.));
-    assert_eq!(motion.compact_bounds(r, first), r);
-    assert_eq!(
-        motion.at(r, 1.),
-        Some((R::new(28., 8. + HEAD + 16. + 5., 74., 74.), 10.))
-    );
-    for k in 0..=100 {
-        let p = k as f32 / 100.;
-        let (q, _) = motion.at(r, p).unwrap();
-        assert!((q.w - (24. + 50. * p)).abs() < 0.001);
-        assert!(q.w == q.h && r.has(q.x, q.y));
-        assert!((0.0..=1.0).contains(&CoverMotion::opacity(p)));
-    }
-    assert_eq!(CoverMotion::opacity(CoverMotion::SPLIT), 0.);
-    assert_eq!(CoverMotion::opacity(0.), 1.);
-    assert_eq!(CoverMotion::opacity(1.), 1.);
-    small.shell.parts.push(small.shell.parts[0].clone());
-    assert!(CoverMotion::between(Some(&small), Some(&large), 0.).is_none());
-    small.shell.parts.pop();
-    small.shell.parts[0].cover = None;
-    assert!(CoverMotion::between(Some(&small), Some(&large), 0.).is_none());
 }
 
 /// Cache at most one immutable provider canvas for the duration of a transition.

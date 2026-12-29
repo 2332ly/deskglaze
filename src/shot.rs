@@ -236,9 +236,12 @@ pub fn run() {
             }
             // Sample only the island. Use with fake:1 and keep timing runs separate from GPU readback.
             "isleframes" => {
-                let open = v == "1";
+                let open = v == "1" || v == "reverse";
                 with(|a| if let Some(i) = &mut a.island { i.open = open; a.island_update(); });
                 for n in 0..40 {
+                    if v == "reverse" && matches!(n, 5 | 9 | 14) {
+                        with(|a| if let Some(i) = &mut a.island { i.open = !i.open; a.island_update(); });
+                    }
                     pump(10);
                     with(|a| if let Some(i) = &a.island {
                         i.surf.save(&out.join(format!("motion-{v}-{n:02}-island.bmp")));
@@ -1526,7 +1529,10 @@ pub fn run() {
                     let note=n(0xF0000001,"微信",&exe,"本地测试","这是一条模拟通知",0);
                     if v=="app" {
                         *notify::LIST.lock().unwrap()=vec![note,n(882,"微信","Tencent.WeChat","应用标识测试","这是一条模拟通知",1)];
-                        with(|a| a.isle_do(island::Do::Page(island::A::Notes)));
+                        with(|a| {
+                            if let Some(i)=&mut a.island { i.open=true; }
+                            a.isle_do(island::Do::Page(island::A::Notes));
+                        });
                     } else {
                         notify::remember(&note);
                         with(|a| { a.isle_note(&note); });
@@ -1722,7 +1728,10 @@ pub fn run() {
                     });
                     buttons
                 };
-                with(|a| a.isle_do(island::Do::Page(island::A::Tools)));
+                with(|a| {
+                    if let Some(i)=&mut a.island { i.open=true; }
+                    a.isle_do(island::Do::Page(island::A::Tools));
+                });
                 let before=tabs();
                 with(|a| a.island_flash(island::Flash::Msg(0xE716,0x57DE98,"示例".into(),String::new(),None)));
                 let after=tabs();

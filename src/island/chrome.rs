@@ -399,3 +399,82 @@ fn only_available_pages_and_panels() {
     assert_eq!(nav_action("panel", &pages, Some(17)), Some(Do::Panel(17)));
     assert_eq!(nav_action("file.0", &pages, None), None);
 }
+
+/// Native resources stay on the host. The same checks apply to static and shared layers.
+#[derive(Default)]
+pub(super) struct Resources {
+    bitmap: Option<(u64, Option<ID2D1Bitmap>)>,
+}
+
+impl Resources {
+    pub fn refresh(
+        &mut self,
+        g: &Gfx,
+        owner: Option<&plugin::Plugin>,
+        frame: Option<&plugin::Frame>,
+    ) {
+        let allow = owner.is_some_and(|p| p.may("media"))
+            && frame.is_some_and(|f| {
+                f.layers
+                    .iter()
+                    .chain(
+                        f.shell
+                            .parts
+                            .iter()
+                            .chain(&f.shell.dots)
+                            .flat_map(|p| &p.layers),
+                    )
+                    .any(|v| v.source == plugin::Resource::Artwork)
+            });
+        if !allow
+            || media::get(|n| {
+                if self.bitmap.as_ref().map(|c| c.0) != Some(n.rev) {
+                    self.bitmap =
+                        Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px))));
+                }
+            })
+            .is_none()
+        {
+            self.bitmap = None;
+        }
+    }
+
+    pub fn paint(
+        &self,
+        g: &Gfx,
+        owner: &plugin::Plugin,
+        a: A,
+        visual: &plugin::Visual,
+        q: R,
+        radius: f32,
+        scale: f32,
+        logos: &[Logo],
+        beats: impl Fn(&Gfx, R),
+        pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
+    ) {
+        use plugin::Resource::*;
+        let radius = radius.min(q.w.min(q.h) / 2.);
+        match visual.source {
+            Artwork if matches!(a, A::Music(_)) && owner.may("media") => {
+                if let Some(b) = self.bitmap.as_ref().and_then(|b| b.1.as_ref()) {
+                    g.image_round(b, q, radius);
+                    return;
+                }
+            }
+            Meter if matches!(a, A::Music(_)) && owner.may("media") => return beats(g, q),
+            Notification(n) if a == A::Notes && owner.may("notifications") => {
+                if let Some(logo) = logos.get(n) {
+                    return logo.draw(g, q);
+                }
+            }
+            Canvas => (),
+            _ => return,
+        }
+        if visual.draw.is_empty() {
+            return;
+        }
+        let k = q.w.min(q.h) / visual.unit;
+        // Fixed decode scale keeps the image cache stable throughout a resize.
+        crate::canvas::draw(g, q, k, scale / k, &visual.draw, pic);
+    }
+}

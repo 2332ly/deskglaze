@@ -2,6 +2,7 @@
 //! 主活动在胶囊里，其余缩成右侧的小圆点；音量、充电、耳机、断网等短暂提示；鼠标停留展开，滚轮切换。
 //! 没有内容时窗口隐藏，没有动画时不重绘；不开对应功能就不检测。
 mod chrome;
+mod motion;
 mod surface;
 use crate::app::*;
 use crate::gfx::*;
@@ -34,8 +35,6 @@ impl Motion {
         Self { hover, line, leave, frequency }
     }
 }
-/// 歌词换句滑动的秒数
-pub const SLIDE: f64 = 0.42;
 /// 展开时提示占的高度：加在最下面，上面的内容和按钮都不动
 const TIP: f32 = 40.0;
 /// 中转站最多放几个、一页几个；剪贴板、任务一页几条
@@ -131,6 +130,9 @@ impl Isle {
     fn running(&self) -> bool { self.timer.is_some_and(|t| t.2.is_none()) || self.watch.is_some_and(|w| w.1.is_some()) }
 }
 
+#[derive(PartialEq)]
+enum PageKey { Activity(A), Message(Instant), Volume, Power }
+
 pub struct Island {
     pub surf: Surface,
     /// 当前与目标尺寸；动画期间固定的画布
@@ -155,11 +157,12 @@ pub struct Island {
     leaving: bool,
     /// 正在拖音量条
     slide: bool,
-    cover: Option<(u64, Option<ID2D1Bitmap>)>,
+    resources: chrome::Resources,
+    tween: Option<motion::Tween>,
     last: Instant,
     /// 尺寸变化的速度（弹簧）与是否回弹
     vel: (f32, f32),
-    pub springy: bool,
+    springy: bool,
     motion: Motion,
     motion_layer: Option<surface::MotionLayer>,
     /// The plugin prepares the destination immediately. Keep the departing
@@ -179,7 +182,7 @@ pub struct Island {
     /// 按下鼠标的位置和按在什么上面：移开几像素就把文件拖出去
     grab: Option<(i32, i32, Do)>,
     /// 换页时的淡入
-    go: crate::glide::Glide,
+    go: motion::Fade<PageKey>,
 }
 
 impl Island {
@@ -190,15 +193,15 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: Default::default(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
     pub fn busy(&self) -> bool { self.flash.is_some() || self.tip.is_some() }
     /// 大小没变，但正在换页
-    pub fn turning(&self) -> bool { self.go.moving() }
-    /// 画布重建后封面要重新读
-    pub fn forget_cover(&mut self) { self.cover = None; self.motion_layer = None; }
+    pub fn turning(&self) -> bool { self.go.active() }
+    /// 画布重建时释放设备相关的图像
+    pub fn forget_resources(&mut self) { self.resources = Default::default(); self.motion_layer = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
     /// 正要变成的大小
     pub fn size(&self) -> (f32, f32) { self.to }
@@ -210,8 +213,14 @@ impl Island {
         !self.open && !self.moving() && matches!(hit, Some(Do::Page(_)))
     }
     fn step(&mut self) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.04);
+        let elapsed = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
+        if let Some(tween) = &mut self.tween {
+            self.cur = tween.advance(self.to, elapsed * glide::speed());
+            if !self.moving() { self.tween = None; }
+            return;
+        }
+        let dt = elapsed.min(0.04);
         // 展开时轻轻回弹，收起时干脆利落
         let z = if self.springy && self.to.1 >= self.cur.1 { 0.76 } else { 1.0 };
         let sp = fx::SPEED.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
@@ -285,8 +294,6 @@ const LINE_BOX: (f32, f32) = (120.0, 6.0);
 const NOTE_X: f32 = 40.0;
 fn mix(a: C, b: C, t: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * t; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
-fn ease(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); 1.0 - (1.0 - x).powi(3) }
-/// 65 → 1:05，3700 → 1:01:40
 fn hms(s: f32) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) } }
 fn base_name(p: &str) -> String { p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p).to_string() }
 
@@ -661,6 +668,7 @@ impl App {
             if let Some(i) = &mut self.island {
                 i.acts.clear();
                 i.requested = None;
+                i.go = motion::Fade::new();
                 i.outgoing = None;
                 i.motion_layer = None;
                 i.hits.clear();
@@ -669,7 +677,10 @@ impl App {
                 i.grab = None;
                 i.over = None;
                 i.aim = None;
-                i.cover = None;
+                i.resources = Default::default();
+                i.tween = None;
+                i.vel = (0.,0.);
+                i.eq = None;
             }
         }
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
@@ -704,6 +715,9 @@ impl App {
                 i.outgoing = if !calm && i.flash.is_none() && i.requested == Some((page, !i.open)) {
                     self.plugins.island_frame().cloned()
                 } else { None };
+                // Disable the departing view before the first paint of the new one.
+                i.hits.clear();
+                i.acts.clear();
                 i.requested = Some((page, i.open));
             }
         }
@@ -714,11 +728,14 @@ impl App {
         }
         let big = match page {
             A::Plug(_) => big,
-            _ => self.plugins.island_frame().filter(|f| !f.body.is_empty())
+            _ => self.plugins.island_frame().filter(|f| !f.body.is_empty() || !f.layers.is_empty())
                 .and_then(|f| f.body_height).map_or(big, |height| HEAD + height),
         } + self.provider_header();
         let motion = Motion::read(self.isle_option("motion"));
+        let incoming = self.plugins.island_frame().map(AsRef::as_ref);
         let Some(i) = &mut self.island else { return };
+        let previous = i.to;
+        let transition = incoming.or(i.outgoing.as_deref()).and_then(|f|f.transition);
         i.motion = motion;
         let big = big + if i.tip.is_some() { TIP } else { 0.0 };
         let going = i.moving();
@@ -727,10 +744,24 @@ impl App {
         if i.open && i.flash.is_none() && c.is_some() { i.full = (bw, big); }
         i.to = match c { Some(_) if i.open && i.flash.is_none() => (bw, big), Some(c) => c, None => (0.0, 0.0) };
         i.line_motion |= i.to == LINE_BOX;
-        if calm { i.cur = i.to; i.vel = (0.0, 0.0); }
+
         if c.is_none() { i.open = false; }
         // 首次出现从中间一点展开
         if i.cur.0 == 0.0 && i.to.0 > 0.0 { i.cur = (i.to.1, i.to.1); }
+        if calm {
+            i.cur = i.to;
+            i.vel = (0.,0.);
+            i.tween = None;
+        } else if previous != i.to {
+            i.tween = transition.map(|spec| {
+                let timing = if i.outgoing.is_none() { spec.resize }
+                    else if i.open { spec.open } else { spec.close };
+                i.vel = (0.,0.);
+                if timing.ms == 0. { i.cur = i.to; }
+                motion::Tween::new(i.cur, timing)
+            }).filter(|_| i.cur != i.to);
+            if i.tween.is_some() { i.last = Instant::now(); }
+        }
         // 给回弹留一点余量
         let room = |a: f32, b: f32| a.max(b) + (a - b).abs() * 0.08 + 2.0;
         let needed = (room(i.cur.0, i.to.0), room(i.cur.1, i.to.1));
@@ -802,7 +833,13 @@ impl App {
     pub fn island_tick(&mut self) {
         #[cfg(feature = "shot")]
         let t = Instant::now();
-        if let Some(i) = &mut self.island { i.step(); }
+        if let Some(i) = &mut self.island {
+            // Keep the last composited frame until both endpoints arrive. Never block the UI
+            // thread or let an unresponsive provider hold up the native window.
+            if i.outgoing.is_some() && self.plugins.island_frame().is_none()
+                && i.last.elapsed().as_millis() < 40 { return; }
+            i.step();
+        }
         self.island_draw();
         #[cfg(feature = "shot")]
         FRAMES.lock().unwrap().push(t.elapsed().as_secs_f32() * 1000.0);
@@ -1212,9 +1249,10 @@ impl App {
             self.pages()
         } else { vec![] };
         let logo = self.alert_logo();
-        let logos: Vec<_> = current.map(|f|&f.shell).into_iter().filter(|_| act==A::Notes && provider.is_some_and(|p|p.may("notifications")))
-            .flat_map(|f| &f.logos).filter_map(|&(n,q)| Some((q,self.island_logo(&self.isle.notes.1.get(n)?.0)))).collect();
-        let (hh, style) = (self.isle_h(), self.isle_opt("look"));
+        let logos: Vec<_> = if act==A::Notes && provider.is_some_and(|p|p.may("notifications")) {
+            self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
+        } else { vec![] };
+        let hh = self.isle_h();
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
@@ -1226,16 +1264,16 @@ impl App {
         let old = i.outgoing.as_deref();
         let (small, expanded) = if i.open { (old, current) } else { (current, old) };
         let header = if expanded.is_some_and(|f| !f.header.is_empty()) { header_limit } else { 0. };
-        let travel = if matches!(act,A::Music(_)) && provider.is_some_and(|p|p.may("media")) && i.moving() && !quiet {
-            surface::CoverMotion::between(small,expanded,header)
-        } else { None };
-        let split = if travel.is_some() { surface::CoverMotion::SPLIT } else { 0.28 };
+        let spec = current.or(old).and_then(|f|f.transition);
+        let split = spec.map_or(0.28, |m|m.split);
         let big = i.flash.is_none() && p > split && (i.open || i.moving());
         let frame = if big { expanded } else { small };
         let shell = frame.map(|f| &f.shell);
         let interactive = big && i.open && frame.is_some_and(|f|f.rev==self.plugins.island_rev);
-        i.go.still.set(calm);
+
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
+            i.go = motion::Fade::new();
+            i.resources = Default::default();
             if i.surf.shown.get() { i.surf.show(false); }
             return;
         }
@@ -1276,10 +1314,20 @@ impl App {
                 if !on_bar { g.fill(q.inset(-0.8), 2.0, rgba(0, 0.28)); }
                 g.fill(q, 1.2, line_color(ink, hot));
             });
-            (i.hits, i.eq) = (vec![], None);
+            i.go = motion::Fade::new();
+            i.resources = Default::default();
+            i.hits.clear();
+            i.acts.clear();
+            let stop = i.eq.take().is_some();
             if !i.surf.shown.get() { i.surf.show(true); }
+            if stop { self.anim(); }
             return;
         }
+        // Provider overlays cannot cover publisher-owned canvases or live panel actions.
+        let protected = matches!(act,A::Plug(n) if !plugins[n].isle_draw().is_empty())
+            || side.iter().any(|(a,_)|matches!(a,A::Plug(n) if !plugins[*n].isle_draw().is_empty()));
+        let pairs = motion::Pair::iter(small.filter(|_|!quiet && !protected && !matches!(act,A::Plug(_))),expanded);
+        let shared = pairs.clone().next().is_some();
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
         let top = self.cfg.bar_on() && !self.cfg.low();
@@ -1297,25 +1345,19 @@ impl App {
             _ => frame.and_then(|f| f.radius).map_or(rad, |n| n.min(r.h/2.0))
         };
         let mut neck = 7.0 + 9.0 * p;
-        // 播放器关了：封面不再留着
-        if media::get(|n| if i.cover.as_ref().map(|c| c.0) != Some(n.rev) { i.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px)))); }).is_none() { i.cover = None; }
-        let cover = i.cover.as_ref().and_then(|c| c.1.as_ref());
+        i.resources.refresh(g,provider,frame);
+        let resources = &i.resources;
         let (white, dim, faint) = (rgba(0xFFFFFF, 1.0), rgba(0xFFFFFF, 0.6), rgba(0xFFFFFF, 0.18));
-        let tone = media::get(|n| n.tone).filter(|t| *t != 0 && matches!(act, A::Music(_)));
-        // 外观：纯黑、半透明、跟着封面变色
-        let base = match style {
-            1 => rgba(0x16161A, 0.74),
-            2 => tone.map(|t| { let c = rgba(t, 0.97); C { r: c.r * 0.30 + 0.02, g: c.g * 0.30 + 0.02, b: c.b * 0.30 + 0.02, a: 0.97 } }).unwrap_or(rgba(0, 0.97)),
-            _ => rgba(0, 0.97),
+        let color = |f:&plugin::Frame| rgba(f.bg.unwrap_or(0),f.opacity.unwrap_or(if f.bg.is_some(){0.98}else{0.97}));
+        let base = match (small,expanded) {
+            (Some(a),Some(b))=>mix(color(a),color(b),p),
+            _=>frame.or(old).map_or(rgba(0,0.97),color)
         };
-        // 顶栏有底色时，收起的岛是嵌在顶栏里的同色小胶囊，展开时渐变成深色面板
-        // 顶栏收起后没有东西可融，字色又是照顶栏挑的，留着会在深色窗口上看不清
-        let base = frame.and_then(|f| f.bg).map(|c|rgba(c,0.98)).unwrap_or(base);
-        let soft = frame.is_none_or(|f|f.bg.is_none()) && top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
-        // Change foreground contrast while both text layers are transparent.
+        let soft = small.or(expanded).is_none_or(|f|f.bg.is_none() || f.blend)
+            && top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate };
         let dk = if i.flash.is_some() { 1.0 }
-            else if travel.is_some() { (0.5 + (p-split)/0.34).clamp(0.,1.) }
-            else { (p / 0.22).min(1.0) };
+            else if let Some(m)=spec { (0.5 + (p-split)/m.blend).clamp(0.,1.) }
+            else { (p/0.22).min(1.) };
         g.ink.set(self.bar.ink);
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
         g.ink.set(0);
@@ -1333,38 +1375,40 @@ impl App {
         let drag = i.drag;
         // 只有一处能每帧跳动，并排时其余的停在这一刻
         let beats = |g: &Gfx, q: R| { let first = eq.get().is_none(); if first { eq.set(Some(q)); } if !live || !first { bars(g, q, &level, vol); } };
-        let art = |g: &Gfx, q: R, rad: f32| match cover { Some(b) => g.image_round(b, q, rad), None => { g.fill(q, rad, rgba(0x3A3A3C, 1.0)); g.glyph(0xE8D6, q, q.w * 0.5, dim); } };
-        let part = |g:&Gfx, a:A, r:R, k:f32, slot:Option<&plugin::Part>, moving_art:bool| {
-            let Some(slot)=slot else {return false};
-            let mut painted=!slot.draw.is_empty();
-            g.ink.set(if soft && !lit {2}else{1});
-            crate::canvas::draw(g,r,k,s,&slot.draw,|file,sz|{
-                let p=provider?;
-                panel::pic_file(&p.id,&p.dir,file).and_then(|path|icons.pic(&path.to_string_lossy(),sz))
-            });
-            g.ink.set(0);
-            if matches!(a,A::Music(_)) && provider.is_some_and(|p|p.may("media")) {
-                if let Some(q)=slot.cover.and_then(|q|chrome::region(r,q,k)){if !moving_art {art(g,q,q.w*0.25);} painted=true;}
-                if let Some(q)=slot.meter.and_then(|q|chrome::region(r,q,k)){beats(g,q); painted=true;}
+        let pic = |file:&str,sz| {
+            let p=provider?;
+            panel::pic_file(&p.id,&p.dir,file).and_then(|path|icons.pic(&path.to_string_lossy(),sz))
+        };
+        let visual = |g:&Gfx, a, v:&plugin::Visual, q, radius| {
+            if let Some(owner)=provider {
+                resources.paint(g,owner,a,v,q,radius,s,&logos,beats,pic);
             }
-            painted
+        };
+        let part = |g:&Gfx, a:A, r:R, k:f32, slot:Option<&plugin::Part>| {
+            let Some(slot)=slot else {return false};
+            g.ink.set(if soft && !lit {2}else{1});
+            crate::canvas::draw(g,r,k,s,&slot.draw,pic);
+            for layer in &slot.layers {
+                if let Some(q)=chrome::region(r,layer.rect,k) {visual(g,a,layer,q,layer.radius*k);}
+            }
+            g.ink.set(0);
+            !slot.draw.is_empty() || !slot.layers.is_empty()
         };
         let flash = i.flash.as_ref().map(|f| &f.0);
         // 展开着换一页，新内容淡入；收起时换活动也一样
-        let turn = i.go.page(&match flash {
-            Some(Flash::Msg(..)) => format!("msg{:?}", i.flash.as_ref().unwrap().1),
-            Some(Flash::Power(..)) => "power".into(),
-            Some(Flash::Volume(..)) => "volume".into(),
-            None => format!("{act:?}"),
-        });
+        let key = match &i.flash {
+            Some((Flash::Msg(..),at)) => PageKey::Message(*at),
+            Some((Flash::Volume(..),_)) => PageKey::Volume,
+            Some((Flash::Power(..),_)) => PageKey::Power,
+            None => PageKey::Activity(act),
+        };
+        let timing = spec.map_or(plugin::Timing { ms:160.,curve:plugin::Curve::Out },|m|m.page);
+        let turn = i.go.update(key,timing,calm);
         let tip = i.tip.as_ref().map(|f| &f.0);
         // 两套内容此消彼长：先淡出收起时的，再淡入展开后的
         let show = if !i.moving() { 1.0 }
-            else if travel.is_some() { surface::CoverMotion::opacity(p) }
-            else if big { ease((p - split) / 0.6) }
-            else if quiet { 0.0 }
-            else if i.open { 1.0 - p / 0.26 }
-            else { 1.0 - (i.cur.1 - i.to.1).max(0.0) / 34.0 }.clamp(0.0, 1.0);
+            else if quiet && !big { 0.0 }
+            else { motion::opacity(p,split) };
         // 嵌在顶栏里：上下各留一点，不贴屏幕边
         let r = if notch && inset > 0.0 {
             let f = (r.h / hh).min(1.0) * inset;
@@ -1387,13 +1431,11 @@ impl App {
         let capsule = shoulder <= 0.0;
         let show = show * k;
         // 展开的内容始终按最终大小排版，形状长到哪里就露出哪里
-        let moving_cover = travel.as_ref().and_then(|a|a.at(r,p));
+        let bounds = r;
         let r = if big {
-            let left = if travel.is_some() { r.x } else { (w - i.full.0) / 2.0 };
-            R::new(left, r.y - (1.0 - show) * 10.0, i.full.0, i.full.1)
-        } else if let (Some(a), Some((q,_))) = (&travel, moving_cover) {
-            a.compact_bounds(r,q)
-        } else { r };
+            let left = if shared { r.x } else { (w - i.full.0) / 2.0 };
+            R::new(left, r.y - (1.0 - show) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
+        } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
         let cache = big && i.moving() && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
@@ -1418,8 +1460,8 @@ impl App {
                     }
                 }
                 g.path(&path, base);
-                if let Some(f) = frame.filter(|f| !f.draw.is_empty() && (!i.moving() || travel.is_some())) {
-                    g.layer(shape,&path,if travel.is_some(){show}else{1.0});
+                if let Some(f) = frame.filter(|f| !f.draw.is_empty()) {
+                    g.layer(shape,&path,show);
                     crate::canvas::draw(g,shape,1.0,s,&f.draw,|_,_|None);
                     g.unlayer();
                 }
@@ -1433,7 +1475,7 @@ impl App {
                     catch(q);
                     g.fill(q, hh / 2.0, base);
                     if !soft { g.stroke(q.inset(0.5), hh / 2.0 - 0.5, rgba(0xFFFFFF, 0.12), 1.0); }
-                    if !part(g,*a,q,hh/24.,shell.and_then(|f|f.dots.get(k)),false) {
+                    if !part(g,*a,q,hh/24.,shell.and_then(|f|f.dots.get(k))) {
                         g.glyph(0xEA86,q,hh*0.48,dim);
                     }
                     hits.push((R::new(q.x, 0.0, q.w, q.y + q.h), Do::Page(*a)));
@@ -1542,20 +1584,14 @@ impl App {
                     }
                     _ => {
                         let region = R::new(r.x,y0,r.w,(r.y+r.h-y0-if tip.is_some(){TIP}else{0.}).max(0.));
-                        if let (Some(f),Some(owner))=(frame.filter(|f| !f.body.is_empty()),provider) {
+                        if let (Some(f),Some(owner))=(frame.filter(|f| !f.body.is_empty() || !f.layers.is_empty()),provider) {
                             g.clip(Some(region));
                             if layer.is_none() {
                                 crate::canvas::draw(g,region,1.0,s,&f.body,|file,sz|
                                     panel::pic_file(&owner.id,&owner.dir,file).and_then(|path|icons.pic(&path.to_string_lossy(),sz)));
                             }
-                            for (rect,logo) in &logos {
-                                if let Some(q)=chrome::region(region,*rect,1.) {logo.draw(g,q);}
-                            }
-                            // Artwork is visual content. Its click binding can be stale or disabled.
-                            if moving_cover.is_none() && matches!(act,A::Music(_)) && owner.may("media") {
-                                for c in f.controls.iter().filter(|c| c.bind=="player") {
-                                    if let Some(q)=chrome::region(region,c.rect,1.) { art(g,q,10.); }
-                                }
+                            for &(index,rect) in &f.shell.logos {
+                                if let (Some(q),Some(logo))=(chrome::region(region,rect,1.),logos.get(index)) {logo.draw(g,q);}
                             }
                             for c in f.controls.iter().filter(|_| interactive) {
                                 let [cx,cy,w,h]=c.rect;
@@ -1625,7 +1661,8 @@ impl App {
                             continue;
                         }
                     }
-                    if part(g,act,r,1.,shell.and_then(|f|f.parts.get(n)),moving_cover.is_some()) {continue;}
+                    if part(g,act,r,1.,shell.and_then(|f|f.parts.get(n))) {continue;}
+                    if side.is_empty() && !protected && frame.is_some_and(|f| !f.layers.is_empty()) {continue;}
                     if let Some(f)=frame.filter(|f|!f.compact.is_empty() && side.is_empty()){
                         crate::canvas::draw(g,r,1.,s,&f.compact,|_,_|None);
                     } else {
@@ -1639,16 +1676,30 @@ impl App {
                     }
                 }
             }
+            if let Some(f)=frame.filter(|_|flash.is_none() && !protected && !(big && matches!(act,A::Plug(_)))) {
+                for v in &f.layers {
+                    if pairs.clone().any(|pair|pair.contains(v)) {continue;}
+                    if let Some(q)=chrome::region(r,v.rect,1.) {visual(g,act,v,q,v.radius);}
+                }
+            }
             if fade { g.unlayer(); } else { g.clip(None); }
-            // One bitmap travels between provider slots, independent of content opacity.
-            if let Some((q,radius))=moving_cover {
-                art(g,q,radius);
+            if shared {
+                g.layer(shape,&path,turn);
+                for pair in pairs {
+                    let (q,radius)=pair.at(bounds,p);
+                    visual(g,act,pair.small,q,radius);
+                }
+                g.unlayer();
             }
         });
-        if !i.open && i.moving() { hits.clear(); acts.clear(); }
+        if i.moving() && (!i.open || !interactive) { hits.clear(); acts.clear(); }
         (i.hits, i.acts) = (hits, acts);
-        if i.moving() { eq.set(None); }
-        i.eq = eq.get();
+        // Keep the meter subscription while resizing. The overlay itself is suppressed by beat_tick.
+        if !i.moving() {
+            let changed = i.eq.is_some() != eq.get().is_some();
+            i.eq = eq.get();
+            if changed { self.anim(); }
+        }
     }
     /// 黑底上的强调色：太暗时提亮
     pub fn accent_fg(&self) -> C {

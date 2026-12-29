@@ -1,5 +1,5 @@
 //! Presentation returned by the selected provider. No native handles or file paths.
-use super::{controls, key, ops, text, Region, Value};
+use super::{controls, key, ops, text, Region, Resource, Value, Visual};
 use crate::canvas::Op;
 
 #[derive(Clone, Debug, Default)]
@@ -26,8 +26,7 @@ pub struct Entry {
 #[derive(Clone, Debug)]
 pub struct Part {
     pub draw: Vec<Op>,
-    pub cover: Option<[f32; 4]>,
-    pub meter: Option<[f32; 4]>,
+    pub layers: Vec<Visual>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,8 +52,21 @@ fn parts(v: &Value, n: usize) -> Vec<Part> {
         .take(n)
         .map(|p| Part {
             draw: ops(&p["draw"]).into_iter().take(32).collect(),
-            cover: rect(&p["cover"]),
-            meter: rect(&p["meter"]),
+            layers: if p.get("layers").is_some() {
+                Visual::list(&p["layers"], 4)
+            } else {
+                // Chrome v1 shorthand is normalized once at the protocol boundary.
+                let mut layers = Vec::new();
+                if let Some(q) = rect(&p["cover"]) {
+                    let mut l = Visual::native(Resource::Artwork, q);
+                    l.radius = q[2] / 4.;
+                    layers.push(l);
+                }
+                if let Some(q) = rect(&p["meter"]) {
+                    layers.push(Visual::native(Resource::Meter, q));
+                }
+                layers
+            },
         })
         .collect()
 }
