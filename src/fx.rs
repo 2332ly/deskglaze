@@ -342,6 +342,7 @@ pub fn on_buttons(h: HWND) -> bool {
     on_buttons_at(h, p)
 }
 pub fn on_buttons_at(h: HWND, p: POINT) -> bool {
+    if !enabled(MINIMIZE | CLOSE) { return false; }
     let Some(f) = frame(h) else { return false };
     let s = unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
     let (x, y) = (p.x as f32, p.y as f32);
@@ -374,6 +375,12 @@ fn pressed(h: HWND) -> bool {
     unsafe {
         let _ = GetCursorPos(&mut p);
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 30, Some(&mut r));
+    }
+    let mask = ACTIONS.load(Ordering::Relaxed);
+    if mask & (MINIMIZE | CLOSE) != (MINIMIZE | CLOSE) {
+        let Some(f) = frame(h) else { return false };
+        let scale = unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
+        if !button_enabled(r as u32, (f.r - p.x as f32) / scale, mask) { return false; }
     }
     !matches!(r as u32, HTCAPTION | HTSYSMENU | HTMENU | HTMAXBUTTON | HTHELP | HTLEFT..=HTBORDER)
 }
@@ -440,13 +447,26 @@ pub fn visible_main(owner: isize) -> Option<isize> {
 // 所以分两步：窗口刚创建（或刚隐藏）、还没显示时，先关掉它的系统动画，并趁应用处理消息的空当提前藏好；
 // 没能提前藏的，露面的瞬间立刻藏。都没赶上就不做我们的动画，保证只出现一次。
 
+// 预藏窗口时就区分打开和还原，禁用的动作必须保持系统原状。
+const MINIMIZE: u32 = 1;
+const OPEN: u32 = 2;
+const CLOSE: u32 = 4;
+static ACTIONS: AtomicU32 = AtomicU32::new(MINIMIZE | OPEN | CLOSE);
+fn enabled(action: u32) -> bool { ACTIONS.load(Ordering::Relaxed) & action != 0 }
+fn action_mask(o: &crate::config::Opts) -> u32 {
+    (o.genie_min as u32 * MINIMIZE) | (o.genie_open as u32 * OPEN) | (o.genie_close as u32 * CLOSE)
+}
+pub fn configure(o: &crate::config::Opts) {
+    ACTIONS.store(action_mask(o), Ordering::Relaxed);
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 static HUSH: AtomicU64 = AtomicU64::new(0);
 static EYE: AtomicIsize = AtomicIsize::new(0);
 /// 已藏住、还没开始动画的窗口：(窗口, 时间, 是否实际施加过 fade)
 static HELD: Mutex<Vec<(isize, Instant, bool)>> = Mutex::new(Vec::new());
-/// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好或遮罩, 是否实际施加过 fade)
-static PREP: Mutex<Vec<(isize, Instant, bool, bool)>> = Mutex::new(Vec::new());
+/// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好或遮罩, 是否实际施加过 fade, 对应 OPEN 或 MINIMIZE)
+static PREP: Mutex<Vec<(isize, Instant, bool, bool, u32)>> = Mutex::new(Vec::new());
 /// 这么久还没显示就不再等，恢复原样
 const WAIT: Duration = Duration::from_secs(4);
 const HOLD: Duration = Duration::from_millis(800);
@@ -967,6 +987,12 @@ pub fn eye(ui: HWND) {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if m.hwnd.0.is_null() && m.message == EYE_ON {
                 if hook[0].0.is_null() { hook = watch(); }
+                let disabled: Vec<_> = PREP.lock().unwrap().extract_if(.., |x| !enabled(x.4)).collect();
+                for (id, _, _, faded, _) in disabled {
+                    shield_down(id, false);
+                    plate_drop(id);
+                    release_or_defer(id, faded);
+                }
                 tune(GetForegroundWindow());
             } else if m.hwnd.0.is_null() && m.message == EYE_LOOK {
                 tune(GetForegroundWindow());
@@ -987,7 +1013,7 @@ pub fn eye(ui: HWND) {
                 plate_swap(None);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
                 let v = std::mem::take(&mut *PREP.lock().unwrap());
-                for (id, _, _, faded) in v { release_or_defer(id, faded); }
+                for (id, _, _, faded, _) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
                 // 只看一次时间：分两次看，刚好在中间到期的会既不保留也不恢复
@@ -1056,7 +1082,7 @@ fn exe_matches(proc_path: &str, want: &str) -> bool {
 /// 可能是应用主窗口的预备候选：排除不可调大小、置顶、工具窗口及无标题的内部隐藏辅助窗口（如 Chromium 的 Chrome_WidgetWin_0），
 /// 避免给不会显示出来的辅助窗口误挂 DeskGlaze.Shield 遮住真实主窗口。
 unsafe fn prep_candidate(h: HWND) -> bool {
-    can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool())
+    enabled(if IsIconic(h).as_bool() { MINIMIZE } else { OPEN }) && can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool())
         && maybe_main(h)
         && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0)
         && !menuish(h)
@@ -1120,6 +1146,8 @@ fn prep_pid(pid: u32) -> bool {
     let mut touched = false;
     for id in targets {
         let h = hw(id);
+        let action = if unsafe { IsIconic(h) }.as_bool() { MINIMIZE } else { OPEN };
+        if !enabled(action) { continue; }
         let already_faded = PREP.lock().unwrap().iter().find(|x| x.0 == id).is_some_and(|x| x.3);
         // 有画面在飞时拍背景遮罩会把它们拍进去：藏得住的窗口就只藏、不铺遮罩
         let shielded = if lead == Some(id) && needs_shield(h) && (FLYING.load(Ordering::Relaxed) == 0 || stripper(h) || layered(h)) { shield_up(id) } else { false };
@@ -1136,8 +1164,8 @@ fn prep_pid(pid: u32) -> bool {
         if ok {
             let mut v = PREP.lock().unwrap();
             match v.iter_mut().find(|x| x.0 == id) {
-                Some(x) => { x.1 = Instant::now(); x.2 = true; x.3 = faded; }
-                None => v.push((id, Instant::now(), true, faded)),
+                Some(x) => { x.1 = Instant::now(); x.2 = true; x.3 = faded; x.4 = action; }
+                None => v.push((id, Instant::now(), true, faded, action)),
             }
             touched = true;
         }
@@ -1155,7 +1183,7 @@ fn early() -> bool {
     // 没等到「销毁了」的通知就消失的窗口不再留着
     let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
     let mut left = false;
-    for (id, t, done, _faded) in v {
+    for (id, t, done, _faded, _) in v {
         let h = hw(id);
         let iconic = unsafe { IsIconic(h) }.as_bool();
         // 已经藏好的一直留到它露面：收在托盘里的应用（ChatGPT、飞书）隔多久再打开都接得住。
@@ -1230,14 +1258,15 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
             if calmed(h) { CALMED.lock().unwrap().0.retain(|x| x.0 != id); calm(h, false); }
         }
         // 刚创建或刚隐藏。已经在显示的来不及了
-        if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
+        let action = if IsIconic(h).as_bool() { MINIMIZE } else { OPEN };
+        if enabled(action) && ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
             if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
             if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
             let done = faded || shield_active(id);
             let mut v = PREP.lock().unwrap();
             v.retain(|x| x.0 != id);
-            v.push((id, Instant::now(), done, faded));
+            v.push((id, Instant::now(), done, faded, action));
             tick();
             // 处理的空当里它已经显示了：系统动画可能已开始
             if shown(h) && ev == EVENT_OBJECT_CREATE { v.retain(|x| x.0 != id); drop(v); quiet(h, false); }
@@ -1252,7 +1281,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         let t = Instant::now();
         while IsIconic(h).as_bool() && t.elapsed() < Duration::from_millis(60) { std::thread::sleep(Duration::from_millis(1)); }
     }
-    let Some((since, done, faded)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3) }) }) else { return };
+    let Some((since, done, faded, action)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3, x.4) }) }) else { return };
     // 遮了很久才揭开：多半是从别的虚拟桌面切回来，不是刚打开
     if ev == EVENT_OBJECT_UNCLOAKED && since.elapsed() > WAIT {
         shield_down(id, false);
@@ -1260,7 +1289,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         return;
     }
     let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
-    let held = hold(h, at, done, faded, fresh);
+    let held = enabled(action) && hold(h, at, done, faded, fresh);
     plate_drop(id);
     if held { return; }
     shield_down(id, false);
@@ -1284,7 +1313,11 @@ fn listen(on: bool) {
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { EARS.store(on, Ordering::Relaxed); }
 }
 /// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是这类窗口时听
-fn tune(h: HWND) { keys(ARMED.load(Ordering::Relaxed)); listen(ARMED.load(Ordering::Relaxed) && !h.0.is_null() && framed(h)); }
+fn tune(h: HWND) {
+    let armed = ARMED.load(Ordering::Relaxed);
+    keys(armed && enabled(CLOSE));
+    listen(armed && enabled(MINIMIZE | CLOSE) && !h.0.is_null() && framed(h));
+}
 /// 刚用 Alt+F4 关的窗口
 static KEYED: AtomicIsize = AtomicIsize::new(0);
 /// 开始 / 停止听键盘，只为认出 Alt+F4；只在眼线程上调用。同样是原始输入，不会拖慢打字，别的键看都不看
@@ -1299,7 +1332,7 @@ fn keys(on: bool) {
 }
 /// 按下 Alt：前台窗口可能马上被 Alt+F4 关掉，也可能要切换窗口，先预热。接着按下 F4：等它消失
 unsafe fn typed(key: u16) {
-    if !ARMED.load(Ordering::Relaxed) || !matches!(VIRTUAL_KEY(key), VK_MENU | VK_F4) { return; }
+    if !enabled(CLOSE) || !ARMED.load(Ordering::Relaxed) || !matches!(VIRTUAL_KEY(key), VK_MENU | VK_F4) { return; }
     if key == VK_F4.0 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 { return; }
     let h = GetForegroundWindow();
     if h.0.is_null() || crate::taskbar::pid_of(h) == std::process::id() || !main_like(h) { return; }
@@ -1382,7 +1415,7 @@ pub fn tend(wins: &[isize]) {
 /// 这样刚打开、刚还原就按 Win+D 或 Win+↓，收起时也是神奇效果
 fn adopt(h: HWND) {
     let id = h.0 as isize;
-    if !ARMED.load(Ordering::Relaxed) || !there(h) || loose(id) { return; }
+    if !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) || !there(h) || loose(id) { return; }
     let mut c = CALMED.lock().unwrap();
     if c.0.iter().any(|x| x.0 == id) { return; }
     if let Some(b) = frame(h) { if calm(h, true) { c.0.push((id, b)); } }
@@ -1408,13 +1441,14 @@ fn restorable(h: HWND) -> bool {
 }
 /// 记下刚最小化的窗口，由眼线程趁应用有空时藏好。wait：系统的收起动画正在播，等它播完
 fn stow(h: HWND, wait: bool) {
+    if !enabled(MINIMIZE) { return; }
     let id = h.0 as isize;
     if !restorable(h) || layered(h) || stripper(h) || DULL.lock().unwrap().contains(&id) || crate::compat::native(h) { return; }
     {
         let mut v = PREP.lock().unwrap();
         if v.iter().any(|x| x.0 == id) { return; }
         if !quiet(h, true) { return; }
-        v.push((id, Instant::now() + Duration::from_millis(if wait { 350 } else { 0 }), false, false));
+        v.push((id, Instant::now() + Duration::from_millis(if wait { 350 } else { 0 }), false, false, MINIMIZE));
     }
     let t = EYE_TID.load(Ordering::Relaxed);
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_TICK, WPARAM(0), LPARAM(0)); } }
@@ -1433,13 +1467,21 @@ pub fn loosen(h: HWND) {
         let (x, y) = (p.x as f32, p.y as f32);
         if x < f.l || x > f.r || y < f.t - 8.0 * s || y > f.t + 48.0 * s { return; }
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut r));
-        if keeps(r as u32, (f.r - x) / s) { return; }
+        if button_enabled(r as u32, (f.r - x) / s, ACTIONS.load(Ordering::Relaxed)) { return; }
     }
     release(h);
 }
 /// 按的是最小化、关闭按钮。自绘标题栏多半答「客户区」，看离右边多远：右边第二个是最大化
-fn keeps(hit: u32, right: f32) -> bool {
-    match hit { HTMINBUTTON | HTCLOSE => true, HTMAXBUTTON | HTCAPTION => false, _ => right < 46.0 || right > 92.0 && right < 150.0 }
+fn button_enabled(hit: u32, right: f32, mask: u32) -> bool {
+    let action = match hit {
+        HTMINBUTTON => MINIMIZE,
+        HTCLOSE => CLOSE,
+        HTMAXBUTTON | HTCAPTION => 0,
+        _ if right < 46.0 => CLOSE,
+        _ if right > 92.0 && right < 150.0 => MINIMIZE,
+        _ => 0,
+    };
+    mask & action != 0
 }
 fn release(h: HWND) {
     let id = h.0 as isize;
@@ -1535,7 +1577,7 @@ fn exact(b: Box4, (w, h): (i32, i32)) -> Box4 {
 }
 /// 窗口开始最小化
 unsafe extern "system" fn shrunk(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj != 0 || h.0.is_null() || !ARMED.load(Ordering::Relaxed) { return; }
+    if obj != 0 || h.0.is_null() || !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) { return; }
     // 没预先关掉系统过渡的，系统的收起动画正在播
     let (mine, calm) = (claimed(h), calmed(h));
     stow(h, !calm);
@@ -3642,6 +3684,8 @@ impl Fx {
         let minimized = unsafe { IsIconic(h) }.as_bool();
         // 最小化的：认领留给「开始最小化」的通知来用掉；关闭、隐藏的没有那条通知，现在就放开
         unclaim.0 = !minimized;
+        // 自绘标题栏可能只报告客户区，以窗口最终状态为准。
+        if press && !enabled(if minimized { MINIMIZE } else { CLOSE }) { return Ok(()); }
         // 最小化时收起着的 Dock 会探出来接，关闭时落到屏幕边缘
         let s = if minimized { peek(h.0 as isize); s } else { s.sunk() };
         let mut f = Flight::new(h, cap, b, s, rad, false);
@@ -4171,6 +4215,13 @@ mod tests {
     #[test]
     fn keeps_only_min_and_close() {
         // 系统标题栏照窗口的回答；自绘的答客户区，看位置
+        let keeps = |hit, right| button_enabled(hit, right, MINIMIZE | CLOSE);
+        let opts = crate::config::Opts { genie_close: false, genie_open: false, genie_tray: false, ..Default::default() };
+        let mask = action_mask(&opts);
+        assert_eq!(mask, MINIMIZE);
+        assert!(button_enabled(HTMINBUTTON, 20.0, mask) && !button_enabled(HTCLOSE, 120.0, mask));
+        assert!(button_enabled(HTCLIENT, 120.0, mask) && !button_enabled(HTCLIENT, 20.0, mask));
+        assert!(button_enabled(HTCLIENT, 20.0, CLOSE) && !button_enabled(HTCLIENT, 120.0, CLOSE));
         assert!(keeps(HTMINBUTTON, 60.0) && keeps(HTCLOSE, 60.0) && !keeps(HTMAXBUTTON, 20.0) && !keeps(HTCAPTION, 120.0));
         assert_eq!([20.0, 70.0, 120.0, 400.0].map(|x| keeps(HTCLIENT, x)), [true, false, true, false]);
     }
