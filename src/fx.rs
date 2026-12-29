@@ -1,7 +1,7 @@
 //! 窗口动画：神奇效果（打开、关闭、最小化、还原）与拖动晃动。
 //! 不注入别的进程：用系统的窗口捕获取得画面，在鼠标穿透的覆盖层上做网格变形。
 //! 动画期间真窗口临时变透明并打上标记，任何异常退出后都由 rescue() 恢复。
-//! 独立线程；显卡资源只在需要时创建，空闲十几秒后释放，只留取窗口画面用的那一个捕获（见 Studio）。
+//! 独立线程；显卡资源只在需要时创建，闲置后缩小画布，保留取窗口画面用的那一个捕获（见 Studio）。
 use crate::config::log;
 use crate::tasks::{self, hw};
 use std::cell::Cell;
@@ -2300,6 +2300,8 @@ impl Gpu {
         self.show(Layer::Mid(norm))
     }
     fn hide(&self) -> Result<()> {
+        // 最后一张窗口纹理还绑在像素着色器上。解绑后，只有待保存的预览需要继续持有它。
+        unsafe { self.ctx.PSSetShaderResources(0, Some(&[None])); }
         let was_up = self.up.replace(false);
         let needs_clear = was_up || self.dirty.get();
         if !needs_clear { return Ok(()); }
@@ -2717,8 +2719,11 @@ pub mod probe {
 
 /// 正在飞的画面数。有画面在飞时别的线程不拍背景遮罩：会把飞到一半的画面拍进去
 static FLYING: AtomicUsize = AtomicUsize::new(0);
-/// 显卡资源空闲这么久才释放：留久一点，隔一会儿再点标题栏按钮时不必重建，赶得上手速
-const IDLE: Duration = Duration::from_secs(12);
+/// 有常驻捕获时只缩小画布，保留设备、捕获池和预热能力。
+/// 没有常驻捕获时需重建设备，沿用原有的等待时间。
+fn idle_limit(has_studio: bool) -> Duration {
+    Duration::from_secs(if has_studio { 3 } else { 12 })
+}
 /// 鼠标离开标题栏按钮后，预先取着的画面再留这么久
 const WARM: Duration = Duration::from_secs(2);
 /// 展开播完、真窗口恢复之后，画面至少再盖这么久，等它自己重画好。
@@ -2885,11 +2890,15 @@ fn run(rx: Receiver<Cmd>) {
                             Err(std::sync::mpsc::TryRecvError::Empty) => { unsafe { MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE); } pump(); None }
                             Err(_) => return,
                         }
-                    } else if f.gpu.is_some() {
+                    } else if let Some(g) = &f.gpu {
                         // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
                         match f.rx.recv_timeout(Duration::from_millis(if f.warm.is_some() { 15 } else { 40 })) {
                             Ok(c) => Some(c),
-                            Err(RecvTimeoutError::Timeout) => { pump(); if f.warm.is_none() && f.idle.elapsed() > IDLE { f.doze(); } None }
+                            Err(RecvTimeoutError::Timeout) => {
+                                pump();
+                                if f.warm.is_none() && f.idle.elapsed() > idle_limit(g.studio.is_some()) { f.doze(); }
+                                None
+                            }
                             Err(_) => return,
                         }
                     } else { match f.rx.recv() { Ok(c) => Some(c), Err(_) => return } }
@@ -3690,6 +3699,12 @@ mod tests {
             assert!(g.loose.get() && g.face.borrow().area == one);
             for _ in 0..3 { g.clear(); g.present().unwrap(); assert!(!g.loose.get()); }
         }
+    }
+    #[test]
+    fn canvas_outlasts_warm_capture() {
+        assert!(idle_limit(true) > WARM);
+        assert!(idle_limit(true) < idle_limit(false));
+        assert_eq!(idle_limit(false), Duration::from_secs(12));
     }
     #[test]
     fn sifts_repeats() {
