@@ -31,8 +31,10 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 ## Getting started
 
 1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
-2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable. By default, DeskGlaze hides the Windows taskbar and shows the top bar and Dock.
-3. Windows may ask to install the admin helper on first launch. This lets DeskGlaze control elevated windows. You can decline and enable it later under **Settings → System → General**.
+2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles, explore the desktop and review your choices before applying them. Admin Helper and notification access are optional. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+
+Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
 
 | Task | How |
 | --- | --- |

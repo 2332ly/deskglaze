@@ -372,7 +372,11 @@ impl Config {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
         crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
-        let mut c = match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() };
+        // 无法读取旧文件不等于初次使用，不能在启动时用新用户配置覆盖它。
+        let mut c = match s {
+            Ok(s) => Self::parse(&s),
+            Err(e) => Config { first_run: e.kind() == std::io::ErrorKind::NotFound, ..Default::default() },
+        };
         c.settle();
         c
     }
