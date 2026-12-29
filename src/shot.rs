@@ -1815,9 +1815,11 @@ pub fn run() {
                     let visible = a.plugins.island_frame().map_or(0, |f| f.body.iter().filter(|op| {
                         matches!(op, crate::canvas::Op::Text(_, _, _, text, _) if lines.iter().any(|(_, line)| !line.is_empty() && line == text))
                     }).count());
-                    (n.app.clone(), n.lyrics_pending, lines.len(), index, visible)
+                    let layer = a.plugins.island_frame().is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
+                    let word = n.word_progress().map(|(_, start, end, k)| (start, end, (100. * k).round() as u32));
+                    (n.app.clone(), n.lyrics_pending, lines.len(), index, visible, layer, word)
                 });
-                say(format!("歌词 (应用, 查询中, 行数, 当前行, 已绘制): {state:?}"));
+                say(format!("歌词 (应用, 查询中, 行数, 当前行, 静态行, 高亮层, 字进度): {state:?}"));
             }),
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
             // 点设置窗口的某处（逻辑坐标）：tap:580,165

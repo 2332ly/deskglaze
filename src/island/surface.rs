@@ -60,6 +60,7 @@ impl App {
                 let start=i.unwrap_or_default().saturating_sub(rows/2);
                 json!({"title":short(&n.title),"artist":short(&n.artist),"playing":n.playing,"seek":n.seek,"transport":n.controls,
                     "duration":n.dur,"position":n.position().floor(),"line":i.map(|j|j-start),
+                    "wordLine":rows>0 && n.word_progress().is_some(),
                     "lyricsPending":if rows>0 && !n.video { Some(n.lyrics_pending) } else { None },
                     "lyrics":lines.iter().skip(start).take(rows).map(|l|short(&l.1)).collect::<Vec<_>>()})
             }).unwrap_or_default(),

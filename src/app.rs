@@ -91,6 +91,7 @@ pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
 const T_TRAY_BLINK: usize = 48;
+pub const T_WORDS: usize = 50;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -2538,6 +2539,12 @@ impl App {
             Ev::Timer(T_SPARE) => self.icons.spare_drop(),
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
+            Ev::Timer(T_WORDS) => {
+                self.untimer(T_WORDS);
+                if !self.full && self.island.as_ref().is_some_and(|i| i.open && !i.moving() && !i.turning()) {
+                    self.island_draw();
+                }
+            }
             Ev::Timer(T_ANIM) => { self.island_update(); self.anim(); }
             Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.prefs_soon(); }
             Ev::Timer(T_LOAD) => {

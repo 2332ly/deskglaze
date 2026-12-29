@@ -1506,7 +1506,9 @@ impl App {
             let left = if shared { r.x } else { (w - i.full.0) / 2.0 };
             R::new(left, r.y - (1.0 - show) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
-        let cache = big && (i.moving() || i.go.active()) && !matches!(act,A::Plug(_));
+        let words = big && i.open && matches!(act, A::Music(_)) && provider.is_some_and(|p| p.may("media"))
+            && frame.is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
+        let cache = big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
         i.surf.draw(g, |g| {
@@ -1774,6 +1776,10 @@ impl App {
             let changed = i.eq.is_some() != eq.get().is_some();
             i.eq = eq.get();
             if changed { self.anim(); }
+        }
+        // 仅重画当前演唱行的进度，复用页面底图，不触发 JS、Dock 或顶栏刷新。
+        if words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false) {
+            self.timer(T_WORDS, 33);
         }
     }
     /// 黑底上的强调色：太暗时提亮

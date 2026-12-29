@@ -59,6 +59,7 @@ pub enum Resource {
     Canvas,
     Artwork,
     Meter,
+    Words,
     Notification(usize),
 }
 
@@ -90,6 +91,7 @@ impl Visual {
             None | Some(Some("canvas")) => Resource::Canvas,
             Some(Some("media.art")) => Resource::Artwork,
             Some(Some("media.meter")) => Resource::Meter,
+            Some(Some("media.words")) => Resource::Words,
             Some(Some(s)) => Resource::Notification(
                 s.strip_prefix("notification.")?
                     .parse::<usize>()

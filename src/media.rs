@@ -35,6 +35,7 @@ pub struct Now {
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
     pub lyrics_pending: bool,
+    words: soda::Words,
     /// 封面主色；播放器是否允许拖进度；播放器的应用标识
     pub tone: u32,
     pub seek: bool,
@@ -87,7 +88,7 @@ static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, Vec<(f64, String)>), Seek(f64), Stop }
+enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, soda::Sheet), Seek(f64), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -151,13 +152,21 @@ impl Now {
         let p = self.pos + if self.playing { self.at.map(|a| a.elapsed().as_secs_f64()).unwrap_or(0.0) } else { 0.0 };
         if self.dur > 0.0 { p.clamp(0.0, self.dur) } else { p.max(0.0) }
     }
+    pub fn word_progress(&self) -> Option<(&str, usize, usize, f32)> {
+        let pos = self.position();
+        let (lines, i) = self.lines_at(pos);
+        let i = i?;
+        let (start, end, ratio) = soda::progress(self.words.get(i)?, pos)?;
+        Some((&lines[i].1, start, end, ratio))
+    }
     pub fn name(&self) -> String { if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) } }
     /// 全部歌词和正在唱的是第几句
     pub fn lines(&self) -> (&[(f64, String)], Option<usize>) { self.lines_at(self.position()) }
-    pub fn lines_at(&self, p: f64) -> (&[(f64, String)], Option<usize>) { (&self.lyrics, self.lyrics.partition_point(|l| l.0 <= p + 0.15).checked_sub(1)) }
+    fn lyric_time(&self, p: f64) -> f64 { if self.words.is_empty() { p + 0.15 } else { p } }
+    pub fn lines_at(&self, p: f64) -> (&[(f64, String)], Option<usize>) { (&self.lyrics, self.lyrics.partition_point(|l| l.0 <= self.lyric_time(p)).checked_sub(1)) }
     /// (当前这句歌词, 距离下一句的秒数)
     pub fn lyric(&self) -> (Option<&str>, Option<f64>) {
-        let p = self.position() + 0.15;
+        let p = self.lyric_time(self.position());
         let i = self.lyrics.partition_point(|l| l.0 <= p);
         (i.checked_sub(1).map(|i| self.lyrics[i].1.as_str()).filter(|s| !s.is_empty()), self.lyrics.get(i).map(|l| l.0 - p))
     }
@@ -196,6 +205,7 @@ fn has_cover(s: &Session) -> bool {
 }
 
 mod players;
+mod soda;
 pub use players::player_id;
 
 fn priority(playing: bool, current: bool, cover: bool, skip: bool) -> (bool, bool, bool, bool) {
@@ -364,7 +374,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             let _g = GEN_LOCK.lock().unwrap();
             if GEN.load(Relaxed) == gen {
                 if let Some(n) = NOW.lock().unwrap().as_mut() {
-                    n.lyrics = v;
+                    (n.lyrics, n.words) = v;
                     n.lyrics_pending = false;
                 }
             }
@@ -393,8 +403,10 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
 fn start_lyrics(n: &Now, key: &str, tx: &Sender<Msg>) -> bool {
     if n.title.is_empty() || !LYRICS.load(Relaxed) { return false; }
     let (p, a, t, d, k, tx) = (n.app.clone(), n.artist.clone(), n.title.clone(), n.dur, key.to_owned(), tx.clone());
-    std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-        let v = lyrics(&p, &a, &t, d);
+    std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || {
+        let v = if player_id(&p) == "sodamusic" {
+            soda::lookup(&a, &t, d)
+        } else { None }.unwrap_or_else(|| (lyrics(&p, &a, &t, d), Default::default()));
         let _ = tx.send(Msg::Lyric(k, v));
     }).is_ok()
 }
@@ -489,7 +501,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
             if !n.title.is_empty() { n.plain = false; }
             let key = format!("{}\n{}\n{}", n.app, n.artist, n.title);
             let fresh = key != *song;
-            if fresh { n.lyrics.clear(); }
+            if fresh { n.lyrics.clear(); n.words = Default::default(); }
             // 换歌了而播放器还没报新歌的位置（网易云从来不报）：从头算
             if fresh && !song.is_empty() {
                 n.old = (here > 3.0).then(|| (here, Instant::now()));
