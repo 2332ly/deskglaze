@@ -2910,6 +2910,8 @@ impl App {
                     self.mru.retain(|x| *x != h);
                 }
                 self.sync_dock();
+                // 设置窗口不走 close_pop，交换链释放后也要安排一次空闲整理。
+                self.timer(T_TRIM, 5000);
             }
             1 => { p.minimize(); self.dock.dirty = true; }
             _ => {

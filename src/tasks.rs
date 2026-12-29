@@ -2106,6 +2106,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskglaze_shot_privacy_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        struct Fixture<'a>(&'a std::path::Path, bool);
+        impl Drop for Fixture<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+                SHOTS_ON.store(self.1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _fixture = Fixture(&dir, prev);
         let cache = dir.join("deskglaze-shots.bin");
         let tmp = cache.with_extension("tmp");
 
@@ -2208,8 +2216,6 @@ mod tests {
         assert!(!cache.exists());
 
         unsafe { let _ = DestroyWindow(hwnd); }
-        let _ = std::fs::remove_dir_all(&dir);
-        SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 假的抓帧：gate 里的窗口一直卡着，直到从里面拿掉

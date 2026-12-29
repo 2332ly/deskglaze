@@ -310,15 +310,36 @@ pub fn dir() -> PathBuf {
     }).clone()
 }
 
+const LOG_BYTES: u64 = 256 * 1024;
+
 pub fn log(s: &str) {
+    // 测试里的模拟更新、回滚等消息交给测试框架捕获，避免混入安装版的故障记录。
+    if cfg!(test) { eprintln!("{s}"); return; }
+    // 同一进程的多个工作线程不能同时判断轮转、改名和追加。
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = append_log(&dir(), s);
+}
+
+fn append_log(home: &std::path::Path, s: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let p = dir().join("log.txt");
-    // 写满了留一份旧的，反馈问题时两份都看
-    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::rename(&p, dir().join("log.old.txt")); }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let mut line = format!("{:02}-{:02} {:02}:{:02}:{:02} ", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let room = LOG_BYTES as usize - line.len() - 1;
+    if s.len() > room {
+        line.push_str(&s[..s.floor_char_boundary(room - "…".len())]);
+        line.push('…');
+    } else { line.push_str(s); }
+    line.push('\n');
+    let p = home.join("log.txt");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
+    // 旧日志被占用时跳过本次写入，下次再试，避免轮转失败后无限追加。
+    if f.metadata()?.len() > LOG_BYTES - line.len() as u64 {
+        drop(f);
+        std::fs::rename(&p, home.join("log.old.txt"))?;
+        f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
     }
+    f.write_all(line.as_bytes())
 }
 
 
@@ -789,6 +810,26 @@ mod tests {
         let saved = Config::parse(&c.text());
         assert!(!saved.game_mode);
         assert_eq!(saved.slot_screen, c.slot_screen);
+    }
+    #[test]
+    fn log_rotation_limits_utf8_and_retries_after_failure() {
+        let d = std::env::temp_dir().join(format!("deskglaze-log-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (now, old) = (d.join("log.txt"), d.join("log.old.txt"));
+        append_log(&d, &"中".repeat(LOG_BYTES as usize)).unwrap();
+        let before = std::fs::read_to_string(&now).unwrap();
+        assert!(before.len() <= LOG_BYTES as usize && before.ends_with("…\n"));
+        std::fs::create_dir(&old).unwrap();
+        assert!(append_log(&d, "blocked").is_err());
+        assert_eq!(std::fs::read_to_string(&now).unwrap(), before);
+        std::fs::remove_dir(&old).unwrap();
+        append_log(&d, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before);
+        assert!(std::fs::read_to_string(&now).unwrap().ends_with("next\n"));
+        append_log(&d, &"x".repeat(LOG_BYTES as usize)).unwrap();
+        assert_eq!(std::fs::metadata(&now).unwrap().len(), LOG_BYTES);
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("next\n"));
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn alt_tab_defaults() {

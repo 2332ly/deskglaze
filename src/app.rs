@@ -428,6 +428,8 @@ impl Icons {
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
         let (t0, mut all) = (Instant::now(), std::mem::take(&mut *LOADED.lock().unwrap()).into_iter());
         while let Some((k, p)) = all.next() {
+            // 预热只需要 FRESH，已关面板的请求也不必再上传到显卡。
+            if !self.map.borrow().contains_key(&k) { continue; }
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
@@ -466,7 +468,11 @@ impl Icons {
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
     /// 应用面板的图标由 apps_close 释放
-    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k)); }
+    pub fn retain(&self, f: impl Fn(&str) -> bool) {
+        let mut map = self.map.borrow_mut();
+        map.retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k));
+        self.drawn.borrow_mut().retain(|k, _| map.contains_key(k));
+    }
 }
 
 pub struct App {
