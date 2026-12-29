@@ -1198,6 +1198,7 @@ impl App {
             t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
+            ":taskmgr" => tasks::launch(self.cfg.task_manager_target(), ""),
             ":autohide" => self.flip("autohide"),
             ":notes" => self.open_notes(),
             ":calendar" => self.open_by_code(2),
@@ -3021,7 +3022,18 @@ impl App {
             }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
-                for (k, f) in v { if k == crate::backup::LOADED { self.reload(); self.draw_prefs(); } else if k == crate::backup::DONE { self.draw_prefs(); } else if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
+                for (k, f) in v {
+                    if k == crate::helper::MANAGER {
+                        if crate::config::task_manager_path(&f) {
+                            self.cfg.task_manager = f;
+                            self.save_cfg();
+                            self.draw_prefs();
+                        }
+                    } else if k == crate::backup::LOADED { self.reload(); self.draw_prefs(); }
+                    else if k == crate::backup::DONE { self.draw_prefs(); }
+                    else if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); }
+                    else { self.set_icon(&k, f); }
+                }
             }
             _ => {}
         }
