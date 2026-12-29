@@ -11,13 +11,13 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, ImeMode, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 impl Hit {
     /// 告诉插件这一块是什么；空着的地方不说
     pub fn kind(&self) -> Option<&'static str> {
         Some(match self {
-            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::Ime => "ime",
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::Ime | Hit::ImeMode => "ime",
             Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
         })
     }
@@ -214,6 +214,17 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
+
+/// 输入法图标（或名称）归系统输入指示器，旁边的模式按钮归输入法。普通键盘只有语言缩写。
+fn ime_pieces(mode: &str, name: &str, icon: Option<f32>, bold: bool, width: impl Fn(&str) -> f32) -> Vec<Piece> {
+    let label = |s: &str, hit, pad| Piece { w: width(s).max(14.0) + pad, hit, d: D::Text(s.to_owned(), bold, Al::C) };
+    let brand = match icon {
+        Some(n) => Piece { w: n + 11.0, hit: Hit::Ime, d: D::Ime },
+        None if !name.is_empty() => label(name, Hit::Ime, 11.0),
+        None => return vec![label(mode, Hit::Ime, 16.0)],
+    };
+    vec![brand, label(mode, Hit::ImeMode, 10.0)]
+}
 enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
 
 /// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
@@ -292,12 +303,7 @@ impl App {
         let n = ((self.cfg.bar_icon + 1.0) * self.scale).round() as i32;
         (!f.is_empty()).then(|| (format!("{}{n}:{f}", crate::app::TIP), n))
     }
-    /// 画不出图标时的文字：前面加上输入法的名字，否则几个中文输入法都只有一个「中」。图标还在读的时候先不加，免得闪一下
-    fn ime_text(&self) -> String {
-        let st = &self.st;
-        if st.ime_name.is_empty() || self.ime_key().is_some_and(|(k, _)| !self.icons.missing(&k)) { return st.ime.clone(); }
-        format!("{} {}", st.ime_name, st.ime)
-    }
+
     fn pieces(&self, m: &str, tray: &[tray::Icon]) -> Vec<Piece> {
         let (g, st, c) = (&self.g, &self.st, &self.cfg);
         let f = c.bar_font;
@@ -342,8 +348,12 @@ impl App {
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
             // 几个中文输入法都显示「中」，靠图标区分
-            "ime" if !st.ime.is_empty() && self.ime_icon().is_some() => vec![Piece { w: c.bar_icon + 1.0 + 5.0 + g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Ime }],
-            "ime" if !st.ime.is_empty() => { let s = self.ime_text(); vec![Piece { w: g.width(&s, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(s, c.bar_bold, Al::C) }] }
+            "ime" if !st.ime.is_empty() => {
+                let icon = self.ime_icon().map(|_| c.bar_icon + 1.0);
+                // 还在读图标时先不画名字，避免闪烁。
+                let loading = icon.is_none() && self.ime_key().is_some_and(|(k, _)| !self.icons.missing(&k));
+                ime_pieces(&st.ime, if loading { "" } else { &st.ime_name }, icon, c.bar_bold, |s| g.width(s, f, c.bar_bold))
+            }
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
@@ -699,8 +709,7 @@ impl App {
                         }
                         D::Ime => {
                             let n = c.bar_icon + 1.0;
-                            if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + 8.0, mid - n / 2.0, n, n), 1.0); }
-                            g.text(&st.ime, R::new(x + 8.0 + n + 5.0, y, p.w - n - 21.0, bh), f, c.bar_bold, Al::C, fg);
+                            if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
@@ -922,8 +931,8 @@ impl App {
     pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
 
     pub fn ime_fallback(&mut self) {
-        let r = self.bar.rect(&Hit::Ime);
-        if r.w > 0.0 { self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)); }
+        let r = self.bar.rect(&Hit::ImeMode);
+        if r.w > 0.0 { self.open(Kind::Menu(ime_unavailable_menu()), At::Mid(r.x + r.w / 2.0)); }
     }
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
@@ -982,14 +991,15 @@ impl App {
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
-            Hit::Ime if btn == 1 => {
+            Hit::Ime if btn == 1 => self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)),
+            Hit::ImeMode if btn == 1 => {
                 self.close_pop();
                 let b = &self.bar.surf;
                 let px = |n: f32| (n * b.scale).round() as i32;
                 let area = RECT { left: b.x + px(r.x), top: b.y + px(r.y), right: b.x + px(r.x + r.w), bottom: b.y + px(r.y + r.h) };
-                sys::ime_context(b.hwnd.0 as isize, unsafe { GetForegroundWindow() }.0 as isize, POINT { x: b.x + x, y: b.y + y }, area);
+                sys::ime_context(b.hwnd.0 as isize, unsafe { GetForegroundWindow() }.0 as isize, self.st.tip, POINT { x: b.x + x, y: b.y + y }, area);
             }
-            Hit::Ime => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
+            Hit::Ime | Hit::ImeMode => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
             Hit::Desk => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_TAB]); }
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
@@ -1441,6 +1451,17 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ime_separate_targets() {
+        let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);
+        for pair in [pieces("中", "微信", Some(17.0)), pieces("英", "微信", None)] {
+            assert_eq!(pair.iter().map(|p| &p.hit).collect::<Vec<_>>(), [&Hit::Ime, &Hit::ImeMode]);
+            assert!(pair.iter().all(|p| p.hit.kind() == Some("ime")));
+        }
+        let keyboard = pieces("ENG", "", None);
+        assert_eq!(keyboard.len(), 1);
+        assert_eq!(keyboard[0].hit, Hit::Ime);
+    }
     #[test]
     fn one_dot_per_window() {
         use super::spread;

@@ -558,6 +558,9 @@ pub fn edit_menu() -> Vec<Mi> {
 }
 
 fn l(t: &str) -> Act { Act::Launch(t.into(), String::new()) }
+pub fn ime_unavailable_menu() -> Vec<Mi> {
+    vec![Mi { kind: 3, on: false, ..mi(t!("ime.unavailable"), Act::None) }, mi(t!("ime.switch"), Act::Keys(vec![VK_LWIN, VK_SPACE]))]
+}
 pub fn ime_menu() -> Vec<Mi> {
     vec![mi(t!("ime.languages"), l("ms-settings:regionlanguage")), mi(t!("ime.keyboard"), l("ms-settings:typing"))]
 }
@@ -4046,7 +4049,13 @@ fn _i(_: Instant) {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ime_fallback_has_settings() {
+    fn ime_unavailable_offers_switch() {
+        let menu = super::ime_unavailable_menu();
+        assert!(!menu[0].on);
+        assert!(menu.iter().any(|entry| entry.on && matches!(&entry.act, super::Act::Keys(keys) if keys == &[super::VK_LWIN, super::VK_SPACE])));
+    }
+    #[test]
+    fn ime_system_has_settings() {
         let menu = super::ime_menu();
         for target in ["ms-settings:regionlanguage", "ms-settings:typing"] {
             assert!(menu.iter().any(|entry| entry.on && matches!(&entry.act, super::Act::Launch(uri, _) if uri == target)));

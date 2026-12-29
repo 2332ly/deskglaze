@@ -15,7 +15,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
+use windows::Win32::UI::TextServices::{ITfLangBarItemMgr, ITfLangBarItemButton, CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -484,21 +484,62 @@ pub fn media_cmd(c: u8) {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
 
-/// TSF 的输入模式按钮属于前台线程。第三方输入法可能同步弹出菜单，避免阻塞界面。
-pub fn ime_context(bar: isize, fg: isize, pt: POINT, area: RECT) {
-    use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, ITfLangBarItemButton, GUID_LBI_INPUTMODE, TF_LBI_CLK_RIGHT};
-    let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
-    let tid = unsafe { GetWindowThreadProcessId(HWND(fg as _), None) };
-    if tid == 0 { return fallback(); }
-    if std::thread::Builder::new().spawn(move || unsafe {
-        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
-        let shown = (|| {
+fn active_tip() -> Option<Tip> {
+    unsafe {
+        let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut p = TF_INPUTPROCESSORPROFILE::default();
+        m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
+        let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+        Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
+    }
+}
+
+fn ime_button(items: &ITfLangBarItemMgr, tip: Tip) -> Option<ITfLangBarItemButton> {
+    use windows::Win32::UI::TextServices::{GUID_LBI_INPUTMODE, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON};
+    unsafe {
+        let item = items.GetItem(&GUID_LBI_INPUTMODE).ok()?;
+        let mut info = TF_LANGBARITEMINFO::default();
+        item.GetInfo(&mut info).ok()?;
+        if info.clsidService != tip.clsid || info.dwStyle & TF_LBI_STYLE_BTN_BUTTON == 0 { return None; }
+        item.cast().ok()
+    }
+}
+
+/// 部分前台程序不允许跨线程取语言栏（E_FAIL）。用本线程的 TSF 服务时必须核对方案，
+/// 避免按窗口使用不同输入法时打开别的输入法。回调结束后再停用本线程的服务。
+fn with_ime_button(tid: u32, tip: Tip, click: impl FnOnce(&ITfLangBarItemButton) -> Option<()>) -> Option<()> {
+    use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, CLSID_TF_ThreadMgr, ITfThreadMgr};
+    unsafe {
+        let remote = (|| {
             let mgr: ITfLangBarMgr = CoCreateInstance(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()?;
             let (mut items, mut actual) = (None, 0);
             mgr.GetThreadLangBarItemMgr(tid, &mut items, &mut actual).ok()?;
-            let button: ITfLangBarItemButton = items?.GetItem(&GUID_LBI_INPUTMODE).ok()?.cast().ok()?;
-            button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
+            ime_button(&items?, tip)
         })();
+        if let Some(button) = remote { return click(&button); }
+        let tm: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+        tm.Activate().ok()?;
+        let result = (|| {
+            if active_tip()? != tip { return None; }
+            let items = tm.cast::<ITfLangBarItemMgr>().ok()?;
+            click(&ime_button(&items, tip)?)
+        })();
+        let _ = tm.Deactivate();
+        result
+    }
+}
+
+/// 第三方输入法可能同步弹出菜单，避免阻塞界面。
+pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: RECT) {
+    use windows::Win32::UI::TextServices::TF_LBI_CLK_RIGHT;
+    let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
+    let Some(tip) = tip.filter(|t| t.clsid != GUID::zeroed()) else { return fallback() };
+    if std::thread::Builder::new().spawn(move || unsafe {
+        let fg = HWND(fg as _);
+        if fg.0.is_null() || !tip_fits(&tip, fg) { return fallback(); }
+        let tid = GetWindowThreadProcessId(focus_of(fg), None);
+        if tid == 0 || CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
+        let shown = with_ime_button(tid, tip, |button| button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok());
         CoUninitialize();
         if shown.is_none() { fallback(); }
     }).is_err() { fallback(); }
@@ -513,13 +554,7 @@ pub fn tip() -> Option<Tip> {
     if unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut own as *mut _ as _), Default::default()) }.is_ok() && own.as_bool() { return None; }
     std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        let r = (|| {
-            let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
-            let mut p = TF_INPUTPROCESSORPROFILE::default();
-            m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
-            let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
-            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
-        })();
+        let r = active_tip();
         CoUninitialize();
         r
     }).ok()?.join().ok()?
@@ -794,6 +829,18 @@ mod tests {
 #[cfg(test)]
 mod tip_tests {
     use super::*;
+    #[test]
+    #[ignore = "需要当前桌面已启用支持模式按钮的 TSF 输入法，只查询按钮，不触发点击"]
+    fn ime_active_mode_button() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            let tip = active_tip().expect("active input profile");
+            let tid = GetWindowThreadProcessId(focus_of(GetForegroundWindow()), None);
+            let found = with_ime_button(tid, tip, |_| Some(()));
+            CoUninitialize();
+            assert!(found.is_some(), "no matching mode button for {tip:?}");
+        }
+    }
     #[test]
     fn ime_names_are_short() {
         for (a, b) in [("搜狗拼音输入法", "搜狗拼音"), ("微信输入法", "微信"), ("中文(简体) - 极品五笔输入法 2019", "极品五笔"), ("Microsoft Pinyin", "Pinyin"), ("微软拼音", "微软拼音"), ("Microsoft IME", "Microsoft"), ("输入法", "输入法"), ("", "")] {
