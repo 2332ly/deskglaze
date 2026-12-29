@@ -235,6 +235,7 @@ impl Gfx {
     unsafe fn backend(d2d: &ID2D1Factory, mode: u8) -> Result<(ID2D1RenderTarget, Option<ID2D1DCRenderTarget>, Option<Gpu>, u8)> {
         // 自检和排查问题时用环境变量指定
         let mode = match std::env::var("DESKGLAZE_RENDER").as_deref() { Ok("gpu") => RENDER_GPU, Ok("warp") => RENDER_CPU, Ok("soft") => RENDER_OLD, _ => mode };
+        let mode = if crate::taskbar::safe_graphics() { mode.max(RENDER_CPU) } else { mode };
         for k in [RENDER_GPU, RENDER_CPU] {
             if mode > k { continue; }
             match Gpu::new(d2d, k == RENDER_CPU) {

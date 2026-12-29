@@ -3029,6 +3029,7 @@ impl App {
 
     /// 全屏、省电、系统里关了动画时都不做窗口动画
     pub fn fx_ok(&self) -> bool {
+        if taskbar::safe_graphics() { return false; }
         let mut on = windows::core::BOOL(1);
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()
