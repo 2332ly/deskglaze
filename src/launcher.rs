@@ -720,9 +720,16 @@ impl Cache {
     fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
+    #[cfg(test)]
     fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(tile, items, old, fresh, CACHE_MAX) }
-    /// 放不下的图标不写：写超了下次整份都不能用
+    #[cfg(test)]
     fn pack_in(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        Self::write_to(&mut b, tile, items, old, fresh, max).unwrap();
+        b
+    }
+    /// 图标直接从新旧缓存写出，不在内存里再拼整份文件。超出上限的整项跳过。
+    fn write_to(mut out: impl std::io::Write, tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> std::io::Result<()> {
         let mut o = MAGIC.to_vec();
         o.push(tile as u8);
         o.extend((items.len() as u32).to_le_bytes());
@@ -734,16 +741,24 @@ impl Cache {
             None => old.and_then(|c| c.get(&i.target)).map(|(n, p)| (&i.target[..], n, p)),
         }).scan(o.len() + 4, |at, x| { *at += 8 + x.0.len() + x.2.len(); (*at <= max).then_some(x) }).collect();
         o.extend((v.len() as u32).to_le_bytes());
-        for (k, n, p) in v { put(&mut o, k.as_bytes()); o.extend(n.to_le_bytes()); o.extend(p); }
-        o
+        out.write_all(&o)?;
+        for (k, n, p) in v {
+            out.write_all(&(k.len() as u32).to_le_bytes())?;
+            out.write_all(k.as_bytes())?;
+            out.write_all(&n.to_le_bytes())?;
+            out.write_all(p)?;
+        }
+        out.flush()
     }
     /// 在后台线程写盘
     pub fn save(tile: bool, items: Vec<Item>, old: Option<Cache>, fresh: Vec<(String, Option<Pixels>)>) {
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             let _g = SAVING.lock();
-            let b = Self::pack(tile, &items, old.as_ref(), &fresh.into_iter().collect());
             let tmp = dir().join("apps.tmp");
-            if std::fs::write(&tmp, b).is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
+            let result = std::fs::File::create(&tmp).and_then(|f| {
+                Self::write_to(std::io::BufWriter::new(f), tile, &items, old.as_ref(), &fresh.into_iter().collect(), CACHE_MAX)
+            });
+            if result.is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
         });
     }
 }
@@ -2334,6 +2349,10 @@ mod tests {
         let v = vec![it("微信", "wx", "", ""), it("无图标", "none", "", ""), it("新装", "new", "", "")];
         let fresh = HashMap::from([(v[0].target.clone(), Some((2u32, vec![7u8; 16]))), (v[1].target.clone(), None)]);
         let b = Cache::pack(true, &v, None, &fresh);
+        // 像素没有写完时，临时文件不能替换原缓存。
+        let mut short = vec![0; b.len() - 1];
+        assert_eq!(Cache::write_to(&mut short[..], true, &v, None, &fresh, CACHE_MAX).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(short, &b[..b.len() - 1]);
         let (w, c) = Cache::parse(b.clone(), true).unwrap();
         assert_eq!(w, v);
         assert_eq!(c.get(&v[0].target), Some((2, &[7u8; 16][..])));

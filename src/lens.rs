@@ -337,7 +337,9 @@ const CELL: u32 = 4;
 // 整屏帧只供变化检测。把各片区的复制一次排完就归还，取景和提交都不占用捕获池。
 const CAPTURE_BUFFERS: i32 = 1;
 
-struct Screen { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, small: ID3D11Texture2D, w: u32, h: u32, last: Vec<u8>, diff: Vec<bool>, pitch: usize }
+// 取到的背景只在 GPU 上采样。仅监测变化的片区需要额外的读回纹理。
+struct Surface { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, w: u32, h: u32 }
+struct Screen { surface: Surface, small: ID3D11Texture2D, last: Vec<u8>, diff: Vec<bool>, pitch: usize }
 struct Cap { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, size: SizeInt32 }
 impl Drop for Cap { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
 /// 取到的一帧，用完就还给捕获池，中途出错也还。从它取出的纹理要先放手
@@ -376,33 +378,46 @@ fn compare(last: &mut Vec<u8>, diff: &mut Vec<bool>, now: &[u8], pitch: usize, c
     }
 }
 
-impl Screen {
-    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Screen> { Self::deep(dev, w, h, 6) }
-    fn deep(dev: &ID3D11Device, w: u32, h: u32, mips: u32) -> Result<Screen> {
+impl Surface {
+    fn new(dev: &ID3D11Device, w: u32, h: u32, mips: u32) -> Result<Surface> {
         let none = windows::core::Error::empty;
         unsafe {
             let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: mips, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
-            let (mut tex, mut srv, mut small) = (None, None, None);
+            let (mut tex, mut srv) = (None, None);
             dev.CreateTexture2D(&d, None, Some(&mut tex))?;
             let tex = tex.ok_or_else(none)?;
             dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-            dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: (w >> CELL).max(1), Height: (h >> CELL).max(1), MipLevels: 1, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..d }, None, Some(&mut small))?;
-            Ok(Screen { tex, srv: srv.ok_or_else(none)?, small: small.ok_or_else(none)?, w, h, last: vec![], diff: vec![], pitch: 0 })
+            Ok(Surface { tex, srv: srv.ok_or_else(none)?, w, h })
         }
+    }
+}
+
+impl Screen {
+    fn new(dev: &ID3D11Device, w: u32, h: u32, mips: u32) -> Result<Screen> {
+        let surface = Surface::new(dev, w, h, mips)?;
+        let mut small = None;
+        unsafe {
+            dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                Width: (w >> CELL).max(1), Height: (h >> CELL).max(1), MipLevels: 1, ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default()
+            }, None, Some(&mut small))?;
+        }
+        Ok(Screen { surface, small: small.ok_or_else(windows::core::Error::empty)?, last: vec![], diff: vec![], pitch: 0 })
     }
     /// 先排入 GPU 队列。不要在这里 Map，否则多块玻璃要逐个等回读。
     fn copy_region(&self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, (x, y): (u32, u32)) {
         unsafe {
-            ctx.CopySubresourceRegion(&self.tex, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: x, top: y, front: 0, right: x + self.w, bottom: y + self.h, back: 1 }));
-            ctx.GenerateMips(&self.srv);
-            ctx.CopySubresourceRegion(&self.small, 0, 0, 0, 0, &self.tex, CELL, None);
+            ctx.CopySubresourceRegion(&self.surface.tex, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: x, top: y, front: 0, right: x + self.surface.w, bottom: y + self.surface.h, back: 1 }));
+            ctx.GenerateMips(&self.surface.srv);
+            ctx.CopySubresourceRegion(&self.small, 0, 0, 0, 0, &self.surface.tex, CELL, None);
         }
     }
     fn changes(&mut self, ctx: &ID3D11DeviceContext) -> Result<&[bool]> {
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.small, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            let (cw, ch) = ((self.w >> CELL).max(1) as usize, (self.h >> CELL).max(1) as usize);
+            let (cw, ch) = ((self.surface.w >> CELL).max(1) as usize, (self.surface.h >> CELL).max(1) as usize);
             // 最后一行后面不一定有补齐的空位
             let pitch = m.RowPitch as usize;
             compare(&mut self.last, &mut self.diff, std::slice::from_raw_parts(m.pData as *const u8, pitch * (ch - 1) + cw * 4), pitch, cw, ch);
@@ -536,7 +551,7 @@ impl Drop for Finder {
 }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
-struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
+struct Seen { back: Surface, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
 
 fn seen_ready_for_first_frame(pending: bool, slot_epoch: u64, seen_epoch: u64, covers: bool) -> bool {
     !pending || (seen_epoch == slot_epoch && covers)
@@ -656,7 +671,7 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
                 if let Some(px) = crate::wall::picture(w, h) {
                     let mut t = None;
                     dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() }, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w as u32 * 4, SysMemSlicePitch: 0 }), Some(&mut t))?;
-                    let mut sc = Screen::new(dev, w as u32, h as u32)?;
+                    let mut sc = Screen::new(dev, w as u32, h as u32, 6)?;
                     sc.copy_region(&ctx, &t.ok_or_else(none)?, (0, 0));
                     e.diff = sc.changes(&ctx)?.to_vec();
                     e.pitch = sc.pitch;
@@ -693,8 +708,17 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
                     for q in mine() {
                         // 片区落在画面之外（正在切换分辨率）就先不看
                         let Some(v) = watch_of(q, (e.r.left, e.r.top), (cw, ch)).filter(|v| (v[2] << CELL) <= n.Width && (v[3] << CELL) <= n.Height) else { e.parts.remove(&q.id); continue };
-                        // 片区换了位置或大小：重建，这一帧整片都算变了（宁可多取一次景，不能漏）
-                        if e.parts.get(&q.id).is_none_or(|p| p.0 != v) { e.parts.insert(q.id, (v, Screen::deep(dev, ((v[2] - v[0]) << CELL) as u32, ((v[3] - v[1]) << CELL) as u32, CELL + 1)?)); }
+                        // 平移时仍沿用原纹理，清掉比较基准让这一帧整片算变了。
+                        let (w, h) = (((v[2] - v[0]) << CELL) as u32, ((v[3] - v[1]) << CELL) as u32);
+                        match e.parts.get_mut(&q.id) {
+                            Some((prev, sc)) if (sc.surface.w, sc.surface.h) == (w, h) => {
+                                if *prev != v { *prev = v; sc.last.clear(); }
+                            }
+                            _ => {
+                                e.parts.remove(&q.id);
+                                e.parts.insert(q.id, (v, Screen::new(dev, w, h, CELL + 1)?));
+                            }
+                        }
                         e.parts[&q.id].1.copy_region(&ctx, &src, ((v[0] << CELL) as u32, (v[1] << CELL) as u32));
                     }
                     drop(src);
@@ -710,8 +734,6 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
             let mut fresh: Vec<usize> = vec![];
             let mut hit = false;
             if !fake {
-                if find.is_none() { find = Some(Finder::new()?); }
-                let fi = find.as_mut().unwrap();
                 for (q, m) in live.iter().zip(&at) {
                     let e = &eyes[m];
                     if !e.ready { continue; }
@@ -728,7 +750,9 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
                         }
                         None => (need, Duration::ZERO),
                     };
-                    let ok = fi.take(r)?;
+                    // 等待捕获首帧、分辨率切换或片区在屏幕外时无需创建放大镜控件。
+                    if find.is_none() { find = Some(Finder::new()?); }
+                    let ok = find.as_mut().unwrap().take(r)?;
                     let bad = |s: Option<&Seen>| VIEW.with(|v| {
                         let v = v.borrow();
                         black(&v.2) && !s.is_some_and(|s| black(&s.px)) || s.is_some_and(|s| s.r == r && striped(&v.2, &s.px, v.0 as usize))
@@ -764,7 +788,7 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
                         Some(s) if (s.back.w, s.back.h) == (w, h) => (s.back, s.px),
                         old => {
                             resized = Some(Instant::now());
-                            (Screen::new(dev, w, h)?, old.map_or_else(Vec::new, |s| s.px))
+                            (Surface::new(dev, w, h, 6)?, old.map_or_else(Vec::new, |s| s.px))
                         }
                     };
                     VIEW.with(|v| std::mem::swap(&mut px, &mut v.borrow_mut().2));
@@ -781,7 +805,7 @@ fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
                 if e.screen.is_none() && !e.ready { continue; }
                 let (back, ox, oy) = match (seen.get(&q.id), &e.screen) {
                     (Some(s), _) if seen_ready_for_first_frame(q.first_frame.pending, q.epoch, s.epoch, within(&reach(q, &e.r), &s.r)) => (&s.back, s.r.left, s.r.top),
-                    (None, Some(sc)) if fake => (sc, e.r.left, e.r.top),
+                    (None, Some(sc)) if fake => (&sc.surface, e.r.left, e.r.top),
                     _ => continue,
                 };
                 if !q.first_frame.pending && !q.dirty && sizes.contains_key(&q.id) && !fresh.contains(&q.id)
@@ -1004,6 +1028,11 @@ mod tests {
         assert_eq!(go([1, 2, 3, 4], 9), (vec![false; 4], at), "补齐的字节不算");
         assert_eq!(go([1, 7, 3, 8], 0), (vec![false, true, false, true], at));
         assert_eq!(go([1, 7, 3, 8], 0), (vec![false; 4], at), "要和上一次比，不是和第一次比");
+        // 片区平移，尺寸相同。即使颜色不变也需要重新取景，读回缓冲继续复用。
+        last.clear();
+        compare(&mut last, &mut diff, &make([1, 7, 3, 8], 0), 12, 2, 2);
+        assert_eq!(diff, [true; 4]);
+        assert_eq!(last.as_ptr(), at);
     }
     #[test]
     fn keeps_up_with_the_screen() {

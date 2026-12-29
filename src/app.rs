@@ -224,7 +224,13 @@ impl Icons {
     pub fn apps_open(&self, ctl: HWND, warm: bool) {
         // 后台准备到一半时打开面板：接着用同一个子进程
         if self.helper.borrow().is_some() {
-            if !self.apps_dead() { if !warm { self.warming.set(false); } return; }
+            if !self.apps_dead() {
+                if !warm {
+                    self.warming.set(false);
+                    if let Some(h) = &*self.helper.borrow() { h.foreground(); }
+                }
+                return;
+            }
             // 那个已经断了：收好取到的，重新来
             self.warm_fail();
         }
@@ -245,7 +251,7 @@ impl Icons {
         let gen = APPS_GEN.load(SeqCst);
         let ui = ctl.0 as isize;
         let h = crate::helper::Helper::start(
-            tile,
+            tile, warm,
             move |v| {
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let mut a = APPS.lock().unwrap();
