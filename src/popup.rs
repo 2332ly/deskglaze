@@ -814,7 +814,10 @@ impl App {
             p
         } else {
             // 应用面板图标多、常滚动：直接上屏，不等显卡读回内存
-            let made = if matches!(kind, Kind::Apps) { Surface::swift(&self.g, SURF_CLASS, true, self.scale) } else { Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) };
+            let made = match kind {
+                Kind::Apps | Kind::Notes => Surface::panel(&self.g, SURF_CLASS, self.scale, matches!(kind, Kind::Apps)),
+                _ => Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale),
+            };
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
             let h = surf.hwnd;
             // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB

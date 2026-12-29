@@ -303,7 +303,7 @@ impl Gfx {
             }
             let c = Compositor::new()?;
             // 合成器能建不等于玻璃能用：先试一块
-            unsafe { let g = Surface::make_glass(&c, GetModuleHandleW(None)?.into())?; let _ = DestroyWindow(g.hwnd); }
+            unsafe { let g = Surface::make_glass(&c, GetModuleHandleW(None)?.into(), vivid)?; let _ = DestroyWindow(g.hwnd); }
             Ok(c)
         };
         match mk() {
@@ -884,6 +884,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Vivid_Impl {
     fn GetSource(&self, _: u32) -> Result<IGraphicsEffectSource> { Ok(self.0.clone()) }
     fn GetSourceCount(&self) -> Result<u32> { Ok(1) }
 }
+type GlassBrush = fn(&Compositor) -> Result<CompositionBrush>;
 fn vivid(c: &Compositor) -> Result<CompositionBrush> {
     let back = c.CreateHostBackdropBrush()?;
     let mk = || -> Result<CompositionBrush> {
@@ -1125,12 +1126,12 @@ impl Departures {
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
-    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, false) }
+    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, false, vivid) }
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
-    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true) }
+    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, vivid) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
     /// 不带毛玻璃的表面
-    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, false) }
+    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, false, vivid) }
     /// 鼠标穿透（只用于装饰性叠加层）
     pub fn pass(&self) { unsafe { SetWindowLongW(self.hwnd, GWL_EXSTYLE, GetWindowLongW(self.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as i32); } }
     /// 改为普通窗口（设置窗口用），不再置顶
@@ -1314,11 +1315,16 @@ impl Surface {
     }
     /// 现在这一帧的像素；直接上屏的窗口手里没有
     pub fn pixels(&self) -> Option<Vec<u8>> { let mut v = None; self.bits(|px, _| v = Some(px.to_vec())); v }
-    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, direct: bool) -> Result<Surface> {
+    /// 应用列表和通知卡片只用系统背景模糊，避免旧画面参与合成时反复增强饱和度。
+    pub fn panel(g: &Gfx, class: PCWSTR, scale: f32, apps: bool) -> Result<Surface> {
+        Self::make(Some(g), class, apps, scale, apps, |c| c.CreateHostBackdropBrush()?.cast())
+    }
+
+    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, direct: bool, brush: GlassBrush) -> Result<Surface> {
         unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
-            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, brush).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
             let acrylic = g.filter(|g| g.acrylic).and_then(|_| Acrylic::new().map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
             // 有显卡才值得直接上屏；建不成就照旧用分层窗口
             let direct = g.filter(|g| direct && g.kind == RENDER_GPU).and_then(|g| g.gpu.as_ref()).and_then(|u| {
@@ -1342,18 +1348,18 @@ impl Surface {
         }
     }
 
-    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE) -> Result<Glass> {
+    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE, brush: GlassBrush) -> Result<Glass> {
         let hwnd = glass_window(hi)?;
         // 半路失败时窗口要收掉，不然每次重试都多留一个
-        Self::fill_glass(c, hwnd).inspect_err(|_| { let _ = DestroyWindow(hwnd); })
+        Self::fill_glass(c, hwnd, brush).inspect_err(|_| { let _ = DestroyWindow(hwnd); })
     }
-    unsafe fn fill_glass(c: &Compositor, hwnd: HWND) -> Result<Glass> {
+    unsafe fn fill_glass(c: &Compositor, hwnd: HWND, brush: GlassBrush) -> Result<Glass> {
         let on: i32 = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4)?;
         let target = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
         let s = c.CreateSpriteVisual()?;
         s.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let brush = vivid(c)?;
+        let brush = brush(c)?;
         s.SetBrush(&brush)?;
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
@@ -1671,18 +1677,18 @@ impl Surface {
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
-            let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
-            let _ = ShowWindow(self.hwnd, cmd);
-            if on {
-                if !self.top.get() {
-                    self.raise();
-                } else if !self.raise_unless_transient() {
-                    if let Some(g) = self.under() {
-                        let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                }
+            if !on {
+                if let Some(g) = self.under() { let _ = ShowWindow(g, SW_HIDE); }
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                return;
             }
+            // 玻璃从可见的第一帧起就必须在内容之后。单独 ShowWindow 会先把它
+            // 提到最上层，系统背景画刷可能在两次调序之间采到面板本身。
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if let Some(g) = self.under() {
+                let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            if !self.top.get() { self.raise(); } else { self.raise_unless_transient(); }
         }
     }
 
@@ -2110,6 +2116,72 @@ mod tests {
         }
         s.place(0, 0, 16, 40);
         assert_eq!(got(&s), Some((16 * 40 * 4, (16, 40))));
+    }
+
+    /// 在固定色块上反复打开应用面板和通知卡片，检查前景图案是否污染背景。
+    #[test]
+    #[ignore = "需要开着透明效果的交互桌面，短暂显示测试色块"]
+    fn live_panel_backdrop_stays_stable() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let class = crate::GLASS_CLASS;
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let mut g = Gfx::new(0).unwrap();
+            g.enable_glass(true);
+            assert!(g.comp.is_some());
+            let mut bg = Surface::bare(class, false, 1.0).unwrap();
+            let (x, y) = (GetSystemMetrics(SM_CXSCREEN) * 3 / 4, GetSystemMetrics(SM_CYSCREEN) * 2 / 3);
+            bg.place(x - 120, y - 100, 240, 200);
+            bg.draw(&g, |g| g.fill(R::new(0., 0., 240., 200.), 0., rgba(0xB59971, 1.)));
+            if !IsWindowVisible(bg.hwnd).as_bool() { bg.show(true); }
+            for apps in [true, false, true, false] {
+                let mut panel = Surface::panel(&g, class, 1., apps).unwrap();
+                panel.place(x - 80, y - 60, 160, 120);
+                assert!(panel.glass.as_ref().unwrap().brush.cast::<windows::UI::Composition::CompositionBackdropBrush>().is_ok());
+                let r = R::new(0., 0., 160., 120.);
+                if apps { panel.glass(Some(r), 12., 1.); } else { panel.glass_cards(&[(r, 12.)], 1.); }
+                let mut samples = vec![];
+                for tick in 0..50 {
+                    panel.draw(&g, |g| g.fill(R::new(28., 40., 40., 40.), 8., rgba(0x00FF00, 1.)));
+                    let start = std::time::Instant::now();
+                    while start.elapsed().as_millis() < 90 {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    DwmFlush().unwrap();
+                    if tick < 2 { continue; }
+                    // 前景标记被其它窗口遮住时不采样。必须重新取得连续两秒的有效帧。
+                    let mark = POINT { x: x - 35, y };
+                    if WindowFromPoint(mark) != panel.hwnd {
+                        samples.clear();
+                        continue;
+                    }
+                    let dc = GetDC(None);
+                    let read = |x| GetPixel(dc, x, y).0;
+                    let (dot, color) = (read(mark.x), read(x - 2));
+                    ReleaseDC(None, dc);
+                    let next = GetWindow(panel.hwnd, GW_HWNDNEXT).ok();
+                    assert_eq!(next, panel.under(), "内容和玻璃的窗口顺序错误");
+                    assert_eq!(dot, 0x00FF00, "前景被遮挡 apps={apps} tick={tick} 背景={color:06x} 前景={dot:06x}");
+                    assert!(!matches!(color, 0 | u32::MAX), "背景未正确呈现");
+                    samples.push(color);
+                    if samples.len() == 20 { break; }
+                }
+                assert_eq!(samples.len(), 20, "测试色块被其他窗口遮挡");
+                println!("apps={apps} 首尾背景色 {:06x} {:06x}", samples[0], samples.last().unwrap());
+                for shift in [0, 8, 16] {
+                    let channel = |v: &u32| (v >> shift) & 255u32;
+                    let values = samples.iter().map(channel);
+                    assert!(values.clone().max().unwrap() - values.min().unwrap() <= 8);
+                }
+            }
+        }
     }
 
     /// 要有桌面、开着透明效果，只手动运行：cargo test live_glass -- --ignored
