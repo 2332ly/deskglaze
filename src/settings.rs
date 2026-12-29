@@ -3686,12 +3686,11 @@ impl App {
         self.cancel_menu_sub();
         self.sub = None;
         self.open_prefs();
+        let Some(p) = self.prefs_mut() else { return false };
+        (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
+        p.query.clear();
+        p.unfind();
         if nic { sys::nics_async(self.ctl); }
-        if let Some(p) = self.prefs_mut() {
-            (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id.into()));
-            p.query.clear();
-            p.unfind();
-        }
         self.draw_prefs();
         true
     }

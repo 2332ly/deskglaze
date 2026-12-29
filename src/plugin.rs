@@ -552,20 +552,20 @@ impl Plugin {
                 }
             }
         }
-        // 完整简介、作者备注与版本更新说明：取原文不展开 {@字段}，有当前语言非空行则整组采用，否则回退无后缀默认行
+        // 简介、备注与更新说明不展开 {@字段}。无后缀与 .zh 同属中文默认组，当前语言有非空行时整组替换。
         let prose = |key: &str, max_lines: usize, max_chars: usize| -> Vec<String> {
-            let localized = format!("{key}.{code}");
-            let collect = |want: &str| -> Vec<String> {
+            let collect = |lang: &str| -> Vec<String> {
+                let localized = format!("{key}.{lang}");
                 lines()
-                    .filter(|(k, _)| *k == want)
+                    .filter(|(k, _)| *k == localized || (lang == "zh" && *k == key))
                     .map(|(_, raw)| raw.chars().filter(|c| !c.is_control()).take(max_chars).collect::<String>())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .take(max_lines)
                     .collect()
             };
-            let own = collect(&localized);
-            if !own.is_empty() { own } else { collect(key) }
+            let own = collect(code);
+            if code != "zh" && own.is_empty() { collect("zh") } else { own }
         };
         p.about = prose("about", 8, 400);
         p.notes = prose("note", 6, 320);
@@ -1348,11 +1348,16 @@ impl Host {
     /// 每个插件最多 32 个声明字段，收件队列已按实例、键合并并限制总数。
     pub fn writeback(&mut self, c: &mut crate::config::Config, editing: impl Fn(&str, &str) -> bool) -> bool {
         let mut dirty = false;
-        for (id, k, v) in self.sets_out.drain(..) {
-            if editing(&id, &k) { continue; }
+        self.sets_out.retain(|(id, k, _)| !editing(id, k));
+        let mut pending = self.sets_out.drain(..);
+        while let Some((id, k, v)) = pending.next() {
             let Some(p) = self.list.iter().find(|p| p.on && p.id == id && !p.js.is_empty()) else { continue };
             let Some(f) = p.fields.iter().find(|f| f.key == k) else { continue };
             if c.val(&id, &k).unwrap_or(&f.def) == v { continue; }
+            // 同键合并后父项可能排在子项后面。已处理的值在配置里，其余取同一插件本批的最终值。
+            if !p.field_shown(f, |pk| {
+                pending.as_slice().iter().find(|s| s.0 == id && s.1 == pk).map(|s| s.2.as_str()).or_else(|| c.val(&id, pk))
+            }) { continue; }
             c.put(&id, &k, v);
             dirty = true;
         }
@@ -2111,6 +2116,45 @@ mod tests {
     }
 
     #[test]
+    fn writeback_respects_when_and_pending_parent_changes() {
+        let mut h = Host::default();
+        let mut c = crate::config::Config::default();
+        let src = "js=main.js\nset=gate | 开关 | switch 0\nset=child | 子项 | text old\nwhen=child:gate=1";
+        h.list.push(Plugin { on: true, ..Plugin::parse("demo", PathBuf::new(), src.into(), &[]) });
+        let queue = |h: &mut Host, k: &str, v: &str| h.list[0].queue_set(&mut h.sets_out, k.into(), v);
+
+        queue(&mut h, "child", "hidden");
+        assert!(!h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("demo", "child"), None);
+
+        queue(&mut h, "gate", "true");
+        queue(&mut h, "child", "blocked");
+        assert!(!h.writeback(&mut c, |_, k| k == "gate"));
+        assert_eq!(c.val("demo", "child"), None);
+
+        queue(&mut h, "gate", "true");
+        queue(&mut h, "child", "unlocked");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("demo", "child"), Some("unlocked"));
+        queue(&mut h, "child", "visible");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("demo", "child"), Some("visible"));
+
+        // 同键合并保留首次入队的位置，子项排在父项前也要按最终开关判断。
+        queue(&mut h, "child", "first");
+        queue(&mut h, "gate", "0");
+        queue(&mut h, "child", "hidden");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("demo", "gate"), Some("0"));
+        assert_eq!(c.val("demo", "child"), Some("visible"));
+        queue(&mut h, "child", "first");
+        queue(&mut h, "gate", "1");
+        queue(&mut h, "child", "last");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("demo", "child"), Some("last"));
+    }
+
+    #[test]
     fn writeback_is_scoped_to_the_edited_key() {
         let mut h = Host::default();
         let mut c = crate::config::Config::default();
@@ -2432,6 +2476,25 @@ when=c3:num=0.3
         for (i, f) in rev.fields.iter().enumerate() {
             assert!(rev_vis[i] && rev.field_shown(f, |_| None), "reverse layer {i} should be visible");
         }
+    }
+
+    #[test]
+    fn prose_zh_is_default_for_both_languages() {
+        let src = "about.zh=简介\nnote.zh=备注\nnews.zh=更新\n";
+        for code in ["zh", "en"] {
+            let p = Plugin::parse_in(code, "demo", PathBuf::new(), src.into(), &[]);
+            assert_eq!(p.about, ["简介"]);
+            assert_eq!(p.notes, ["备注"]);
+            assert_eq!(p.news, ["更新"]);
+        }
+        let both = format!("{src}about.en=About\nnote.en=  \nnews=补充\n");
+        let zh = Plugin::parse_in("zh", "demo", PathBuf::new(), both.clone(), &[]);
+        let en = Plugin::parse_in("en", "demo", PathBuf::new(), both, &[]);
+        assert_eq!(zh.about, ["简介"]);
+        assert_eq!(en.about, ["About"]);
+        assert_eq!(en.notes, ["备注"]);
+        assert_eq!(zh.news, ["更新", "补充"]);
+        assert_eq!(en.news, zh.news);
     }
 
     #[test]
