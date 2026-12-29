@@ -55,6 +55,7 @@ pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
+pub const T_DOCK_WAKE: usize = 49;
 pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
 pub const T_TIPS: usize = 29;
@@ -540,6 +541,7 @@ pub struct App {
     pub tray_menu: Option<crate::popup::TrayMenu>,
     /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
     pub pending_launch: Option<(String, isize, Instant)>,
+    pub pending_wake: Option<crate::dock::TrayWake>,
     /// 最近刚通过点击通知打开的程序：(exe 小写, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
     pub note_opened: Vec<(String, Instant)>,
     /// 待落定的闪烁代记：(exe, 首次触发时刻)
@@ -976,6 +978,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
+            pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -1614,6 +1617,10 @@ impl App {
             }
         }
         self.wins = w;
+        if self.pending_wake.as_ref().is_some_and(|a| self.wins.iter().any(|w| w.key == a.key)) {
+            self.pending_wake = None;
+            self.untimer(T_DOCK_WAKE);
+        }
         crate::wincard::prune_mru(&mut self.mru, &self.wins, self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize));
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
@@ -2375,6 +2382,7 @@ impl App {
             Ev::Timer(T_LAYER) => self.layer_tick(),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
+            Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
             Ev::Timer(T_MENU_SUB) => {

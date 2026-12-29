@@ -619,7 +619,7 @@ fn shield_up(id: isize) -> bool {
     };
     if need_hide {
         if !send_shield(sh, WM_SHIELD_HIDE, true, 100, 0, 0) { return false; }
-        unsafe { let _ = DwmFlush(); }
+        if !crate::pace::flush() { return false; }
     }
     let Some(hbmp) = snap(r) else { return false };
     shield_put(id, r, hbmp)
@@ -701,7 +701,10 @@ fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
         if need_hide { send_shield(sh, WM_SHIELD_HIDE, false, 100, my_gen as usize, 1); }
         return false;
     }
-    unsafe { let _ = DwmFlush(); }
+    if !crate::pace::flush() {
+        shield_down(id, false);
+        return false;
+    }
     let tid = EYE_TID.load(Ordering::Relaxed);
     if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, EYE_TICK, WPARAM(0), LPARAM(0)); } }
     true
@@ -1656,7 +1659,7 @@ fn patient() -> bool {
             let covered = shield_active(id);
             log(&format!("打开动画: 应用忙了 {} 毫秒才藏住{} [{}]", t.elapsed().as_millis(), if covered { "，已盖住" } else { "" }, tasks::class_of(h)));
             // 藏住的样子上了屏再撤遮罩，动画期间背后仍是活的画面
-            if covered { unsafe { let _ = DwmFlush(); } shield_down(id, true); }
+            if covered { let _ = crate::pace::flush(); shield_down(id, true); }
             keep(h, true);
             continue;
         }

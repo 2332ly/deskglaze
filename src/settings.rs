@@ -273,7 +273,7 @@ impl Found {
 #[derive(Default)]
 struct Tip { /** 作者 · 版本 */ meta: String, by: String, repo: String, /** 源代码的网页 */ page: String, /** 有更新时是「旧 → 新」 */ ver: String, /** 等着确认时，要确认的事 */ ask: String, /** 更新按钮 */ up: Option<(&'static str, Act)> }
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str>, cursor: &'a input::Cursor }
 impl Rows<'_> {
     fn x(&self) -> f32 { self.cx + 30.0 }
     /// 控件的左、右边缘
@@ -578,11 +578,7 @@ impl Rows<'_> {
         let r = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = v;
-        while g.width(s, 12.5, false) > r.w - 20.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        self.cursor.draw(g, v, R::new(r.x + 9.0, r.y, r.w - 18.0, r.h), 12.5, false, on);
         self.hit(r, a);
         self.y += 38.0;
     }
@@ -595,19 +591,9 @@ impl Rows<'_> {
         let b = R::new(full.x + full.w - 26.0, full.y, 26.0, 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        let (show, ink) = if !on && v.is_empty() {
-            (placeholder.unwrap_or(""), g.fg2())
-        } else {
-            (v, g.fg())
-        };
-        let mut s = show;
-        while g.width(s, 12.5, false) > r.w - 20.0 {
-            let mut c = s.chars();
-            if on || !v.is_empty() { c.next(); s = c.as_str(); }
-            else { c.next_back(); s = c.as_str(); }
-        }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, ink);
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        let area = R::new(r.x + 9.0, r.y, r.w - 18.0, r.h);
+        if !on && v.is_empty() { g.text(placeholder.unwrap_or(""), area, 12.5, false, Al::L, g.fg2()); }
+        else { self.cursor.draw(g, v, area, 12.5, false, on); }
         g.fill(b, 7.0, g.track());
         if self.over(b) { g.fill(b, 7.0, g.hover()); }
         g.glyph(0xE70D, b, 9.5, g.fg2());
@@ -711,7 +697,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, cursor: &input::Cursor::default() };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -861,11 +847,7 @@ impl App {
         hits.push((q, Act::PlugFocus(FIND.into())));
         let t = R::new(q.x + 30.0, q.y, q.w - 54.0, q.h);
         if p.find.is_empty() { g.text(t!("set.find"), t, 12.5, false, Al::L, g.fg2()); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = p.find.as_str();
-        while g.width(s, 12.5, false) > t.w - 4.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        g.text(s, t, 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(t.x + if s.is_empty() { -2.0 } else { g.width(s, 12.5, false) + 1.0 }, q.y + 7.0, 1.5, 16.0), 0.0, g.accent); }
+        p.cursor.draw(g, &p.find, t, 12.5, false, on);
         if !p.find.is_empty() {
             let x = R::new(q.x + q.w - 26.0, q.y + 4.0, 22.0, 22.0);
             if x.has(p.mouse.0, p.mouse.1) { g.fill(x, 11.0, g.hover()); }
@@ -960,7 +942,7 @@ impl App {
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref() };
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref(), cursor: &p.cursor };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
@@ -1976,17 +1958,14 @@ impl App {
         r.head(t!("bug.what"));
         r.seen(t!("bug.title"), t!("bug.hint"));
         let on = r.focus == Some(feedback::FOCUS);
-        // 随内容变高，太长时只显示末尾，光标始终可见
-        let lines: Vec<String> = d.text.split('\n').flat_map(|l| crate::panel::wrap(g, l, 13.0, r.w - 66.0, usize::MAX)).collect();
+        let lines = input::lines(&d.text, r.w - 66.0, |s| g.width(s, 13.0, false));
         let show = lines.len().clamp(5, 12);
         let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, show as f32 * LINE + 20.0);
         plate(g, q, 12.0);
         if on { g.stroke(q.inset(0.5), 11.5, g.accent, 1.6); }
         let (x, y) = (q.x + 14.0, q.y + 10.0);
         if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
-        let v = &lines[lines.len().saturating_sub(show)..];
-        for (i, l) in v.iter().enumerate() { g.text(l, R::new(x, y + i as f32 * LINE, q.w - 20.0, LINE), 13.0, false, Al::L, g.fg()); }
-        if on { g.fill(R::new(x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0, y + (v.len().max(1) - 1) as f32 * LINE + 1.5, 1.5, 16.0), 0.0, g.accent); }
+        r.cursor.multiline(g, &d.text, &lines, R::new(x, y, q.w - 28.0, show as f32 * LINE), LINE, on);
         r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
         r.y += q.h + 10.0;
         r.shut();
@@ -2589,8 +2568,7 @@ impl App {
             g.glyph(0xE721, R::new(q.x + 10.0, q.y, 20.0, q.h), 13.0, g.fg2());
             let t = R::new(q.x + 38.0, q.y, q.w - 80.0, q.h);
             if p.query.is_empty() { g.text(t!("set.store.search"), t, 12.5, false, Al::L, g.fg2()); }
-            g.text(&p.query, t, 12.5, false, Al::L, g.fg());
-            if on { g.fill(R::new(t.x + if p.query.is_empty() { -2.0 } else { g.width(&p.query, 12.5, false).min(t.w) + 1.0 }, q.y + 8.0, 1.5, 16.0), 0.0, g.accent); }
+            p.cursor.draw(g, &p.query, t, 12.5, false, on);
             r.hit(q, Act::PlugFocus("find".into()));
             if !p.query.is_empty() {
                 let x = R::new(q.x + q.w - 32.0, q.y + 4.0, 24.0, 24.0);
@@ -2937,6 +2915,7 @@ impl App {
     pub fn commit(&mut self) {
         let Some(p) = self.prefs_mut() else { return };
         let Some(k) = p.focus.take() else { return };
+        p.cursor = input::Cursor::default();
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
         // 搜索不改设置，只收起光标
         if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
@@ -2948,10 +2927,10 @@ impl App {
         self.apply(&c);
     }
     /// 编辑当前文本框
-    pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
+    pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
         if p.focus.as_deref() == Some(FIND) {
-            f(&mut p.find);
+            p.cursor.edit(&mut p.find, action, 40);
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
             self.glide.wheel.set(None);
@@ -2960,20 +2939,20 @@ impl App {
         }
         if p.focus.as_deref() == Some(feedback::FOCUS) {
             let mut d = feedback::DRAFT.lock().unwrap();
-            f(&mut d.text);
+            p.cursor.edit(&mut d.text, action, feedback::MOST);
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
             d.said = "";
             drop(d);
             return self.draw_pop();
         }
         if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
-            crate::dav::edit(k, f);
+            crate::dav::edit(k, |v| p.cursor.edit(v, action, 300));
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
         // 搜索词不存进配置
         if id == crate::store::PAGE && k == "find" {
-            f(&mut p.query);
+            p.cursor.edit(&mut p.query, action, 40);
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
             self.glide.wheel.set(None);
@@ -2983,7 +2962,7 @@ impl App {
             self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
-        f(&mut v);
+        if let Some(p) = self.prefs_mut() { p.cursor.edit(&mut v, action, 300); }
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }
@@ -3064,6 +3043,7 @@ impl App {
                 if let Some(p) = self.prefs_mut() {
                     if p.focus.as_deref() == Some(k.as_str()) {
                         p.focus = None;
+                        p.cursor = input::Cursor::default();
                         p.draft = None;
                         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
                     }

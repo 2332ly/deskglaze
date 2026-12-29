@@ -69,6 +69,14 @@ impl Item {
     }
     /// 再次打开的办法没有把握的（如 Minecraft，要由它的启动器打开）不能固定，也不能新开窗口
     pub fn can_open(&self) -> bool { !self.hosted() || !self.args.is_empty() }
+    /// Everything 可配置为双击托盘才打开。沿用固定项和参数唤醒对应实例，
+    /// 避免先单击再补双击时切换两次。直接操作托盘图标仍按真实鼠标事件发送。
+    pub fn use_tray_click(&self) -> bool {
+        if !self.wins.is_empty() { return false; }
+        let exe = if self.exe.is_empty() { &self.key } else { &self.exe };
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or_default();
+        !["Everything.exe", "Everything64.exe", "Everything32.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+    }
     pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
@@ -89,6 +97,19 @@ fn is_dir(p: &str) -> bool {
 
 pub const LAUNCH_GUARD_MS: u128 = 800;
 pub const WAKE_GUARD_MS: u128 = 500;
+/// Dock 单击托盘后保留这次操作的目标，只给仍未开窗的同一图标补发双击。
+pub struct TrayWake {
+    pub key: String,
+    icon: (isize, u32),
+    foreground: HWND,
+    started: Instant,
+}
+impl TrayWake {
+    fn retry(&self, icon: Option<(isize, u32)>, foreground: HWND, visible: bool) -> bool {
+        !visible && self.started.elapsed() < Duration::from_secs(1)
+            && icon == Some(self.icon) && foreground == self.foreground
+    }
+}
 pub const LAUNCH_FOCUS_MS: u128 = 6000;
 /// 点击图标后，鼠标至少移动该物理像素并落到别处才解除悬停静默
 pub const MUTE_MOVE_PX: i32 = 8;
@@ -1554,6 +1575,27 @@ impl App {
         if !self.cfg.wins_jump || !self.cfg.wins_here || !it.wins.is_empty() || it.folder() { return vec![]; }
         self.wins.iter().filter(|w| !w.away && w.key == it.key).map(|w| w.hwnd).collect()
     }
+    pub fn dock_wake(&mut self, key: String, h: isize, uid: u32) {
+        self.tray_click(h, uid, 0);
+        self.pending_wake = Some(TrayWake {
+            key, icon: (h, uid), foreground: unsafe { GetForegroundWindow() }, started: Instant::now(),
+        });
+        self.timer(T_DOCK_WAKE, 450);
+    }
+    pub fn dock_wake_due(&mut self) {
+        self.untimer(T_DOCK_WAKE);
+        let Some(a) = self.pending_wake.take() else { return };
+        let (h, uid) = a.icon;
+        let visible = self.wins.iter().any(|w| w.key == a.key) || crate::fx::visible_main(h).is_some();
+        if !a.retry(tray::target_for(&a.key), unsafe { GetForegroundWindow() }, visible) { return; }
+        let icon = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == h && i.uid == uid
+            && tray::matches_key(&a.key, &i.exe, &i.aumid)).cloned();
+        if let Some(icon) = icon {
+            let (x, y) = cursor_pt();
+            // 不再发送第二次单击或启动进程，避免把已经打开的窗口切回托盘。
+            tray::click(&icon, 0, tray::Phase::Dbl, x, y);
+        }
+    }
     fn app_click(&mut self, it: &Item) {
         {
             {
@@ -1562,7 +1604,7 @@ impl App {
                 self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))
+                let tray_hit = (it.use_tray_click() && !self.wins.iter().any(|w| w.key == it.key))
                     .then(|| tray::target_for(&it.key))
                     .flatten();
                 let act = wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
@@ -1575,7 +1617,7 @@ impl App {
                     }
                     ClickAct::TrayWake => if let Some((h, u)) = tray_hit {
                         self.dock.last_click = Some((it.key.clone(), ClickKind::Tray, Instant::now()));
-                        self.tray_click(h, u, 0);
+                        self.dock_wake(it.key.clone(), h, u);
                     },
                     ClickAct::Min => {
                         self.dock.last_click = Some((it.key.clone(), ClickKind::Min, Instant::now()));
@@ -2064,6 +2106,32 @@ mod tests {
         assert!(overlay_is_badge("", ""));
     }
     #[test]
+    fn tray_retry_requires_same_hidden_target_and_foreground() {
+        let mut wake = TrayWake { key: "app".into(), icon: (123, 8), foreground: HWND::default(), started: Instant::now() };
+        assert!(wake.retry(Some(wake.icon), wake.foreground, false));
+        assert!(!wake.retry(Some(wake.icon), wake.foreground, true));
+        assert!(!wake.retry(Some((123, 9)), wake.foreground, false));
+        assert!(!wake.retry(None, wake.foreground, false));
+        assert!(!wake.retry(Some(wake.icon), tasks::hw(10), false));
+        wake.started -= Duration::from_secs(2);
+        assert!(!wake.retry(Some(wake.icon), wake.foreground, false));
+    }
+    #[test]
+    fn everything_reopens_through_its_pin() {
+        let mut it = super::groups::app(r"c:\tools\everything.exe", "");
+        it.target = r"D:\Shortcuts\Search.lnk".into();
+        it.tray = true;
+        let click = |it: &Item, prev| decide_click(it.wins.len(), false, it.tray && it.use_tray_click(), false, true, 0, prev);
+        assert_eq!(click(&it, None), ClickAct::Launch);
+        it.exe = r"C:\Tools\Everything64.EXE".into();
+        assert_eq!(click(&it, Some((ClickKind::Launch, 100))), ClickAct::Ignore);
+        it.wins.push(42);
+        assert_eq!(click(&it, None), ClickAct::Show);
+        it.wins.clear();
+        it.exe = r"C:\Everything\MyEverything.exe".into();
+        assert_eq!(click(&it, None), ClickAct::TrayWake);
+    }
+    #[test]
     fn dock_click_tray_and_double_click_guard() {
         let decide_click = |n, act, tray, shift, min, prev| super::decide_click(n, act, tray, shift, min, WAKE_GUARD_MS, prev);
         // 缩进托盘的后台应用：优先唤醒托盘，Shift 仍可强制新开
@@ -2213,7 +2281,7 @@ mod tests {
 #[cfg(test)]
 mod groups {
     use super::*;
-    fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
+    pub(super) fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
     fn names(v: &[Item]) -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() }
     #[test]
     fn folds_and_unfolds() {
