@@ -3119,6 +3119,7 @@ impl App {
     // ---------- 修改 ----------
 
     pub fn flip(&mut self, k: &str) {
+        if let Some(d) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { d.follow_live(k); }
         let old = self.cfg.clone();
         match k {
             "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }

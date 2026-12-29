@@ -32,7 +32,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
 2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
-3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles, explore the desktop and review your choices before applying them. Admin Helper and notification access are optional. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles and explore the desktop. **Start when I sign in** and **Allow control of administrator windows** are preselected under **Essentials** on first launch. You can turn either off before confirming on the last page. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
 
 Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
 
@@ -41,7 +41,7 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 | Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
 | Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
 | Launch at login | Enable **Start when I sign in** under **System → General** |
-| Animate elevated windows like Task Manager | Select **Admin Helper** during setup and launch DeskGlaze from the finish page. You can also select **Start Admin Helper** under **System → Animations → Genie effect**, approve the Windows prompt and try again |
+| Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations → Genie effect**. Approve the Windows prompt to install the helper. |
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
 | **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
 
