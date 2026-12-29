@@ -1613,7 +1613,7 @@ fn capture_now(h: isize, who: Who, gen: u32, take: impl Fn(isize) -> Option<(u32
     if !shots_enabled() || gen != shots_gen() || who_of(h) != who { return false; }
     // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
     let w = hw(h);
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) { return false; }
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) || crate::compat::native(w) { return false; }
     let Some(s) = take(h) else { return false };
     // 等的时候已经收起了，抓到的多半不是原来的样子；窗口也可能已经换了一个
     if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || who_of(h) != who { return false; }

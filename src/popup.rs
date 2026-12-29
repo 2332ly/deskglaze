@@ -731,7 +731,8 @@ impl App {
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let from = if self.is_prefs(front) { front } else { self.pop.as_ref().map_or(0, |p| p.from) };
         // 顶栏正露在全屏游戏上面：面板不拿焦点的话，前台还是游戏，马上会被当成又进了全屏，连顶栏一起收掉
-        let over = kind.quiet() && self.over_game();
+        let game = if matches!(kind, Kind::Preview(_) | Kind::Toast(_) | Kind::Switcher) { 0 } else { self.panel_game() };
+        let over = kind.quiet() && game != 0;
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
@@ -744,6 +745,7 @@ impl App {
                 self.stash_switcher(old);
             }
             self.cancel_menu_sub();
+            self.hold_chrome(0);
             // 前一个面板一收，焦点就掉回后面的游戏：先接到自己手里
             if over { self.take_front(); }
             self.pop = None;
@@ -804,6 +806,7 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
+        self.hold_chrome(game);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if switcher {
             self.switcher.open_outcome.set(crate::switcher::OpenOutcome::Shown);
@@ -838,6 +841,16 @@ impl App {
         }
     }
 
+    fn hold_chrome(&mut self, game: isize) {
+        if self.dock.panel_game != game {
+            self.dock.panel_game = game;
+            let panel = self.pop.as_ref().filter(|_| game != 0).map_or(0, |p| p.surf.hwnd.0 as isize);
+            crate::quiet::watch_panel(panel, self.ctl);
+            self.dock.dirty = true;
+            self.bar.dirty = true;
+        }
+    }
+
     pub fn close_pop(&mut self) { self.close_pop_ex(true); }
     pub(crate) fn close_pop_ex(&mut self, restore_fg: bool) {
         self.tray_menu = None;
@@ -846,6 +859,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        self.hold_chrome(0);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
         if p.quiet { crate::quiet::watch(false, self.ctl); }
@@ -1929,7 +1943,11 @@ impl App {
                 let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
                 g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, cw - 192.0, 18.0), 12.0, true, Al::L, g.fg());
+                let mixer = R::new(r.x + cw - 174.0, y + 3.0, 110.0, 23.0);
+                if mixer.has(mx, my) { g.fill(mixer, 6.0, g.hover()); }
+                g.text(t!("control.mixer"), mixer, 11.0, false, Al::C, g.accent);
+                hits.push((mixer, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
                 let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
                 g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.0, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));

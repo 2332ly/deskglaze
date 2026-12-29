@@ -137,7 +137,7 @@ macro_rules! opts {
 opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
-        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
@@ -287,6 +287,8 @@ pub struct Config {
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
+    pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
     pub over: Vec<(String, String, String, String)>,
     /// 主题插件的配色：深色、浅色各自的 (底色, 文字)
@@ -336,7 +338,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -432,6 +434,7 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
@@ -482,6 +485,7 @@ impl Config {
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
@@ -776,6 +780,16 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compatibility_and_slot_screen_round_trip() {
+        let mut c = Config::default();
+        assert!(c.game_mode && c.slot_screen.is_empty());
+        c.game_mode = false;
+        c.slot_screen = r"\\?\DISPLAY#ABC#2".into();
+        let saved = Config::parse(&c.text());
+        assert!(!saved.game_mode);
+        assert_eq!(saved.slot_screen, c.slot_screen);
+    }
     #[test]
     fn alt_tab_defaults() {
         let d = Config::default();

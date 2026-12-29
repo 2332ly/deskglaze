@@ -1683,6 +1683,13 @@ impl App {
         let names: Vec<String> = std::iter::once(t!("set.screen.main").to_string()).chain((1..=all.len()).map(|n| t!("set.screen.n", n))).collect();
         let cur = if c.home.is_empty() { Some(0) } else { all.iter().position(|i| i.id == c.home).map(|i| i + 1) };
         r.seg(t!("set.screen.home"), r.l(), &names.iter().map(String::as_str).collect::<Vec<_>>(), cur, |k| Act::Home(k.checked_sub(1).map(|k| all[k].id.clone()).unwrap_or_default()));
+        if c.tray_host && self.plugins.has_slots() {
+            let mut options: Vec<_> = names.iter().map(String::as_str).collect();
+            options[0] = t!("set.screen.all");
+            let current = if c.slot_screen.is_empty() { Some(0) } else { all.iter().position(|v| v.id == c.slot_screen).map(|i| i + 1) };
+            r.seg(t!("set.screen.slot"), r.l(), &options, current, |i| Act::Pick("slot_screen", i as u8));
+            r.note(t!("set.screen.slot.note"));
+        }
         r.switch(t!("set.screen.wins"), t!("set.screen.wins.sub"), c.wins_here, Act::Toggle("wins_here"));
         if c.wins_here { r.switch(t!("set.screen.jump"), t!("set.screen.jump.sub"), c.wins_jump, Act::Toggle("wins_jump")); }
         r.note(t!("set.screen.note"));
@@ -1752,6 +1759,7 @@ impl App {
     fn sec_anim(&self, r: &mut Rows) {
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
+        r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
@@ -3074,6 +3082,10 @@ impl App {
                 if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
                 self.plug_reload(false);
             }
+            Act::Pick("slot_screen", i) => {
+                if i == 0 { self.cfg.slot_screen.clear(); }
+                else if let Some(s) = crate::view::displays().get(i as usize - 1) { self.cfg.slot_screen = s.id.clone(); }
+            }
             Act::Pick(k, i) => {
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
                 // 换材质时给一个合适的起始浓度，之后可再细调
@@ -3119,6 +3131,7 @@ impl App {
                 if self.undo.is_none() { self.undo = Some(old.clone()); }
                 self.cfg = Config::parse(&s);
                 // 显示器的安排跟着电脑走，不跟方案走
+                self.cfg.slot_screen = old.slot_screen.clone();
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
                 // 语言也不跟方案走
                 self.cfg.lang = old.lang;

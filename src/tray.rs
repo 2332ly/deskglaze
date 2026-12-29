@@ -195,7 +195,7 @@ pub struct SlotItem { pub id: String, pub w: f32, pub found: bool, pub overlap: 
 
 /// 所有激活插槽的汇总状态（供顶栏占位与设置页提示）
 #[derive(Clone, Default, Debug, PartialEq)]
-pub struct SlotState { pub total_w: f32, pub items: Vec<SlotItem>, pub overlap: bool, pub host_on: bool, pub shown: bool }
+pub struct SlotState { pub crop: Option<RECT>, pub total_w: f32, pub items: Vec<SlotItem>, pub overlap: bool, pub host_on: bool, pub shown: bool }
 
 static SLOTS: Mutex<Vec<SlotSpec>> = Mutex::new(Vec::new());
 static SLOT_HOST: Mutex<Option<SlotHost>> = Mutex::new(None);
@@ -204,7 +204,7 @@ static SLOT_BAR: AtomicIsize = AtomicIsize::new(0);
 static SLOT_OPEN: AtomicBool = AtomicBool::new(false);
 /// 自己找位置的软件看到任务栏动了会先藏起来，重新量过才出现；这段时间里保持原样
 const SEEK_WAIT: std::time::Duration = std::time::Duration::from_millis(4000);
-static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState { total_w: 0.0, items: Vec::new(), overlap: false, host_on: false, shown: false });
+static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState { crop: None, total_w: 0.0, items: Vec::new(), overlap: false, host_on: false, shown: false });
 
 fn clear_slot_state() {
     let mut st = SLOT_STATE.lock().unwrap();
@@ -268,6 +268,11 @@ unsafe fn is_above(o: HWND, bar: HWND) -> bool {
 }
 
 /// 确保托管插槽位于顶栏 bar 之上，且不盖过已打开的菜单 / 灵动岛 / 横幅；异步调用避免阻塞界面线程
+pub fn raise_slot_owner() {
+    let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
+    if !bar.0.is_null() { raise_bar(bar); }
+}
+
 pub fn raise_bar(bar: HWND) {
     SLOT_BAR.store(bar.0 as isize, Ordering::Relaxed);
     let o = own();
@@ -386,7 +391,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
             anchor,
             rgn_rects: vec![],
             relocating: false,
-            state: SlotState { total_w: 0.0, items, overlap: false, host_on: true, shown: false },
+            state: SlotState { crop: None, total_w: 0.0, items, overlap: false, host_on: true, shown: false },
         };
     }
 
@@ -420,7 +425,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
             anchor,
             rgn_rects: vec![],
             relocating: true,
-            state: SlotState { total_w, items, overlap: false, host_on: true, shown: total_w > 0.0 },
+            state: SlotState { crop: None, total_w, items, overlap: false, host_on: true, shown: total_w > 0.0 },
         };
     }
 
@@ -501,7 +506,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         anchor,
         rgn_rects,
         relocating: false,
-        state: SlotState { total_w, items, overlap, host_on: true, shown: total_w > 0.0 },
+        state: SlotState { crop: None, total_w, items, overlap, host_on: true, shown: total_w > 0.0 },
     }
 }
 
@@ -778,6 +783,7 @@ unsafe fn sync_slots(h: HWND) {
         let mut st = SLOT_STATE.lock().unwrap();
         if st.shown || !st.host_on {
             st.shown = false;
+            st.crop = None;
             st.host_on = true;
             notify = true;
         }
@@ -810,6 +816,8 @@ unsafe fn sync_slots(h: HWND) {
 
     let was_relocating = rt.reloc_until.is_some_and(|t| Instant::now() < t);
     let mut plan = plan_slots(&specs, host, rt.anchor, &ctx.out, was_relocating);
+    // 只镜像真实子窗口占用的区域，不带上 slot_seek 用于寻找空位的透明边界。
+    plan.state.crop = crate::slots::crop(&plan.rgn_rects, plan.h_h);
     if open || (seen && !plan.rgn_rects.is_empty()) {
         plan.rgn_rects = seek_rgn(&plan.rgn_rects, plan.anchor, plan.h_h, (6.0 * host.scale).ceil() as i32);
     }
@@ -940,7 +948,7 @@ impl Gate {
     }
 }
 
-fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
+pub(crate) fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
 fn created() -> u32 { static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }) }
 /// 界面上看得见的内容的摘要：图标的个数、顺序、图像、提示、显隐。应用反复发来一模一样的「更新」时用它判断不必重画
 fn face() -> u64 {

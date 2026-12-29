@@ -85,6 +85,8 @@ mod weather;
 mod wifi;
 mod winkey;
 mod quiet;
+mod slots;
+mod compat;
 mod tasks;
 mod tray;
 
