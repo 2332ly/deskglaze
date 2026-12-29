@@ -1409,7 +1409,7 @@ impl App {
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
             r.head(t!("set.actions"));
             r.pick(t!("set.scroll"), "bar_wheel", &[t!("set.scroll.volume"), t!("set.scroll.desks"), t!("set.none")]);
-            r.pick(t!("set.double"), "bar_dbl", &[t!("set.none"), t!("set.double.zoom"), t!("set.apps"), t!("set.double.desktop")]);
+            r.dropdown(t!("set.double"), "bar_dbl", &["set.none", "set.double.zoom", "set.apps", "set.double.desktop", "monitor.taskmgr"]);
             return;
         }
         if r.sec == 1 {
@@ -1753,6 +1753,7 @@ impl App {
         r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
+        r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
         if self.cfg.admin && crate::admin::stale() {
@@ -2517,6 +2518,7 @@ impl App {
             if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
             if active { r.note(t!("set.isle.active")); }
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
