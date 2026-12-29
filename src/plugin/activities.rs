@@ -18,7 +18,7 @@ impl Host {
     }
     // Keep the previous drawing for one revision while the provider refreshes
     // the same page. The native hit regions are only live on the current revision.
-    pub fn island_frame(&self) -> Option<&super::Frame> {
+    pub fn island_frame(&self) -> Option<&std::sync::Arc<super::Frame>> {
         self.isle()?
             .ext
             .frame()

@@ -1,6 +1,7 @@
 //! Public declarations shared by INI, external scripts and QuickJS.
 use super::{Host, Line, Place, Plugin, hex};
 use serde_json::Value;
+use std::sync::Arc;
 pub const PROVIDER: &str = ":provider";
 pub fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 48 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
@@ -77,7 +78,7 @@ impl Frame {
 pub struct IslandProvider {
     features: Vec<String>,
     options: Vec<(String, String)>,
-    pub frame: Option<Frame>,
+    pub frame: Option<Arc<Frame>>,
 }
 impl IslandProvider {
     pub fn enabled(&self, key: &str) -> bool {
@@ -159,7 +160,7 @@ impl Extensions {
     pub fn clear_frame(&mut self) {
         if let Some(island) = &mut self.island { island.frame = None; }
     }
-    pub fn frame(&self) -> Option<&Frame> { self.island.as_ref()?.frame.as_ref() }
+    pub fn frame(&self) -> Option<&Arc<Frame>> { self.island.as_ref()?.frame.as_ref() }
     pub fn clear_live(&mut self) {
         self.dynamic.clear(); self.stats.clear();
         self.clear_frame();
@@ -181,7 +182,7 @@ impl Extensions {
         if let Some(commands)=v["commands"].as_object() {
             self.dynamic=commands.iter().filter(|(k,_)|key(k)).take(32).map(|(k,t)|(k.clone(),text(t))).filter(|(_,t)|!t.is_empty()).collect();
         }
-        if let (Some(island),Some(frame)) = (&mut self.island,v.get("frame")) { island.frame = Frame::read(frame); }
+        if let (Some(island),Some(frame)) = (&mut self.island,v.get("frame")) { island.frame = Frame::read(frame).map(Arc::new); }
         if let Some(k) = &self.dock {
             let d = &v["dock"][k.as_str()];
             self.dock_sub = text(&d["sub"]);

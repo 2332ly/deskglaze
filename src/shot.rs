@@ -234,6 +234,17 @@ pub fn run() {
                 for d in 0..40 { let p = at(d % 3); emit(Ev::Move(h, p.0, p.1)); pump(30); }
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
+            // Sample only the island. Use with fake:1 and keep timing runs separate from GPU readback.
+            "isleframes" => {
+                let open = v == "1";
+                with(|a| if let Some(i) = &mut a.island { i.open = open; a.island_update(); });
+                for n in 0..40 {
+                    pump(10);
+                    with(|a| if let Some(i) = &a.island {
+                        i.surf.save(&out.join(format!("motion-{v}-{n:02}-island.bmp")));
+                    });
+                }
+            }
             "isle" => {
                 island::FRAMES.lock().unwrap().clear();
                 with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
