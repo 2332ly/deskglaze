@@ -471,10 +471,15 @@ pub fn media_key(c: u8) {
     unsafe { SendInput(&[mk(false), mk(true)], size_of::<INPUT>() as i32); }
 }
 pub fn media_cmd(c: u8) {
-    // 部分播放器不响应 SMTC 的 Skip 接口，但系统媒体键（与键盘媒体键同通道）能正常切歌
-    if c != 1 { media_key(c); return; }
-    let Some(s) = crate::media::session().or_else(session) else { return };
-    let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
+    let Some(s) = crate::media::session().or_else(session) else {
+        if c != 1 { media_key(c); }
+        return;
+    };
+    // 灵动岛选择的播放会话可能不是系统默认会话。仅同一应用可回退到全局媒体键。
+    if !crate::media::command(&s, c) {
+        let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+        if !app.is_empty() && current_media_for(&app, &app) { media_key(c); }
+    }
 }
 
 // ---------- 输入法 ----------

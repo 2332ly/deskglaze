@@ -1449,8 +1449,9 @@ impl Host {
         (!self.says.is_empty()).then(|| self.says.remove(0))
     }
     pub fn hush(&mut self) { self.says.clear(); }
-    pub fn drain(&mut self, ui: HWND) -> bool {
-        let mut changed = false;
+    /// (需要刷新其他界面, 灵动岛有新画面)。插件只回一帧时无需重排 Dock 和顶栏。
+    pub fn drain(&mut self, ui: HWND) -> (bool, bool) {
+        let (mut changed, mut frame) = (false, false);
         let isle = self.isle().is_some();
         let done = std::mem::take(&mut *DONE.lock().unwrap());
         for (id, generation, r) in done {
@@ -1500,17 +1501,24 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.active_for(self.active_provider.as_deref()) && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Rpc(..) | What::Stats(..) | What::Found(..) | What::Layer(..) | What::Poke(..) | What::Set(..) | What::Hints(..));
+            changed |= !matches!(m.what, What::Out(..) | What::Rpc(..) | What::Stats(..) | What::Found(..) | What::Layer(..) | What::Poke(..) | What::Set(..) | What::Hints(..));
             match m.what {
                 What::Rpc(_,req) => if self.requests.len()<128 && p.ext.allow_request() {self.requests.push((p.id.clone(),req));},
                 What::Stats(stats) => {p.ext.stats=stats; self.hints_dirty=true;}
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(mut o) => {
+                    let only_frame = p.is_provider() && p.err.is_empty() && p.ext.dock.is_none()
+                        && p.ext.commands().next().is_none() && o.only_island_frame();
+                    changed |= !only_frame;
                     if let Some(extra) = o.extra.as_mut().and_then(|v| v.as_object_mut()) {
                         // A delayed render must not evict the current provider's frame.
                         if !p.may("island") || extra.get("frame").is_some_and(|f| f["rev"].as_u64() != Some(self.island_rev)) {
                             extra.remove("frame");
                         }
+                    }
+                    if only_frame {
+                        if o.extra.as_ref().and_then(|v| v.get("frame")).is_none() { continue; }
+                        frame = true;
                     }
                     p.err.clear();
                     if p.put(*o, isle) { self.pops.push(p.id.clone()); }
@@ -1546,7 +1554,7 @@ impl Host {
                 What::Dead => { p.ext.clear_live(); p.next = Some(Instant::now()); },
             }
         }
-        changed
+        (changed, frame)
     }
 }
 
@@ -1678,7 +1686,7 @@ mod tests {
     fn feed(h: &mut Host, s: &str) {
         DONE.lock().unwrap().push((h.list[0].id.clone(), h.list[0].generation, Ok(s.into())));
         h.list[0].busy = true;
-        assert!(h.drain(HWND::default()));
+        assert!(h.drain(HWND::default()).0);
     }
     #[test]
     fn wakes() {

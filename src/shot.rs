@@ -248,10 +248,15 @@ pub fn run() {
                     });
                 }
             }
-            "isle" => {
+            "isle" | "ipage" => {
                 island::FRAMES.lock().unwrap().clear();
-                with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
-                pump(900);
+                if k == "ipage" {
+                    with(|a| a.isle_page(v.parse().unwrap_or(0)));
+                    pump(600);
+                } else {
+                    with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
+                    pump(900);
+                }
                 let mut f = std::mem::take(&mut *island::FRAMES.lock().unwrap());
                 f.sort_by(f32::total_cmp);
                 if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
@@ -1782,7 +1787,6 @@ pub fn run() {
             "islemenu" => { with(|a| if let Some(m) = a.isle_now().0.first().and_then(|k| a.isle_menu(*k)) { a.toggle(popup::Kind::Menu(m), popup::At::Point(500.0, 60.0)); }); pump(400); }
             "isles" => with(|a| say(format!("岛 {v}: {:?} 面板={:?}", a.isle_now(), a.panel_id()))),
             "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
-            "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             // 滚轮调音量时的音量条：osd:62，osd:-1 是静音
             "osd" => {
@@ -1794,6 +1798,16 @@ pub fn run() {
             // 输入法没有图标时写名字：imename:搜狗拼音
             "imename" => { with(|a| { (a.st.ime, a.st.ime_pic, a.st.ime_name) = ("中".into(), String::new(), v.into()); a.draw_bar(); a.bar.surf.save(&out.join("imename-bar.bmp")); }); }
             "fake" => { media::fake(v == "1"); pump(700); }
+            "lyricstate" => with(|a| {
+                let state = media::get(|n| {
+                    let (lines, index) = n.lines();
+                    let visible = a.plugins.island_frame().map_or(0, |f| f.body.iter().filter(|op| {
+                        matches!(op, crate::canvas::Op::Text(_, _, _, text, _) if lines.iter().any(|(_, line)| !line.is_empty() && line == text))
+                    }).count());
+                    (n.app.clone(), n.lyrics_pending, lines.len(), index, visible)
+                });
+                say(format!("歌词 (应用, 查询中, 行数, 当前行, 已绘制): {state:?}"));
+            }),
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
             // 点设置窗口的某处（逻辑坐标）：tap:580,165
             "tap" => {

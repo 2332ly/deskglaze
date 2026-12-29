@@ -173,6 +173,9 @@ pub struct Island {
     /// The plugin prepares the destination immediately. Keep the departing
     /// layout for painting only, never for input or after a provider change.
     requested: Option<(A, bool)>,
+    // Preserve the last presented surface until the new page supplies its real size.
+    pending_layout: Option<Instant>,
+    resizing_page: bool,
     outgoing: Option<std::sync::Arc<plugin::Frame>>,
     line_motion: bool,
     /// 展开内容的尺寸：收起途中仍按它排版
@@ -198,13 +201,13 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
     pub fn busy(&self) -> bool { self.flash.is_some() || self.tip.is_some() }
     /// 大小没变，但正在换页
-    pub fn turning(&self) -> bool { self.go.active() }
+    pub fn turning(&self) -> bool { self.pending_layout.is_some() || self.go.active() }
     /// 画布重建时释放设备相关的图像
     pub fn forget_resources(&mut self) { self.resources = Default::default(); self.motion_layer = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
@@ -221,7 +224,9 @@ impl Island {
         let elapsed = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
         if let Some(tween) = &mut self.tween {
-            self.cur = tween.advance(self.to, elapsed * glide::speed());
+            // A late frame should not skip the steepest part of the opening curve.
+            let dt = elapsed.min(glide::first_dt().max(0.012) * 1.5);
+            self.cur = tween.advance(self.to, dt * glide::speed());
             if !self.moving() { self.tween = None; }
             return;
         }
@@ -365,15 +370,15 @@ fn using_scan(cap: &str) -> Option<String> {
 
 /// 媒体会话或名单里的 app 是不是这个程序：打包应用报 AUMID，桌面应用多半报 exe 名
 pub(crate) fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
-    let base = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-    !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || base(app) == base(exe))
+    !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || {
+        let id = media::player_id(app);
+        !id.is_empty() && id == media::player_id(exe)
+    })
 }
 
 /// QQ 音乐关闭主窗口后，后台进程仍会留下暂停的系统会话。最小化的窗口仍在 wins 里。
 pub(crate) fn player_visible(app: &str, playing: bool, wins: &[tasks::Win]) -> bool {
-    let qq = |name: &str| name.rsplit(['\\', '/']).next().is_some_and(|s| {
-        s.eq_ignore_ascii_case("Tencent.QQMusic") || s.eq_ignore_ascii_case("QQMusic.exe") || s.eq_ignore_ascii_case("QQMusic")
-    });
+    let qq = |name: &str| media::player_id(name) == "qqmusic";
     playing || !qq(app) || wins.iter().any(|w| qq(&w.exe) || qq(&w.aumid))
 }
 /// 不上岛的应用，存成「应用?显示名/应用?显示名」，这两个符号都不会出现在文件名里
@@ -686,6 +691,8 @@ impl App {
             if let Some(i) = &mut self.island {
                 i.acts.clear();
                 i.requested = None;
+                i.pending_layout = None;
+                i.resizing_page = false;
                 i.go = motion::Fade::new();
                 i.outgoing = None;
                 i.motion_layer = None;
@@ -740,6 +747,12 @@ impl App {
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(page), self.feat("bounce"));
         if let Some(i) = &mut self.island {
             if i.requested != Some((page, i.open)) {
+                let was_open = i.requested.is_some_and(|(_, open)| open);
+                i.resizing_page = was_open && i.open && i.cur.1 > LINE_BOX.1;
+                // No stale hit targets while waiting. Never delay native drop feedback.
+                i.pending_layout = (!calm && i.open && i.flash.is_none() && page != A::Drop
+                    && (i.pending_layout.is_some() || self.plugins.island_frame().is_some())
+                    && !matches!(page, A::Plug(_))).then(Instant::now);
                 i.outgoing = if !calm && i.flash.is_none() && i.requested == Some((page, !i.open)) {
                     self.plugins.island_frame().cloned()
                 } else { None };
@@ -754,6 +767,16 @@ impl App {
             let surface = self.provider_surface(page, i.open);
             self.plugins.publish_island(&focus,i.open,if i.open {(bw,big)} else {compact},surface);
         }
+        if let Some(i) = &mut self.island {
+            if i.pending_layout.is_some() {
+                if i.flash.is_none() && !calm && self.plugins.island_frame().is_none()
+                    && i.pending_layout.is_some_and(|t| t.elapsed().as_millis() < 40) {
+                    return;
+                }
+                i.pending_layout = None;
+                i.last = Instant::now();
+            }
+        }
         let big = match page {
             A::Plug(_) => big,
             _ => self.plugins.island_frame().filter(|f| !f.body.is_empty() || !f.layers.is_empty())
@@ -762,6 +785,10 @@ impl App {
         let motion = Motion::read(self.isle_option("motion"));
         let incoming = self.plugins.island_frame().map(AsRef::as_ref);
         let Some(i) = &mut self.island else { return };
+        // A refresh may change the height while the same page stays open.
+        if i.open && i.outgoing.is_none() && !i.moving() && i.cur == i.full && i.full.1 > 0. {
+            i.resizing_page = true;
+        }
         let previous = i.to;
         let transition = incoming.or(i.outgoing.as_deref()).and_then(|f|f.transition);
         i.motion = motion;
@@ -861,10 +888,15 @@ impl App {
     pub fn island_tick(&mut self) {
         #[cfg(feature = "shot")]
         let t = Instant::now();
+        if let Some(at) = self.island.as_ref().and_then(|i| i.pending_layout) {
+            if at.elapsed().as_millis() < 40 && self.plugins.island_frame().is_none() { return; }
+            self.island_update();
+            return;
+        }
         if let Some(i) = &mut self.island {
             // Keep the last composited frame until both endpoints arrive. Never block the UI
             // thread or let an unresponsive provider hold up the native window.
-            if i.outgoing.is_some() && self.plugins.island_frame().is_none()
+            if !i.open && i.outgoing.is_some() && self.plugins.island_frame().is_none()
                 && i.last.elapsed().as_millis() < 40 { return; }
             i.step();
         }
@@ -1245,9 +1277,9 @@ impl App {
     /// 切到正在播放的应用；它收在托盘里时重新打开
     fn isle_player(&mut self) {
         let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return };
-        if let Some(h) = self.wins.iter().find(|w| w.aumid.to_lowercase() == app || w.exe.to_lowercase().ends_with(&app)).map(|w| w.hwnd) { return self.win_show(h); }
+        if let Some(h) = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| w.hwnd) { return self.win_show(h); }
         if app.contains('!') { return tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); }
-        let it = crate::dock::flat(&self.dock.items).find(|i| i.key.to_lowercase().ends_with(&app) || i.target.to_lowercase().ends_with(&app)).cloned();
+        let it = crate::dock::flat(&self.dock.items).find(|i| same_app(&app, &i.target, &i.key)).cloned();
         if let Some(it) = it { self.start_app(&it); }
     }
 
@@ -1270,8 +1302,8 @@ impl App {
     pub fn island_draw(&mut self) {
         if self.away() { return self.home(|a| a.island_draw()); }
         let full = self.full;
+        if !full && self.island.as_ref().is_some_and(|i| i.pending_layout.is_some()) { return; }
         let level = self.level;
-        let compact = self.island_compact();
         let vol = self.accent_fg();
         let header_limit = self.isle_opt("header").min(96) as f32;
         let provider=self.plugins.isle();
@@ -1294,8 +1326,9 @@ impl App {
         let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
         let calm = !self.fx_ok();
         let Some(i) = &mut self.island else { return };
-        if !i.moving() || full || i.flash.is_some() { i.motion_layer = None; i.outgoing = None; }
-        let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };
+        if !i.moving() || full || i.flash.is_some() { i.outgoing = None; }
+        if full || i.flash.is_some() { i.motion_layer = None; }
+        let p = motion::expansion(i.cur.1, hh, i.full.1, i.open && i.resizing_page);
         let old = i.outgoing.as_deref();
         let (small, expanded) = if i.open { (old, current) } else { (current, old) };
         let header = if expanded.is_some_and(|f| !f.header.is_empty()) { header_limit } else { 0. };
@@ -1368,7 +1401,7 @@ impl App {
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
         let top = self.cfg.bar_on() && !self.cfg.low();
-        let y = if notch { 0.0 } else if top { self.cfg.bar_gap + (self.cfg.bar_h - compact.map(|_| hh).unwrap_or(28.0)) / 2.0 } else { 6.0 };
+        let y = if notch { 0.0 } else if top { self.cfg.bar_gap + (self.cfg.bar_h - hh) / 2.0 } else { 6.0 };
         // 悬浮的胶囊：窗口仍从屏幕上沿开始，上面那条空隙也归岛管
         let off = if notch { 0 } else { (y * s).round() as i32 - (2.0 * s) as i32 };
         let lead = off.max(0) as f32 / s;
@@ -1473,7 +1506,7 @@ impl App {
             let left = if shared { r.x } else { (w - i.full.0) / 2.0 };
             R::new(left, r.y - (1.0 - show) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
-        let cache = big && i.moving() && !matches!(act,A::Plug(_));
+        let cache = big && (i.moving() || i.go.active()) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
         i.surf.draw(g, |g| {
@@ -1823,7 +1856,10 @@ impl App {
             self.timer(T_ISLE, delay);
         }
         else if returned { self.untimer(T_ISLE); }
-        if hit != was || line { self.island_draw(); }
+        // The compositor tick already paints hover feedback during a transition.
+        if (hit != was || line) && !self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) {
+            self.island_draw();
+        }
     }
     pub fn island_leave(&mut self) {
         let Some(i) = &mut self.island else { return };
@@ -2076,6 +2112,13 @@ mod hush_tests {
     #[test]
     fn matches_players() {
         let qq = r"C:\Program Files\QQMusic\QQMusic.exe";
+        let soda = r"D:\Apps\Soda Music\4.0.0\SodaMusic.exe";
+        assert!(same_app("汽水音乐", soda, ""));
+        assert!(same_app("汽水音乐", "SodaMusicLauncher.exe", ""));
+        assert!(same_app("SodaMusic", soda, ""));
+        assert!(!same_app("汽水音乐", "NotSodaMusic.exe", ""));
+        assert!(!same_app("汽水音乐", qq, ""));
+        assert!(same_app("Tencent.QQMusic", qq, ""));
         assert!(same_app("QQMusic.exe", qq, "") && same_app("qqmusic.EXE", qq, "x"));
         assert!(same_app("Chrome", r"C:\a\chrome.exe", "Chrome"));
         assert!(!same_app("", "", "") && !same_app("Music.exe", qq, ""));

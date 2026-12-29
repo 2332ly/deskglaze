@@ -3049,7 +3049,7 @@ impl App {
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
             NOTE_PLUGIN => {
-                let changed = self.plugins.drain(self.ctl);
+                let (changed, frame) = self.plugins.drain(self.ctl);
                 self.plugin_requests();
                 let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
@@ -3076,8 +3076,9 @@ impl App {
                         if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
                         else { self.command(&t, &a); }
                     }
-                } else if hints_dirty {
-                    self.draw_prefs();
+                } else {
+                    if frame { self.island_update(); self.anim(); }
+                    if hints_dirty { self.draw_prefs(); }
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
                 self.dock_pokes();
