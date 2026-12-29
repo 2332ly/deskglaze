@@ -6,9 +6,28 @@
 
 [**Download DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases) · [简体中文](README.md)
 
-[Getting started](#getting-started) · [Settings](#settings) · [Plugins](#plugins) · [Updates and backups](#updates-and-backups) · [Build from source](#build-from-source)
+[Getting started](#getting-started) · [Preview](#preview) · [Settings](#settings) · [Plugins](#plugins) · [Updates and backups](#updates-and-backups) · [Build from source](#build-from-source)
 
 </div>
+
+## Getting started
+
+1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
+2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles and explore the desktop. **Start when I sign in** and **Allow control of administrator windows** are preselected under **Essentials** on first launch. You can turn either off before confirming on the last page. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+
+Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
+
+| Task | How |
+| --- | --- |
+| Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
+| Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
+| Launch at login | Enable **Start when I sign in** under **System → General** |
+| Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations → Genie effect**. Approve the Windows prompt to install the helper. |
+| Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
+| **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
+
+> This guide and the previews follow `main`. The Windows taskbar layout, the window switcher and WebDAV backups need [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) or later.
 
 ## Preview
 
@@ -35,25 +54,6 @@ Want network speed in the top bar, album art in the Dock or sticky notes on your
 Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
 
 ![A scroll through the plugin store followed by the top bar controls and desktop interactions for Youtuan, Origami Pets, Capybara, Desktop aquarium, Dock pinball, Falling Seasons and Wooden fish, shown in Chinese](assets/fun-zh.gif)
-
-## Getting started
-
-1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
-2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
-3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles and explore the desktop. **Start when I sign in** and **Allow control of administrator windows** are preselected under **Essentials** on first launch. You can turn either off before confirming on the last page. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
-
-Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
-
-| Task | How |
-| --- | --- |
-| Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
-| Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
-| Launch at login | Enable **Start when I sign in** under **System → General** |
-| Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations → Genie effect**. Approve the Windows prompt to install the helper. |
-| Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
-| **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
-
-> This guide and the previews follow `main`. The Windows taskbar layout, the window switcher and WebDAV backups need [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) or later.
 
 ## Settings
 
