@@ -1508,7 +1508,8 @@ impl App {
     }
     /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
     pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
-        let own = if self.arts.is_empty() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || {
+        // 安全删除硬件由 Explorer 托管，不能替换成文件夹图标。
+        let own = if self.arts.is_empty() || i.hotplug() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || {
             // 和 Item::names 一样，不照 java、python 找
             let exe = if tasks::host(&i.exe).is_some() { String::new() } else { crate::iconset::prog(&i.exe) };
             vec![exe, i.aumid.clone()]

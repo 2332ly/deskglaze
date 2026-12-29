@@ -1058,7 +1058,10 @@ impl App {
         // 左键改成直接打开它：有窗口就切过去，没有就再启动一次（这类常驻程序再启动多半是把自己的窗口叫出来）
         if i.cbmsg == 0 {
             if !matches!(ph, tray::Phase::Up) { return; }
-            if i.exe.to_lowercase().ends_with("\\securityhealthsystray.exe") {
+            if i.hotplug() {
+                // 只收到图标更新、没有点击回调时，交给系统的安全删除硬件对话框。
+                if btn < 2 { tasks::launch(r"%SystemRoot%\System32\rundll32.exe", "shell32.dll,Control_RunDLL hotplug.dll"); }
+            } else if i.exe.to_lowercase().ends_with("\\securityhealthsystray.exe") {
                 if btn < 2 { tasks::launch("windowsdefender:", ""); }
             } else if btn == 0 && !i.exe.is_empty() {
                 match self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(&i.exe)).map(|w| w.hwnd) {
@@ -1319,8 +1322,6 @@ pub fn tray_drop_pop(px: f32, py: f32, pw: f32, ph: f32, peers: usize, insert: b
     Some((row * 6 + col).min(peers))
 }
 
-/// explorer 自己的音量 / 网络图标由控制中心代替
-/// 用 rev 判断有没有图：快照会省去已缓存图标的像素，px 为空不代表没有图
 impl crate::config::Config {
     /// (直接显示的, 收进「更多」的)，都是 tray 里的下标
     pub fn tray_split(&self, tray: &[tray::Icon]) -> (Vec<usize>, Vec<usize>) {
@@ -1363,7 +1364,9 @@ impl crate::config::Config {
         if tray::twin(i, all) || self.trays.iter().any(|t| t.0 == own) || self.tray_order.iter().any(|k| *k == own) { own } else { i.key() }
     }
 }
-pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 &&!i.exe.to_lowercase().ends_with("\\explorer.exe") }
+/// Explorer 的音量、网络等由控制中心代替，保留「安全删除硬件」入口。
+/// 快照会省去已缓存图标的像素，用 rev 判断有没有图。
+pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 && (!i.explorer() || i.hotplug()) }
 
 /// 任务按钮底部的进度条
 fn gauge(g: &Gfx, q: R, t: &tray::Task, apart: Option<&mut Vec<R>>) {
