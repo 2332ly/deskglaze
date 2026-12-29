@@ -68,7 +68,7 @@ pub enum Act {
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -79,7 +79,7 @@ pub enum Act {
 }
 
 #[derive(Clone, Debug)]
-pub struct Mi { text: String, hint: String, act: Act, check: bool, on: bool, kind: u8 }
+pub struct Mi { text: String, hint: String, pub(crate) act: Act, check: bool, on: bool, kind: u8 }
 pub fn mi(t: &str, a: Act) -> Mi { Mi { text: t.into(), hint: String::new(), act: a, check: false, on: true, kind: 0 } }
 pub fn sep() -> Mi { Mi { kind: 1, ..mi("", Act::None) } }
 fn head(t: &str) -> Mi { Mi { kind: 2, on: false, ..mi(t, Act::None) } }
@@ -370,6 +370,8 @@ pub struct Popup {
     /// 商店、插件页选中的分类，见 Shop::fits
     pub shop: String,
     pub plug: String,
+    /// 从商店列表进入插件详情页前记住的滚动位置，返回商店时恢复
+    pub store_scroll: f32,
     pub focus: Option<String>,
     /// 插件文本框的草稿。别的插件保存时不能一起写出去。
     pub draft: Option<String>,
@@ -441,7 +443,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -721,20 +723,10 @@ impl App {
     /// 顶栏空白处的右键菜单：自动隐藏优先作用于顶栏，并与 Dock 开关明确区分
     pub fn bar_self_menu(&self) -> Vec<Mi> { bar_menu_items(&self.cfg, &self.id, !self.rest.is_empty()) }
     pub fn plugin_menu(&self, i: usize) -> Vec<Mi> {
-        let Some(p) = self.plugins.list.get(i) else { return vec![] };
-        let mut v = vec![head(&p.name)];
-        if !p.err.is_empty() { v.push(Mi { kind: 3, on: false, ..mi(&shorten(&p.err, 60), Act::None) }); }
-        for (key,title) in p.ext.commands() { v.push(mi(title,Act::PlugAct(p.id.clone(),key.clone()))); }
-        for l in p.menu() {
-            let t = shorten(&l.text, 60);
-            let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == l.open);
-            v.push(if l.sep { sep() } else if let Some(c) = media { mi(&t, Act::Media(c as u8)) } else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)) } else if !l.act.is_empty() { mi(&t, Act::PlugAct(p.id.clone(), l.act)) } else if l.refresh { mi(&t, Act::PlugRun(p.id.clone())) } else { Mi { kind: 3, on: false, ..mi(&t, Act::None) } });
-        }
-        v.push(sep());
-        if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
-        if p.alive() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
-        v.push(mi(t!("menu.plugin.off"), Act::Plug(p.id.clone())));
-        v
+        self.plugins.list.get(i).map_or_else(Vec::new, plugin_menu_for)
+    }
+    pub fn layer_plugin_menu(&self, i: usize, x: f32, y: f32) -> Vec<Mi> {
+        self.plugins.list.get(i).map_or_else(Vec::new, |p| layer_plugin_menu_for(p, x, y))
     }
 
     /// 读取传统程序菜单栏中某一项的内容
@@ -2411,9 +2403,11 @@ impl App {
                     p.sel_all = false;
                     self.run(a.clone());
                     if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
-                        p.cursor.move_to(Motion::Click(m.0, m.1), extend);
-                        p.drag = Some((r, a));
-                        unsafe { SetCapture(p.surf.hwnd); }
+                        if !matches!(&a, Act::PlugFocus(k) if p.focus.as_ref() != Some(k)) {
+                            p.cursor.move_to(Motion::Click(m.0, m.1), extend);
+                            p.drag = Some((r, a));
+                            unsafe { SetCapture(p.surf.hwnd); }
+                        }
                     }
                     return self.draw_pop();
                 }
@@ -2755,6 +2749,9 @@ impl App {
             }
             (VK_RETURN, Kind::Settings) if multiline => self.edit(Edit::Insert("\n")),
             (VK_BACK | VK_DELETE, Kind::Settings) if editing => self.edit(erase),
+            (VK_ESCAPE, Kind::Settings) if !editing && p.page.as_deref().and_then(crate::store::detail_id).is_some() => {
+                self.setting(Act::PlugPage(crate::store::PAGE.into()));
+            }
             (VK_RETURN | VK_ESCAPE, Kind::Settings) => { self.commit(); }
             // 应用面板方向键导航（非起名输入模式）
             (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN, Kind::Apps) if !crate::launcher::naming(p) => self.apps_nav_key(k),
@@ -3019,6 +3016,8 @@ impl App {
             // 自己的更新横幅，不在系统的通知列表里
             Act::NoteOpen(i, _) if crate::update::own_note(*i) => return self.update_open(*i),
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
+            Act::PlugSub(_) => { self.cascade_current(&a, false); return; }
+            Act::PlugPanel(id, x, y) => { let (id, x, y) = (id.clone(), *x, *y); self.close_pop(); self.open_panel(&id, At::Point(x, y)); return; }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {
                 let id = id.clone();
@@ -3199,6 +3198,10 @@ impl App {
             Act::PlugFieldDrop(k) => {
                 if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { return; }
                 let Some(page) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
+                if !self.plugin_text_visible(&page, k) {
+                    self.sanitize_prefs_plugin_edit();
+                    return self.draw_pop();
+                }
                 let Some(opts) = self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.field_opts.get(k)).cloned().filter(|v| !v.is_empty()) else { return };
                 let cur = self.prefs_mut().and_then(|p| p.draft.clone().filter(|_| p.focus.as_deref() == Some(k.as_str())))
                     .or_else(|| self.cfg.val(&page, k).map(str::to_string))
@@ -3691,13 +3694,14 @@ impl App {
 
     /// 哪些菜单项支持鼠标悬停自动级联展开二级菜单（确认框如删除/关机需点击才展开，防止误扫弹出）
     fn has_hover_submenu(&self, a: &Act) -> bool {
-        matches!(a, Act::Group(crate::launcher::Do::SortMenu(_) | crate::launcher::Do::To(_)) | Act::KindMenu(_) | Act::Sub(..))
+        matches!(a, Act::Group(crate::launcher::Do::SortMenu(_) | crate::launcher::Do::To(_)) | Act::KindMenu(_) | Act::Sub(..) | Act::PlugSub(_))
     }
 
     /// 构造某菜单项对应的级联二级菜单条目；返回 None 表示不是二级菜单项
     fn menu_child_items(&self, a: &Act, hover: bool) -> Option<Vec<Mi>> {
         use crate::launcher::{Do, Sort};
         match a {
+            Act::PlugSub(v) => (!v.is_empty()).then(|| v.clone()),
             Act::Group(Do::SortMenu(n)) => Some(vec![
                 mi(t!("apps.sort.name"), Act::Group(Do::Sort(n.clone(), Sort::NameAsc))),
                 mi(t!("apps.sort.name_desc"), Act::Group(Do::Sort(n.clone(), Sort::NameDesc))),
@@ -4092,6 +4096,48 @@ pub fn bar_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec
     v
 }
 
+fn plug_line_mi(id: &str, l: crate::plugin::Line) -> Mi {
+    if l.sep { return sep(); }
+    let t = shorten(&l.text, 60);
+    if !l.sub.is_empty() {
+        let kids = l.sub.into_iter().map(|c| plug_line_mi(id, c)).collect();
+        return mi(&t, Act::PlugSub(kids)).hint("›").check(l.check);
+    }
+    let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == l.open);
+    if let Some(c) = media { mi(&t, Act::Media(c as u8)).check(l.check) }
+    else if !l.open.is_empty() { mi(&t, Act::Launch(l.open, l.args)).check(l.check) }
+    else if !l.act.is_empty() { mi(&t, Act::PlugAct(id.into(), l.act)).check(l.check) }
+    else if l.refresh { mi(&t, Act::PlugRun(id.into())).check(l.check) }
+    else { Mi { kind: 3, on: false, ..mi(&t, Act::None).check(l.check) } }
+}
+
+fn plugin_menu_body(p: &crate::plugin::Plugin) -> Vec<Mi> {
+    let mut v = vec![head(&p.name)];
+    if !p.err.is_empty() { v.push(Mi { kind: 3, on: false, ..mi(&shorten(&p.err, 60), Act::None) }); }
+    for (key, title) in p.ext.commands() { v.push(mi(title, Act::PlugAct(p.id.clone(), key.clone()))); }
+    for l in p.menu() { v.push(plug_line_mi(&p.id, l)); }
+    v
+}
+
+fn plugin_menu_for(p: &crate::plugin::Plugin) -> Vec<Mi> {
+    let mut v = plugin_menu_body(p);
+    v.push(sep());
+    if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
+    if p.alive() { v.push(mi(t!("menu.plugin.refresh"), Act::PlugRun(p.id.clone()))); }
+    v.push(mi(t!("menu.plugin.off"), Act::Plug(p.id.clone())));
+    v
+}
+
+fn layer_plugin_menu_for(p: &crate::plugin::Plugin, x: f32, y: f32) -> Vec<Mi> {
+    let mut v = plugin_menu_body(p);
+    if p.panel == "custom" || p.has_prefs() {
+        v.push(sep());
+        if p.panel == "custom" { v.push(mi(t!("menu.plugin.panel"), Act::PlugPanel(p.id.clone(), x, y))); }
+        if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
+    }
+    v
+}
+
 #[allow(dead_code)]
 fn _i(_: Instant) {}
 
@@ -4375,5 +4421,42 @@ mod tests {
         assert!(is_recent_system_note(&sys, now));
         assert!(!is_recent_system_note(&old, now));
         assert!(!is_recent_system_note(&loc, now));
+    }
+    #[test]
+    fn layer_plugin_menu_omits_refresh_and_disable_and_supports_submenu() {
+        let mut p = crate::plugin::Plugin::test_parse("pet", "name=桌面宠物\njs=main.js\npanel=custom\nset=speed | 速度 | slider 1 5 1 2\n");
+        let crate::live::What::Out(o) = crate::live::parse(r#"{"t":"out","id":"pet","menu":[{"text":"速度","items":[{"text":"慢","act":"s:1","check":true},{"text":"快","act":"s:2","check":false}]},{"text":"静坐","act":"sit","check":true}]}"#).unwrap().what else { panic!() };
+        p.test_put(*o);
+
+        let layer = layer_plugin_menu_for(&p, 320.0, 240.0);
+        // 桌面图层右键不包含停用（Act::Plug）与刷新（Act::PlugRun）
+        assert!(!layer.iter().any(|m| matches!(m.act, Act::Plug(_) | Act::PlugRun(_))));
+        assert!(layer.iter().any(|m| matches!(&m.act, Act::PlugPanel(id, x, y) if id == "pet" && *x == 320.0 && *y == 240.0)));
+        assert!(layer.iter().any(|m| matches!(&m.act, Act::PlugPage(id) if id == "pet")));
+        let sub = layer.iter().find(|m| m.text == "速度").unwrap();
+        assert_eq!(sub.hint, "›");
+        let Act::PlugSub(kids) = &sub.act else { panic!("expected PlugSub") };
+        assert_eq!(kids.len(), 2);
+        assert!(kids[0].check && !kids[1].check);
+        assert!(layer.iter().any(|m| m.text == "静坐" && m.check));
+
+        // 顶栏/Dock 菜单保留 JS 插件异常恢复用的「立即刷新」与「停用此插件」
+        let bar_js = plugin_menu_for(&p);
+        assert!(bar_js.iter().any(|m| matches!(&m.act, Act::PlugRun(id) if id == "pet")));
+        assert!(bar_js.iter().any(|m| matches!(&m.act, Act::Plug(id) if id == "pet")));
+
+        // 同时带 items 和旧宿主回退 act 时，新宿主优先构造悬停二级子菜单 Act::PlugSub
+        let crate::live::What::Out(o_fb) = crate::live::parse(r#"{"t":"out","id":"pet","menu":[{"text":"形态","act":"next_form","check":true,"items":[{"text":"飞机","act":"f:1","check":true}]}]}"#).unwrap().what else { panic!() };
+        p.test_put(*o_fb);
+        let with_fb = layer_plugin_menu_for(&p, 100.0, 100.0);
+        let fb_sub = with_fb.iter().find(|m| m.text == "形态").unwrap();
+        assert_eq!(fb_sub.hint, "›");
+        assert!(fb_sub.check);
+        assert!(matches!(&fb_sub.act, Act::PlugSub(k) if k.len() == 1 && k[0].text == "飞机"));
+
+        // 传统 run= 插件在顶栏菜单仍保留「立即刷新」
+        let run_p = crate::plugin::Plugin::test_parse("script", "name=脚本\nrun=echo hi\n");
+        let bar_run = plugin_menu_for(&run_p);
+        assert!(bar_run.iter().any(|m| matches!(&m.act, Act::PlugRun(id) if id == "script")));
     }
 }

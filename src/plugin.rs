@@ -33,17 +33,72 @@ pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
 pub const PERMISSIONS: &[&str]=&["net","run","window","media","layer","layout","ipc","bus","audio","clipboard","apps","files","wallpaper","island","notifications","manage","devices"];
 pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if PERMISSIONS.contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
+/// 单个权限的白话说法
+pub fn perm_label(p: &str) -> &'static str {
+    match p {
+        "net" => t!("perm.net"),
+        "run" => t!("perm.run"),
+        "media" => t!("perm.media"),
+        "layer" => t!("perm.layer"),
+        "layout" => t!("perm.layout"),
+        "ipc" => t!("perm.ipc"),
+        "bus" => t!("perm.bus"),
+        "audio" => t!("perm.audio"),
+        "clipboard" => t!("perm.clipboard"),
+        "apps" => t!("perm.apps"),
+        "files" => t!("perm.files"),
+        "wallpaper" => t!("perm.wallpaper"),
+        "island" => t!("perm.island"),
+        "notifications" => t!("perm.notifications"),
+        "manage" => t!("perm.manage"),
+        "devices" => t!("perm.devices"),
+        _ => t!("perm.window"),
+    }
+}
+/// 单个权限的精简短词（商店卡片角标与详情页条目名）
+pub fn perm_short(p: &str) -> &'static str {
+    match p {
+        "net" => t!("perm.short.net"),
+        "run" => t!("perm.short.run"),
+        "media" => t!("perm.short.media"),
+        "layer" => t!("perm.short.layer"),
+        "layout" => t!("perm.short.layout"),
+        "ipc" => t!("perm.short.ipc"),
+        "bus" => t!("perm.short.bus"),
+        "audio" => t!("perm.short.audio"),
+        "clipboard" => t!("perm.short.clipboard"),
+        "apps" => t!("perm.short.apps"),
+        "files" => t!("perm.short.files"),
+        "wallpaper" => t!("perm.short.wallpaper"),
+        "island" => t!("perm.short.island"),
+        "notifications" => t!("perm.short.notifications"),
+        "manage" => t!("perm.short.manage"),
+        "devices" => t!("perm.short.devices"),
+        _ => t!("perm.short.window"),
+    }
+}
 /// 权限的白话说法
-pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| match p.as_str() { "net" => t!("perm.net"), "run" => t!("perm.run"), "media" => t!("perm.media"), "layer" => t!("perm.layer"), "layout" => t!("perm.layout"), "ipc" => t!("perm.ipc"), "bus" => t!("perm.bus"), "audio" => t!("perm.audio"), "clipboard" => t!("perm.clipboard"), "apps" => t!("perm.apps"), "files" => t!("perm.files"), "wallpaper" => t!("perm.wallpaper"), "island" => t!("perm.island"), "notifications" => t!("perm.notifications"), "manage" => t!("perm.manage"), "devices" => t!("perm.devices"), _ => t!("perm.window") }).collect::<Vec<_>>().join(" · ") }
-/// 版本号只留能显示的一小段
-pub fn ver(s: &str) -> String { s.trim().trim_start_matches('v').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).take(16).collect() }
+pub fn perm_text(v: &[String]) -> String { v.iter().map(|p| perm_label(p)).collect::<Vec<_>>().join(" · ") }
+/// 版本号只留能显示的一小段（UI 展示用）
+pub fn ver(s: &str) -> String { s.trim().trim_start_matches('v').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).take(24).collect() }
+/// 严格版本比较键：保留原始有效字符不删减，并显式区分原文键（r:）与超长摘要键（h:），避免字符归一化或长度截断碰撞
+pub fn ver_key(s: &str) -> String {
+    let raw: String = s.trim().trim_start_matches('v').chars().filter(|c| !c.is_control()).collect();
+    if raw.is_empty() {
+        String::new()
+    } else if raw.len() <= 64 {
+        format!("r:{raw}")
+    } else {
+        format!("h:{}", crate::store::sha(raw.as_bytes()))
+    }
+}
 /// 两次 wake 至少隔这么久：写了过去的时间也不会一直跑
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 每个插件十分钟内最多弹几条提醒
 const SAYS: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8>, /** 大于 0 时在顶栏显示为圆角输入框胶囊样式（逻辑宽度） */ pub box_w: f32 }
+pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 菜单项勾选态 */ pub check: bool, /** 级联二级子菜单 */ pub sub: Vec<Line>, /** 0..100 */ pub value: Option<u8>, /** 大于 0 时在顶栏显示为圆角输入框胶囊样式（逻辑宽度） */ pub box_w: f32 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place { #[default] Bar, Dock, Island }
@@ -101,7 +156,7 @@ pub struct SlotSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ctl { Switch, Slider { lo: f32, hi: f32, step: f32, unit: String }, Choice(Vec<(String, String)>), Color, Text }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, writable: bool }
+pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, pub when: Vec<(String, std::sync::Arc<[String]>)>, writable: bool }
 /// 用更宽的中间值，避免有限的上下界相减或乘 100 后溢出。细步长不能舍入到分位。
 pub fn snap(lo: f32, hi: f32, step: f32, value: f64) -> f32 {
     let (a, b, d) = (lo as f64, hi as f64, step as f64);
@@ -167,7 +222,7 @@ pub(crate) fn field(s: &str) -> Option<Field> {
         "text" => (Ctl::Text, a.to_string()),
         _ => return None,
     };
-    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, writable: true })
+    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, when: vec![], writable: true })
 }
 
 /// 只展开清单原文中的引用。设置内容不能再次引用别的字段，导致级联替换。
@@ -208,6 +263,7 @@ pub fn line(s: &str) -> Line {
             "args" => l.args = v.into(),
             "act" => l.act = v.chars().filter(|c| !c.is_control()).take(100).collect(),
             "refresh" => l.refresh = true,
+            "check" => l.check = v != "0",
             "value" => l.value = v.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8),
             "box" => l.box_w = if v.is_empty() { 160.0 } else { v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(60.0, 320.0)) },
             _ => return plain(),
@@ -304,14 +360,23 @@ pub struct Plugin {
     generation: u64,
     pub id: String,
     src: String,
+    lang: String,
     pub dir: PathBuf,
     pub fields: Vec<Field>,
     color: Option<u32>,
     pub name: String,
     pub desc: String,
+    /// 多段落完整简介（about= / about.en=）
+    pub about: Vec<String>,
+    /// 作者备注（note= / note.en=）
+    pub notes: Vec<String>,
+    /// 当前版本更新内容（news= / news.en=）
+    pub news: Vec<String>,
     /// 分类，和商店里的一样
     pub tag: String,
     pub version: String,
+    /// 用于跨源严格比对的版本键（不因 24 字符展示截断而碰撞）
+    pub version_key: String,
     /// 至少需要的能力版本，没写是 0
     pub api: u32,
     /// 声明的权限：net、run、window
@@ -415,9 +480,13 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    #[cfg(test)]
+    pub(crate) fn test_parse(id: &str, src: &str) -> Plugin { Self::parse(id, PathBuf::new(), src.into(), &[]) }
+    #[cfg(test)]
+    pub(crate) fn test_put(&mut self, o: crate::live::Out) { self.put(o, false); }
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin { Self::parse_in(crate::lang::code(), id, dir, src, sets) }
-    fn parse_in(code: &str, id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, slot_max: 600.0, dir, ..Default::default() };
+    pub(crate) fn parse_in(code: &str, id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
+        let mut p = Plugin { id: id.into(), lang: code.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, slot_max: 600.0, dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         // 提供者角色由静态声明决定，选项的先后顺序不影响解析。
         if lines().any(|l| l == ("provides", "island-host")) {
@@ -453,13 +522,61 @@ impl Plugin {
                 }
             }
         }
+        // when=子键1,子键2:父键=值1,值2；条件不满足时在设置页折叠隐藏，旧版主程序会自动忽略
+        // 有界解析：最多 64 条规则、每条最多 16 个去重并规范化的允许值、单字段最多 8 条条件，允许值列表按 Rc 共享
+        for (_, v) in lines().filter(|l| l.0 == "when").take(64) {
+            let Some((targets, cond)) = v.split_once(':') else { continue };
+            let Some((pk, raw_vals)) = cond.split_once('=') else { continue };
+            let pk = pk.trim();
+            let Some(parent_ctl) = p.fields.iter().find(|f| f.key == pk).cloned() else { continue };
+            let mut allow_vec: Vec<String> = vec![];
+            for raw in raw_vals.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let val = parent_ctl.check(raw).unwrap_or_else(|| raw.to_string());
+                if !allow_vec.iter().any(|x| x == &val) {
+                    allow_vec.push(val);
+                    if allow_vec.len() == 16 { break; }
+                }
+            }
+            if allow_vec.is_empty() { continue; }
+            let allow: std::sync::Arc<[String]> = allow_vec.into();
+            let mut seen_mask: u64 = 0;
+            for tk in targets.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != pk) {
+                let Some((idx, f)) = p.fields.iter_mut().enumerate().find(|(_, f)| f.key == tk) else { continue };
+                let bit = 1u64 << idx;
+                if seen_mask & bit != 0 { continue; }
+                seen_mask |= bit;
+                if let Some(slot) = f.when.iter_mut().find(|(k, _)| k == pk) {
+                    slot.1 = allow.clone();
+                } else if f.when.len() < 8 {
+                    f.when.push((pk.to_string(), allow.clone()));
+                }
+            }
+        }
+        // 完整简介、作者备注与版本更新说明：取原文不展开 {@字段}，有当前语言非空行则整组采用，否则回退无后缀默认行
+        let prose = |key: &str, max_lines: usize, max_chars: usize| -> Vec<String> {
+            let localized = format!("{key}.{code}");
+            let collect = |want: &str| -> Vec<String> {
+                lines()
+                    .filter(|(k, _)| *k == want)
+                    .map(|(_, raw)| raw.chars().filter(|c| !c.is_control()).take(max_chars).collect::<String>())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(max_lines)
+                    .collect()
+            };
+            let own = collect(&localized);
+            if !own.is_empty() { own } else { collect(key) }
+        };
+        p.about = prose("about", 8, 400);
+        p.notes = prose("note", 6, 320);
+        p.news = prose("news", 6, 320);
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
         let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
             (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        for (k, v) in lines().filter(|l| !matches!(l.0, "set" | "def")) {
-            let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
+        for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "def" | "when" | "about" | "note" | "news")) {
+            let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
@@ -469,7 +586,7 @@ impl Plugin {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
                 "tag" => p.tag = v.into(),
-                "version" => p.version = ver(v),
+                "version" => { p.version = ver(v); p.version_key = ver_key(v); }
                 "api" => p.api = n,
                 "permissions" => {
                     p.perms = perms(v);
@@ -537,7 +654,7 @@ impl Plugin {
         p.isle_ok = !sets.iter().any(|s| s.0 == id && s.1 == ISLE_ON && s.2 == "0");
         // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
         let network = |v: &str| v.contains("{down}") || v.contains("{up}");
-        if (lines().any(|(k, v)| k != "def" && network(v)) || p.fields.iter().any(|f| network(&f.def))) && !p.fields.iter().any(|f| f.key == NIC) {
+        if (lines().any(|(k, v)| !matches!(k.split('.').next().unwrap_or(""), "def" | "when" | "about" | "note" | "news") && network(v)) || p.fields.iter().any(|f| network(&f.def))) && !p.fields.iter().any(|f| f.key == NIC) {
             p.nic = Some(sets.iter().find(|s| s.0 == id && s.1 == NIC).map(|s| s.2.clone()).unwrap_or_default());
         }
         // 0 = 只运行一次；脚本最快 5 秒一次
@@ -627,6 +744,43 @@ impl Plugin {
         self.id == LEGACY_ISLE && self.is_provider() && self.js.is_empty()
     }
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on || self.is_provider() || self.ext.dock.is_some() || self.ext.commands().next().is_some() || !self.js.is_empty() || !self.ext.diagnostics.is_empty() }
+    /// 条件设置折叠：所有 when 约束均满足且父字段自身可见时返回 true；未知父键或自引用退化为显示，共享父节点经栈上备忘录去重，循环依赖按访问栈与深度上限安全拦截
+    pub fn field_shown<'a>(&self, f: &Field, mut val: impl FnMut(&str) -> Option<&'a str>) -> bool {
+        let mut memo = [None; 48];
+        self.field_shown_memo(f, &mut val, &mut memo, 0, 0)
+    }
+    /// 批量计算所有字段可见性，整页共享同一份 48 槽栈上备忘录（无堆分配），避免多层共享依赖重复递归
+    pub fn fields_shown<'a>(&self, mut val: impl FnMut(&str) -> Option<&'a str>) -> [bool; 48] {
+        let mut memo = [None; 48];
+        let mut out = [false; 48];
+        for (i, f) in self.fields.iter().take(48).enumerate() {
+            out[i] = self.field_shown_memo(f, &mut val, &mut memo, 0, 0);
+        }
+        out
+    }
+    fn field_shown_memo<'a>(&self, f: &Field, val: &mut impl FnMut(&str) -> Option<&'a str>, memo: &mut [Option<bool>; 48], visiting: u64, depth: u8) -> bool {
+        if depth > 48 { return false; }
+        let own_idx = self.fields.iter().position(|x| std::ptr::eq(x, f)).filter(|&i| i < 48);
+        if let Some(i) = own_idx {
+            if let Some(cached) = memo[i] { return cached; }
+            if visiting & (1u64 << i) != 0 { return false; }
+        }
+        let next_visiting = own_idx.map_or(visiting, |i| visiting | (1u64 << i));
+        let ok = f.when.iter().all(|(k, allow)| {
+            let Some(pidx) = self.fields.iter().position(|p| p.key == *k && p.key != f.key) else { return true };
+            if pidx < 48 && next_visiting & (1u64 << pidx) != 0 { return false; }
+            let parent = &self.fields[pidx];
+            if !self.field_shown_memo(parent, val, memo, next_visiting, depth + 1) { return false; }
+            let v = match val(k) { Some(v) => v, None => parent.def.as_str() };
+            allow.iter().any(|a| a == v) || match parent.ctl {
+                Ctl::Choice(_) => false,
+                Ctl::Text if !v.chars().any(char::is_control) && v.len() <= 300 => false,
+                _ => parent.check(v).is_some_and(|c| allow.iter().any(|a| a == &c)),
+            }
+        });
+        if let Some(i) = own_idx { memo[i] = Some(ok); }
+        ok
+    }
     /// 校验脚本回写的设置项：只认 plugin.ini 中声明过的字段，并按控件类型规范化
     pub fn check_set(&self, k: &str, v: &str) -> Option<String> {
         check_write(&self.fields, k, v)
@@ -662,8 +816,11 @@ impl Plugin {
     pub fn isle_text(&self) -> &str { Some(self.isle_bar().text.as_str()).filter(|t| !t.is_empty()).unwrap_or(&self.name) }
     pub fn isle_sub(&self) -> &str { self.isle.as_ref().map(|i| i.sub.as_str()).filter(|s| !s.is_empty()).unwrap_or(if self.sub.is_empty() { &self.name } else { &self.sub }) }
     pub fn menu(&self) -> Vec<Line> {
+        fn resolve(l: &Line, d: &str) -> Line {
+            Line { open: l.open.replace("{dir}", d), args: l.args.replace("{dir}", d), sub: l.sub.iter().map(|c| resolve(c, d)).collect(), ..l.clone() }
+        }
         let d = self.dir.to_string_lossy();
-        self.menu.iter().chain(&self.base).map(|l| Line { open: l.open.replace("{dir}", &d), args: l.args.replace("{dir}", &d), ..l.clone() }).collect()
+        self.menu.iter().chain(&self.base).map(|l| resolve(l, &d)).collect()
     }
     /// 面板内容：脚本输出的优先
     pub fn els(&self) -> &[El] { if self.ui.is_empty() { &self.live } else { &self.ui } }
@@ -755,8 +912,13 @@ impl Plugin {
         }
         let now = unix();
         let ok = |t: &str| self.may_open(t);
+        fn scrub(mut l: Line, ok: &impl Fn(&str) -> bool) -> Line {
+            if !ok(&l.open) { l.open.clear(); }
+            l.sub = l.sub.into_iter().map(|c| scrub(c, ok)).collect();
+            l
+        }
         let (menu, ui) = (
-            o.menu.map(|v| v.into_iter().map(|l| if ok(&l.open) { l } else { Line { open: String::new(), ..l } }).collect()),
+            o.menu.map(|v| v.into_iter().map(|l| scrub(l, &ok)).collect()),
             ui.map(|v| v.into_iter().map(|mut e| {
                 if !ok(&e.open) { e.open.clear(); }
                 if !ok(&e.aux_open) { e.aux_open.clear(); }
@@ -1110,12 +1272,13 @@ impl Host {
     /// 扫描插件目录。清单没变的保留运行状态；force 时全部重新运行
     pub fn load(&mut self, c: &crate::config::Config, force: bool) {
         self.sets = c.sets.clone();
+        let cur_lang = crate::lang::code();
         let mut old = std::mem::take(&mut self.list);
         for e in std::fs::read_dir(user_dir()).into_iter().flatten().flatten() {
             let id = e.file_name().to_string_lossy().to_string();
             let Ok(src) = std::fs::read_to_string(e.path().join("plugin.ini")) else { continue };
             let mut insert = |id:&str| {
-                let kept = old.iter().position(|p| p.id == id && p.dir == e.path() && p.src == src && (!force || p.js.is_empty())).map(|i| old.swap_remove(i));
+                let kept = old.iter().position(|p| p.id == id && p.dir == e.path() && p.src == src && p.lang == cur_lang && (!force || p.js.is_empty())).map(|i| old.swap_remove(i));
                 kept.unwrap_or_else(|| Plugin::parse(id, e.path(), src.clone(), &c.sets))
             };
             let p = insert(&id);
@@ -2119,5 +2282,195 @@ mod tests {
         n.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
         n.reset();
         assert!(n.field_opts.is_empty());
+    }
+
+    #[test]
+    fn when_hides_dependent_fields() {
+        let src = "\
+name=折叠测试
+set=chaos | 混沌 | switch 0
+set.en=chaos | Chaos | switch 0
+set=a | 子项甲 | slider 1 10 1 5
+set.en=a | Sub A | slider 1 10 1 5
+set=b | 子项乙 | text hi
+set.en=b | Sub B | text hi
+set=mode | 模式 | choice 甲:a; 乙:b; 丙:c
+set=sub | 模式子项 | text x
+set=free | 独立项 | switch 1
+when=a,b:chaos=1
+when=sub:mode=a,b
+when=free:missing=1
+when=free:free=0
+when=a:chaos={down}
+";
+        for code in ["zh", "en"] {
+            let p = Plugin::parse_in(code, "w", PathBuf::new(), src.into(), &[]);
+            assert!(p.nic.is_none());
+            let f = |k: &str| p.fields.iter().find(|f| f.key == k).unwrap();
+            let rc = |v: &[&str]| std::sync::Arc::<[String]>::from(v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+            // 同一父键重复声明覆盖，不允许无限堆积；{down} 在 switch 上原样保留用于后续不匹配测试
+            assert_eq!(f("a").when, vec![("chaos".into(), rc(&["{down}"]))]);
+            assert_eq!(f("b").when, vec![("chaos".into(), rc(&["1"]))]);
+            assert_eq!(f("sub").when, vec![("mode".into(), rc(&["a", "b"]))]);
+            assert!(f("free").when.is_empty());
+
+            // chaos 默认 0 与显式 0 均隐藏 b；显式 1 显示 b
+            assert!(p.field_shown(f("chaos"), |_| None));
+            assert!(!p.field_shown(f("b"), |_| None));
+            assert!(!p.field_shown(f("b"), |k| (k == "chaos").then_some("0")));
+            assert!(p.field_shown(f("b"), |k| (k == "chaos").then_some("1")));
+            assert!(!p.field_shown(f("a"), |k| (k == "chaos").then_some("1")));
+
+            // 多值 mode=a,b
+            assert!(p.field_shown(f("sub"), |_| None));
+            assert!(p.field_shown(f("sub"), |k| (k == "mode").then_some("b")));
+            assert!(!p.field_shown(f("sub"), |k| (k == "mode").then_some("c")));
+
+            // 未知父键与自引用在解析期被忽略，在运行期也退化为 true
+            assert!(p.field_shown(f("free"), |_| None));
+            let mut ghost = f("free").clone();
+            ghost.when.push(("missing".into(), rc(&["1"])));
+            ghost.when.push(("free".into(), rc(&["0"])));
+            assert!(p.field_shown(&ghost, |_| None));
+        }
+
+        // 级联父链与环安全：a=0 隐藏 b 时 c 也联动隐藏；循环依赖安全返回 false 不死循环
+        let chain = Plugin::parse_in("zh", "c", PathBuf::new(), "\
+set=a | 甲 | switch 0
+set=b | 乙 | switch 1
+set=c | 丙 | text hi
+set=x | 环1 | switch 1
+set=y | 环2 | switch 1
+when=b,b:a=1,1,true
+when=c:b=1
+when=x:y=1
+when=y:x=1
+".into(), &[]);
+        let cf = |k: &str| chain.fields.iter().find(|f| f.key == k).unwrap();
+        assert_eq!(cf("b").when.len(), 1);
+        assert_eq!(cf("b").when[0].1.as_ref(), &["1".to_string()]);
+        assert!(!chain.field_shown(cf("b"), |_| None));
+        assert!(!chain.field_shown(cf("c"), |_| None));
+        assert!(chain.field_shown(cf("c"), |k| (k == "a").then_some("1")));
+        assert!(!chain.field_shown(cf("x"), |_| None));
+        assert!(!chain.field_shown(cf("y"), |_| None));
+
+        // 标准单条件 when=a,b:chaos=1 在 zh/en 下同时控制 a 与 b
+        let simple = "set=chaos | 混沌 | switch 0\nset.en=chaos | Chaos | switch 0\nset=a | 甲 | switch 1\nset.en=a | A | switch 1\nset=b | 乙 | text hi\nset.en=b | B | text hi\nwhen=a,b:chaos=1\n";
+        for code in ["zh", "en"] {
+            let p = Plugin::parse_in(code, "s", PathBuf::new(), simple.into(), &[]);
+            let f = |k: &str| p.fields.iter().find(|f| f.key == k).unwrap();
+            assert!(!p.field_shown(f("a"), |_| None) && !p.field_shown(f("b"), |_| None));
+            assert!(!p.field_shown(f("a"), |k| (k == "chaos").then_some("0")) && !p.field_shown(f("b"), |k| (k == "chaos").then_some("0")));
+            assert!(p.field_shown(f("a"), |k| (k == "chaos").then_some("1")) && p.field_shown(f("b"), |k| (k == "chaos").then_some("1")));
+        }
+
+        // 规范化对称：小写颜色默认/已保存/恢复默认，以及非整数步长且未对齐默认值的滑块均能正确匹配
+        let norm = Plugin::parse_in("zh", "n", PathBuf::new(), "\
+set=tint | 颜色 | color #abcdef
+set=c1 | 色子项 | text hello
+set=num | 数值 | slider 0 1 0.25 0.3
+set=c2 | 滑块子项1 | switch 1
+set=c3 | 滑块子项2 | switch 1
+when=c1:tint=#abcdef
+when=c2:num=0.25
+when=c3:num=0.3
+".into(), &[]);
+        let nf = |k: &str| norm.fields.iter().find(|f| f.key == k).unwrap();
+        assert!(norm.field_shown(nf("c1"), |_| None));
+        assert!(norm.field_shown(nf("c1"), |k| (k == "tint").then_some("#abcdef")));
+        assert!(norm.field_shown(nf("c1"), |k| (k == "tint").then_some("#ABCDEF")));
+        assert!(!norm.field_shown(nf("c1"), |k| (k == "tint").then_some("#112233")));
+        assert!(norm.field_shown(nf("c2"), |_| None));
+        assert!(norm.field_shown(nf("c3"), |_| None));
+        assert!(norm.field_shown(nf("c2"), |k| (k == "num").then_some("0.3")));
+        assert!(!norm.field_shown(nf("c2"), |k| (k == "num").then_some("0.5")));
+
+        // 灵动岛提供者最多允许 48 个字段，when= 同时引用第 1、33、48 个字段时 u64 位图不得移位溢出或遗漏去重
+        let mut src48 = String::from("name=岛\napi=10\nprovides=island-host\nset=gate | 总开关 | switch 0\n");
+        for i in 1..48 {
+            src48.push_str(&format!("set=f{i} | 项{i} | switch 0\n"));
+        }
+        src48.push_str("when=f1,f32,f47,f32:gate=1\n");
+        let p48 = Plugin::parse_in("zh", "isle48", PathBuf::new(), src48, &[]);
+        assert_eq!(p48.fields.len(), 48);
+        for key in ["f1", "f32", "f47"] {
+            let f = p48.fields.iter().find(|f| f.key == key).unwrap();
+            assert!(!p48.field_shown(f, |_| None), "{key} should hide when gate=0");
+            assert!(p48.field_shown(f, |k| (k == "gate").then_some("1")), "{key} should show when gate=1");
+        }
+
+        // 8 层×每层 6 开关共享全连接 DAG（48 字段、42 条 when=）：借助备忘录应在线性边数内完成，绝不指数级重复递归
+        let mut dag_src = String::from("name=网\napi=10\nprovides=island-host\n");
+        for layer in 0..8 {
+            for i in 0..6 {
+                dag_src.push_str(&format!("set=l{layer}_{i} | L{layer}_{i} | switch 1\n"));
+            }
+        }
+        for layer in 1..8 {
+            let targets = (0..6).map(|i| format!("l{layer}_{i}")).collect::<Vec<_>>().join(",");
+            for prev in 0..6 {
+                dag_src.push_str(&format!("when={targets}:l{}_{prev}=1\n", layer - 1));
+            }
+        }
+        let dag = Plugin::parse_in("zh", "dag48", PathBuf::new(), dag_src, &[]);
+        assert_eq!(dag.fields.len(), 48);
+        let mut calls = 0usize;
+        let vis = dag.fields_shown(|_| { calls += 1; None });
+        assert!(vis.iter().all(|&v| v));
+        assert!(calls <= 300, "memoized 48-field 8-layer DAG should evaluate in linear edges, got {calls} calls");
+        // 单独查询最末层字段也经栈上备忘录去重
+        let mut single_calls = 0usize;
+        assert!(dag.field_shown(&dag.fields[47], |_| { single_calls += 1; None }));
+        assert!(single_calls <= 300, "single leaf lookup got {single_calls} calls");
+        // 逆序声明的 9 层依赖链：fields_shown 与逐项 field_shown 结果一致，无顺序依赖或备忘录污染
+        let mut rev_src = String::from("name=逆\n");
+        for i in (0..9).rev() { rev_src.push_str(&format!("set=r{i} | R{i} | switch 1\n")); }
+        for i in 1..9 { rev_src.push_str(&format!("when=r{i}:r{}=1\n", i - 1)); }
+        let rev = Plugin::parse_in("zh", "rev9", PathBuf::new(), rev_src, &[]);
+        let rev_vis = rev.fields_shown(|_| None);
+        for (i, f) in rev.fields.iter().enumerate() {
+            assert!(rev_vis[i] && rev.field_shown(f, |_| None), "reverse layer {i} should be visible");
+        }
+    }
+
+    #[test]
+    fn prose_fields_and_fallback() {
+        let src = "\
+name=示例
+set=foo | 键 | text bar
+about=第一段保留 {@foo} 与 {down}
+about=第二段简介
+about.en=First EN with {@foo} and {up}
+about.en=Second EN
+note=作者提示一
+note=
+note.en=
+news=修复拖拽手感
+news=新增详情页说明
+news.en=Fixed drag feel
+";
+        let zh = Plugin::parse_in("zh", "demo", PathBuf::new(), src.into(), &[]);
+        assert_eq!(zh.lang, "zh");
+        assert_eq!(zh.about, vec!["第一段保留 {@foo} 与 {down}", "第二段简介"]);
+        assert_eq!(zh.notes, vec!["作者提示一"]);
+        assert_eq!(zh.news, vec!["修复拖拽手感", "新增详情页说明"]);
+        assert!(zh.nic.is_none(), "prose 提及 {{down}}/{{up}} 不应误注入网卡设置");
+
+        // 英文下 about.en / news.en 覆盖默认语言；空 note.en= 应安全回退中文默认
+        let en = Plugin::parse_in("en", "demo", PathBuf::new(), src.into(), &[]);
+        assert_eq!(en.lang, "en");
+        assert_eq!(en.about, vec!["First EN with {@foo} and {up}", "Second EN"]);
+        assert_eq!(en.notes, vec!["作者提示一"]);
+        assert_eq!(en.news, vec!["Fixed drag feel"]);
+        assert!(en.nic.is_none());
+        // 三段 6 位合法版本号不因 16 字符截断发生碰撞
+        assert_ne!(ver("123456.123456.120"), ver("123456.123456.121"));
+
+        // 超出行数与字符数上限时按界限截断
+        let many: String = (0..12).map(|i| format!("about={i}-{}\n", "字".repeat(420))).collect();
+        let cap = Plugin::parse_in("zh", "cap", PathBuf::new(), many, &[]);
+        assert_eq!(cap.about.len(), 8);
+        assert_eq!(cap.about[0].chars().count(), 400);
     }
 }

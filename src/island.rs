@@ -1286,8 +1286,7 @@ impl App {
             Do::Keep => s.keep ^= true,
             Do::UpdateProvider => {
                 if let Some(id) = self.plugins.isle().filter(|p| p.needs_island_update()).map(|p| p.id.clone()) {
-                    self.open_plugin_settings(&id);
-                    self.store_list(true, 0);
+                    if self.open_plugin_settings(&id) { self.store_list(true, 0); }
                 }
                 return;
             }

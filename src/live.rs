@@ -218,7 +218,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 35] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act"];
+const KEYS: [&str; 36] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act", "indent"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -249,7 +249,7 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop" | "indent") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
@@ -286,7 +286,8 @@ fn found(o: &JsonObject) -> Option<crate::seek::Found> {
     Some(crate::seek::Found { text: clean("text", 200), sub: clean("sub", 200), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), copy }).filter(|f| !f.text.is_empty())
 }
 /// 顶栏文字、菜单项
-fn line(o: &JsonObject) -> Line {
+fn line(o: &JsonObject) -> Line { line_in(o, 0) }
+fn line_in(o: &JsonObject, depth: u8) -> Line {
     let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
     let value = word(o, "value").parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
     let box_w = get(o, "box").and_then(|v| match v.ValueType().ok()? {
@@ -295,7 +296,12 @@ fn line(o: &JsonObject) -> Line {
         JsonValueType::String => { let s = v.GetString().ok()?.to_string(); Some(if s == "1" || s.eq_ignore_ascii_case("true") { 160.0 } else { s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(60.0, 320.0)) }) }
         _ => None,
     }).unwrap_or(0.0);
-    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", refresh: false, box_w }
+    let chk = word(o, "check");
+    let check = chk == "1" || chk.eq_ignore_ascii_case("true");
+    let sub = if depth == 0 {
+        get(o, "items").map(|v| list(&v, crate::plugin::MENU).iter().map(|c| line_in(c, 1)).collect()).unwrap_or_default()
+    } else { vec![] };
+    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
 pub fn parse(s: &str) -> Option<Msg> {
     let o = JsonObject::Parse(&HSTRING::from(s)).ok()?;
@@ -813,5 +819,19 @@ mod tests {
         let run = ["run".to_string()];
         for t in ["https://a.com", ":settings", ""] { assert!(may_open(&[], t)); }
         for t in ["calc.exe", "file:///c:/x.exe", "runas:cmd", "C:\\a.lnk", "ms-settings:x"] { assert!(!may_open(&[], t) && may_open(&run, t), "{t}"); }
+    }
+    #[test]
+    fn menu_check_submenu_and_ui_indent() {
+        let o = out(r#"{"t":"out","id":"a","menu":[{"text":"速度","check":true,"items":[{"text":"慢","act":"s:1","check":"true"},{"sep":true},{"text":"深层","act":"s:2","check":"1","items":[{"text":"应截断","act":"s:3"}]}]},{"text":"静音","act":"mute","check":false}],"ui":[{"tag":"switch","text":"父项","check":true},{"tag":"slider","text":"子项","indent":true,"min":0,"max":10,"value":5},{"tag":"row","text":"平级","indent":false}]}"#);
+        let m = o.menu.unwrap();
+        assert_eq!(m.len(), 2);
+        assert!(m[0].check && !m[1].check);
+        assert_eq!(m[0].sub.len(), 3);
+        assert_eq!((m[0].sub[0].text.as_str(), m[0].sub[0].act.as_str(), m[0].sub[0].check), ("慢", "s:1", true));
+        assert!(m[0].sub[1].sep);
+        // 子菜单嵌套深度严格限 1 层
+        assert!(m[0].sub[2].check && m[0].sub[2].sub.is_empty());
+        let u = o.ui.unwrap();
+        assert_eq!((u[0].indent, u[1].indent, u[2].indent), (false, true, false));
     }
 }
