@@ -461,6 +461,29 @@ impl Resources {
                     return;
                 }
             }
+            Words if matches!(a, A::Music(_)) && owner.may("media") => {
+                media::get(|n| {
+                    let Some((text, from, to, ratio)) = n.word_progress() else { return };
+                    let width = |s: &str| g.width(s, 14., true);
+                    let w = width(text);
+                    let start = width(&text[..from]);
+                    let end = width(&text[..to]);
+                    let sung = start + (end - start) * ratio;
+                    // 长句自动平移，让当前字保留在可见区内。
+                    let x = if w <= q.w { (q.w - w) / 2. }
+                        else { -(sung - q.w * 0.6).clamp(0., w - q.w) };
+                    let line = R::new(q.x + x, q.y, w + 2., q.h);
+                    g.clip(Some(q));
+                    g.text(text, line, 14., true, Al::L, rgba(0xFFFFFF, 0.52));
+                    if sung > 0. {
+                        g.clip(Some(R::new(line.x, line.y, sung + if sung >= w { 2. } else { 0. }, q.h)));
+                        g.text(text, line, 14., true, Al::L, rgba(0xFFFFFF, 1.));
+                        g.clip(None);
+                    }
+                    g.clip(None);
+                });
+                return;
+            }
             Meter if matches!(a, A::Music(_)) && owner.may("media") => return beats(g, q),
             Notification(n) if a == A::Notes && owner.may("notifications") => {
                 if let Some(logo) = logos.get(n) {

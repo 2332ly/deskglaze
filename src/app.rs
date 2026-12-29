@@ -91,6 +91,7 @@ pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
 const T_TRAY_BLINK: usize = 48;
+pub const T_WORDS: usize = 50;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -800,7 +801,7 @@ fn pick_visible_rect(wr: RECT, ef: Option<RECT>) -> Option<RECT> {
     Some(use_ef.unwrap_or(wr))
 }
 
-fn visible_rect(h: HWND) -> Option<RECT> {
+pub(crate) fn visible_rect(h: HWND) -> Option<RECT> {
     let mut wr = RECT::default();
     unsafe { GetWindowRect(h, &mut wr).ok()?; }
     let mut ef = RECT::default();
@@ -2548,6 +2549,12 @@ impl App {
             Ev::Timer(T_SPARE) => self.icons.spare_drop(),
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
+            Ev::Timer(T_WORDS) => {
+                self.untimer(T_WORDS);
+                if !self.full && self.island.as_ref().is_some_and(|i| i.open && !i.moving() && !i.turning()) {
+                    self.island_draw();
+                }
+            }
             Ev::Timer(T_ANIM) => { self.island_update(); self.anim(); }
             Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.prefs_soon(); }
             Ev::Timer(T_LOAD) => {
@@ -3063,7 +3070,7 @@ impl App {
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
             NOTE_PLUGIN => {
-                let changed = self.plugins.drain(self.ctl);
+                let (changed, frame) = self.plugins.drain(self.ctl);
                 self.plugin_requests();
                 let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
@@ -3090,8 +3097,9 @@ impl App {
                         if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
                         else { self.command(&t, &a); }
                     }
-                } else if hints_dirty {
-                    self.draw_prefs();
+                } else {
+                    if frame { self.island_update(); self.anim(); }
+                    if hints_dirty { self.draw_prefs(); }
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
                 self.dock_pokes();

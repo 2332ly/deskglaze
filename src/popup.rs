@@ -171,13 +171,7 @@ pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
 
 /// 当前媒体会话是否属于这个窗口所在的应用（桌面应用比 exe 名，打包应用比 AUMID）
 pub(crate) fn media_win_matches(app: &str, exe: &str, aumid: &str) -> bool {
-    if crate::island::same_app(app, exe, aumid) { return true; }
-    let a = app.to_lowercase();
-    let a = a.rsplit(['\\', '/']).next().unwrap_or(&a);
-    let a = a.strip_suffix(".exe").unwrap_or(a);
-    let e = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
-    let e = e.strip_suffix(".exe").unwrap_or(&e);
-    !a.is_empty() && a == e
+    crate::island::same_app(app, exe, aumid)
 }
 
 /// DWM 缩略图源尺寸是否有效；最小化窗口有时只剩极小标题栏占位，此时退回「已最小化」提示

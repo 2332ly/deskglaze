@@ -248,10 +248,15 @@ pub fn run() {
                     });
                 }
             }
-            "isle" => {
+            "isle" | "ipage" => {
                 island::FRAMES.lock().unwrap().clear();
-                with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
-                pump(900);
+                if k == "ipage" {
+                    with(|a| a.isle_page(v.parse().unwrap_or(0)));
+                    pump(600);
+                } else {
+                    with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
+                    pump(900);
+                }
                 let mut f = std::mem::take(&mut *island::FRAMES.lock().unwrap());
                 f.sort_by(f32::total_cmp);
                 if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
@@ -1066,6 +1071,32 @@ pub fn run() {
                 with(|a| if let Some(w) = &a.sub { if let Some(r) = w.find(&|a| matches!(a, popup::Act::AppsView(4))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
                 if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); } else { say("没有子菜单".into()); }
             }
+            // Exercise the provider's three stages without moving the user's pointer.
+            "islepeek" => {
+                let mut target = None;
+                with(|a| if let Some(i) = &a.island {
+                    target = Some((i.surf.hwnd.0 as isize, i.surf.w / 2, i.surf.x, i.surf.y));
+                });
+                let Some((h, x, left, top)) = target else { say("没有岛".into()); continue };
+                *CURSOR.lock().unwrap() = Some((left + x, top + 2));
+                emit(Ev::Move(h, x, 2));
+                pump(800);
+                save("peek");
+                with(|a| if let Some(i) = &a.island {
+                    say(format!("预览 {:?} open={}", i.size(), i.open));
+                    let x=i.surf.w/2;
+                    a.island_down(0, x, 2);
+                    a.island_up(0, x, 2);
+                });
+                pump(750);
+                save("panel");
+                with(|a| if let Some(i) = &a.island { say(format!("点击 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = Some((left, top+800));
+                with(|a| a.island_leave());
+                pump(950);
+                with(|a| if let Some(i) = &a.island { say(format!("移出 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = None;
+            }
             // 像真实鼠标一样悬停在灵动岛上
             "islehover" => {
                 let mut p = None;
@@ -1718,6 +1749,15 @@ pub fn run() {
                 // answer before comparing the actual positions of its controls.
                 let tabs = || {
                     pump(650);
+                    // Live playback can invalidate the revision just before sampling.
+                    // Wait only for that reply, never retry a current frame with missing hits.
+                    for _ in 0..10 {
+                        let mut pending = false;
+                        with(|a| pending = a.plugins.isle().is_some_and(|p| !p.js.is_empty())
+                            && a.plugins.island_frame().is_none_or(|f| f.rev != a.plugins.island_rev));
+                        if !pending { break; }
+                        pump(10);
+                    }
                     let mut buttons=vec![];
                     with(|a| if let Some(i)=&a.island {
                         for (q,d) in &i.hits {
@@ -1729,6 +1769,8 @@ pub fn run() {
                     buttons
                 };
                 with(|a| {
+                    // The previous drag-out audit may have scheduled a delayed collapse.
+                    a.isle.keep = true;
                     if let Some(i)=&mut a.island { i.open=true; }
                     a.isle_do(island::Do::Page(island::A::Tools));
                 });
@@ -1756,7 +1798,6 @@ pub fn run() {
             "islemenu" => { with(|a| if let Some(m) = a.isle_now().0.first().and_then(|k| a.isle_menu(*k)) { a.toggle(popup::Kind::Menu(m), popup::At::Point(500.0, 60.0)); }); pump(400); }
             "isles" => with(|a| say(format!("岛 {v}: {:?} 面板={:?}", a.isle_now(), a.panel_id()))),
             "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
-            "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             // 滚轮调音量时的音量条：osd:62，osd:-1 是静音
             "osd" => {
@@ -1768,6 +1809,19 @@ pub fn run() {
             // 输入法没有图标时写名字：imename:搜狗拼音
             "imename" => { with(|a| { (a.st.ime, a.st.ime_pic, a.st.ime_name) = ("中".into(), String::new(), v.into()); a.draw_bar(); a.bar.surf.save(&out.join("imename-bar.bmp")); }); }
             "fake" => { media::fake(v == "1"); pump(700); }
+            "wordfixture" => { media::word_fixture(v); pump(500); }
+            "lyricstate" => with(|a| {
+                let state = media::get(|n| {
+                    let (lines, index) = n.lines();
+                    let visible = a.plugins.island_frame().map_or(0, |f| f.body.iter().filter(|op| {
+                        matches!(op, crate::canvas::Op::Text(_, _, _, text, _) if lines.iter().any(|(_, line)| !line.is_empty() && line == text))
+                    }).count());
+                    let layer = a.plugins.island_frame().is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
+                    let word = n.word_progress().map(|(_, start, end, k)| (start, end, (100. * k).round() as u32));
+                    (n.app.clone(), n.lyrics_pending, lines.len(), index, visible, layer, word)
+                });
+                say(format!("歌词 (应用, 查询中, 行数, 当前行, 静态行, 高亮层, 字进度): {state:?}"));
+            }),
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
             // 点设置窗口的某处（逻辑坐标）：tap:580,165
             "tap" => {

@@ -21,6 +21,15 @@ impl App {
         let accent = format!("#{:02X}{:02X}{:02X}", rgb(c.r), rgb(c.g), rgb(c.b));
         let mut v = json!({"page":page,"top":HEAD,"idle":s.rest,"typography":true,"accent":accent});
         self.project_shell(&mut v, p, a, open);
+        if self.isle_opt("context") == 1 {
+            let ctx = &s.context;
+            v["context"] = json!({
+                "preview": self.island.as_ref().is_some_and(|i| i.peek),
+                "maximized": ctx.maximized, "covered": ctx.covered,
+                "app": p.may("window").then_some(&ctx.app),
+                "passing": self.island.as_ref().is_some_and(|i| i.passing)
+            });
+        }
         v["motion"] = json!(1);
         v["header"] = json!(self.isle_opt("header").min(96));
         if matches!(a, A::Music(_)) && p.may("media") {
@@ -49,8 +58,10 @@ impl App {
                 let (lines,i)=n.lines();
                 let rows=self.isle_opt("lines").min(5) as usize;
                 let start=i.unwrap_or_default().saturating_sub(rows/2);
-                json!({"title":short(&n.title),"artist":short(&n.artist),"playing":n.playing,"seek":n.seek,
+                json!({"title":short(&n.title),"artist":short(&n.artist),"playing":n.playing,"seek":n.seek,"transport":n.controls,
                     "duration":n.dur,"position":n.position().floor(),"line":i.map(|j|j-start),
+                    "wordLine":rows>0 && n.word_progress().is_some(),
+                    "lyricsPending":if rows>0 && !n.video { Some(n.lyrics_pending) } else { None },
                     "lyrics":lines.iter().skip(start).take(rows).map(|l|short(&l.1)).collect::<Vec<_>>()})
             }).unwrap_or_default(),
             A::Job(_)|A::Past if p.may("window")=>{
@@ -88,6 +99,22 @@ impl App {
                     "lines":b.iter().map(|l|short(l)).collect::<Vec<_>>()})).collect::<Vec<_>>()}),
             _=>Value::Null
         };
+        // Only the overview gets summaries. Never export names of files, clipboard
+        // text, notification bodies or the native handles for other pages.
+        if a == A::Tools && self.isle_opt("overview") == 1 {
+            let (cpu, memory) = plugin::load();
+            let mut overview = json!({"cpu":cpu,"memory":memory});
+            if p.may("files") { overview["files"] = json!(s.shelf.len()); }
+            if p.may("clipboard") && self.feat("hist") { overview["clipboard"] = json!(s.clips.len()); }
+            if p.may("audio") { overview["volume"] = json!(self.st.vol.map(|(v,m)| if m {0.0} else {v})); }
+            if p.may("window") { overview["jobs"] = json!(s.jobs.len()); }
+            if p.may("media") && self.isle_hears() {
+                overview["media"] = json!(media::get(|m| short(&m.title)));
+            }
+            if let Some(left) = s.left() { overview["timer"] = json!(left.ceil()); }
+            if let Some(elapsed) = s.passed() { overview["watch"] = json!(elapsed.floor()); }
+            v["overview"] = overview;
+        }
         v["data"] = data;
         Some(v)
     }

@@ -72,6 +72,17 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+/// Resizing an open panel must never cross the threshold that swaps in the capsule.
+pub(super) fn expansion(height: f32, compact: f32, full: f32, resizing_page: bool) -> f32 {
+    if resizing_page {
+        1.
+    } else if full > compact {
+        ((height - compact) / (full - compact)).clamp(0., 1.)
+    } else {
+        0.
+    }
+}
+
 pub(super) fn opacity(p: f32, split: f32) -> f32 {
     smooth(if p < split {
         1. - p / split
@@ -134,6 +145,18 @@ impl<'a> Pair<'a> {
 mod tests {
     use super::*;
     use crate::plugin::Resource;
+    #[test]
+    fn short_to_tall_page_stays_expanded_and_opaque() {
+        for h in [96., 110., 160., 215., 252., 260.] {
+            let p = expansion(h, 28., 252., true);
+            assert_eq!(p, 1.);
+            assert_eq!(opacity(p, 0.42), 1.);
+        }
+        assert_eq!(expansion(28., 28., 252., false), 0.);
+        assert_eq!(expansion(140., 28., 252., false), 0.5);
+        assert_eq!(expansion(6., 28., 28., false), 0.);
+    }
+
     #[test]
     fn bounded_curves_retarget_and_finish() {
         for curve in [Curve::Linear, Curve::Smooth, Curve::Out, Curve::Spring] {
