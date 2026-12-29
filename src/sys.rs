@@ -21,9 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const DEVICE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 
-fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
+fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> { reg_dword(HKEY_CURRENT_USER, k, v) }
+fn reg_dword(root: HKEY, k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
+    unsafe { RegGetValueW(root, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
 }
 /// Windows「设置 → 辅助功能 → 文本大小」，1 是没改过
 pub fn text_scale() -> f32 { reg_dw(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100).clamp(100, 225) as f32 / 100.0 }
@@ -483,6 +484,26 @@ pub fn media_cmd(c: u8) {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
 
+/// TSF 的输入模式按钮属于前台线程。第三方输入法可能同步弹出菜单，避免阻塞界面。
+pub fn ime_context(bar: isize, fg: isize, pt: POINT, area: RECT) {
+    use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, ITfLangBarItemButton, GUID_LBI_INPUTMODE, TF_LBI_CLK_RIGHT};
+    let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
+    let tid = unsafe { GetWindowThreadProcessId(HWND(fg as _), None) };
+    if tid == 0 { return fallback(); }
+    if std::thread::Builder::new().spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
+        let shown = (|| {
+            let mgr: ITfLangBarMgr = CoCreateInstance(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+            let (mut items, mut actual) = (None, 0);
+            mgr.GetThreadLangBarItemMgr(tid, &mut items, &mut actual).ok()?;
+            let button: ITfLangBarItemButton = items?.GetItem(&GUID_LBI_INPUTMODE).ok()?.cast().ok()?;
+            button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
+        })();
+        CoUninitialize();
+        if shown.is_none() { fallback(); }
+    }).is_err() { fallback(); }
+}
+
 /// 整个桌面当前的输入法。
 /// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
 /// 只有新线程（且是单线程套间）问到的才是现在的，所以每次都另开一个
@@ -708,12 +729,28 @@ unsafe fn shutdown_privilege() {
     }
     let _ = CloseHandle(t);
 }
+// 策略启用时强制快速启动，未配置或禁用时遵循电源选项。休眠文件也可能是精简版。
+fn fast_start() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    if !unsafe { GetPwrCapabilities(&mut c) } || !c.Hiberboot || !c.HiberFilePresent { return false; }
+    let enabled = |k| reg_dword(HKEY_LOCAL_MACHINE, k, w!("HiberbootEnabled")) == Some(1);
+    enabled(w!("SOFTWARE\\Policies\\Microsoft\\Windows\\System")) ||
+        enabled(w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"))
+}
+fn shutdown_args(arg: &'static str, hybrid: bool) -> &'static [&'static str] {
+    match arg {
+        "/l" => &["/l"],
+        "/s" if hybrid => &["/s", "/hybrid", "/t", "0"],
+        "/s" => &["/s", "/t", "0"],
+        "/r" => &["/r", "/t", "0"],
+        _ => &[],
+    }
+}
 /// 走系统自带 shutdown.exe：正常关闭流程，应用仍可提示保存
 pub fn shutdown(arg: &'static str) {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("shutdown.exe");
-    c.arg(arg);
-    if arg != "/l" { c.args(["/t", "0"]); }
+    c.args(shutdown_args(arg, arg == "/s" && fast_start()));
     let _ = c.creation_flags(0x0800_0000).spawn();
 }
 
@@ -723,6 +760,14 @@ fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as
 #[cfg(test)]
 mod tests {
     use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn power_commands() {
+        use super::shutdown_args;
+        assert_eq!(shutdown_args("/s", true), ["/s", "/hybrid", "/t", "0"]);
+        assert_eq!(shutdown_args("/s", false), ["/s", "/t", "0"]);
+        assert_eq!(shutdown_args("/r", true), ["/r", "/t", "0"]);
+        assert_eq!(shutdown_args("/l", true), ["/l"]);
+    }
     #[test]
     fn adapters() {
         assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));

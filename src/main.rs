@@ -145,6 +145,7 @@ pub const NOTE_UPDATE: usize = 40;
 /// 后台枚举好了窗口 / 查好了输入法
 pub const NOTE_WINS: usize = 62;
 pub const NOTE_IME: usize = 63;
+pub const NOTE_PRIVACY: usize = 66;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
 /// 不抢焦点的面板开着时，点到了别处或按了 Esc
@@ -158,12 +159,14 @@ pub const NOTE_SHELF: usize = 64;
 pub const NOTE_DESKTOP_CLICK: usize = 65;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
+pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
 
 #[derive(Debug)]
 pub enum Ev {
+    ImeFallback(isize),
     Move(isize, i32, i32),
     Leave(isize),
     Down(isize, u8, i32, i32),
@@ -179,8 +182,9 @@ pub enum Ev {
     Focus(isize),
     Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
+    ShellDrop(isize, Vec<&'static str>, i32, i32),
     /// 从别处拖着东西经过 / 离开（或已放下），见 drop.rs
-    Over(isize, i32, i32),
+    Over(isize, i32, i32, bool),
     Out(isize),
     /// 开始菜单、搜索这类系统面板出现了
     Start,
@@ -237,6 +241,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // 开发版测试钩子：锁屏时用消息模拟鼠标，系统会立刻判定「已离开」，需要忽略
         WM_MOUSELEAVE if cfg!(debug_assertions) && std::env::var_os("DESKGLAZE_HOLD").is_some() => {}
+        WM_IME_FALLBACK => emit(Ev::ImeFallback(id)),
         WM_MOUSELEAVE => emit(Ev::Leave(id)),
         WM_LBUTTONDOWN => emit(Ev::Down(id, 0, x, y)),
         WM_RBUTTONDOWN => emit(Ev::Down(id, 1, x, y)),

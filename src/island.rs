@@ -188,7 +188,7 @@ pub struct Island {
 impl Island {
     pub fn new(scale: f32) -> windows::core::Result<Island> {
         let surf = Surface::bare(SURF_CLASS, false, scale)?;
-        crate::drop::watch(surf.hwnd, true);
+        crate::drop::watch(surf.hwnd, crate::drop::Accept::Files);
         unsafe {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
@@ -297,6 +297,57 @@ fn mix(a: C, b: C, t: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * t; C { 
 fn hms(s: f32) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) } }
 fn base_name(p: &str) -> String { p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p).to_string() }
 
+// 设备异常断开或应用崩溃时，ConsentStore 可能永久保留 Stop=0。
+// 只在发现未结束记录时查进程，复用 PID 和创建时间，避免同名程序重启后认领旧记录。
+struct Usage { name: String, pid: u32, born: u64 }
+fn owner_start(record: &str, plain: bool, started: u64, identity: &str, born: impl FnOnce() -> u64) -> Option<u64> {
+    let matches = if plain { identity.replace('\\', "#").eq_ignore_ascii_case(record) }
+        else { identity.split('!').next().is_some_and(|family| family.eq_ignore_ascii_case(record)) };
+    matches.then(born).filter(|&t| t > 0 && t <= started)
+}
+
+fn usage_owner(record: &str, plain: bool, started: u64) -> Option<(u32, u64)> {
+    use windows::Win32::System::{ProcessStatus::EnumProcesses, SystemInformation::*};
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
+    if started < now.saturating_sub(unsafe { GetTickCount64() } * 10_000 + 10_000_000) { return None; }
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let mut len = 0;
+        let bytes = (ids.len() * 4) as u32;
+        unsafe { EnumProcesses(ids.as_mut_ptr(), bytes, &mut len).ok()?; }
+        if len < bytes { ids.truncate(len as usize / 4); break; }
+        ids.resize(ids.len() * 2, 0);
+    }
+    ids.into_iter().find_map(|pid| {
+        let id = if plain { tasks::exe_of(pid) } else { tasks::process_aumid(pid) }?;
+        owner_start(record, plain, started, &id, || tasks::start_of(pid)).map(|born| (pid, born))
+    })
+}
+
+type Privacy = (Option<String>, Option<String>);
+static PRIVACY: std::sync::Mutex<Option<Privacy>> = std::sync::Mutex::new(None);
+// 在同一后台线程保留注册表监听。前台只发起查询，避免枚举进程时影响动画。
+fn poll_privacy(hwnd: isize) {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<mpsc::SyncSender<isize>> = OnceLock::new();
+    let _ = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<isize>(1);
+        let _ = std::thread::Builder::new().name("privacy".into()).spawn(move || {
+            // display_name 通过 Shell 属性存储读取程序说明。
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            while let Ok(ui) = rx.recv() {
+                let n = (using("microphone"), using("webcam"));
+                *PRIVACY.lock().unwrap() = Some(n);
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PRIVACY), LPARAM(0)); }
+            }
+            if com.is_ok() { unsafe { CoUninitialize(); } }
+        });
+        tx
+    }).try_send(hwnd);
+}
+
 /// 正在使用某项隐私能力的应用（Windows 自己的使用记录：开始过、还没结束）。
 /// 使用记录在注册表里：挂一个变化通知，没变过就沿用上次的结果，不必每次都把整棵子树读一遍
 fn using(cap: &str) -> Option<String> {
@@ -304,35 +355,41 @@ fn using(cap: &str) -> Option<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Registry::*;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    struct Watch { cap: String, key: HKEY, ev: HANDLE, last: Option<String> }
+    struct Watch { cap: String, key: HKEY, ev: HANDLE, last: Option<Usage> }
     thread_local! { static WATCH: std::cell::RefCell<Vec<Watch>> = const { std::cell::RefCell::new(Vec::new()) }; }
     let arm = |k: HKEY, e: HANDLE| unsafe { RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_ok() };
     WATCH.with(|w| {
         let mut w = w.borrow_mut();
         if let Some(i) = w.iter().position(|u| u.cap == cap) {
-            if unsafe { WaitForSingleObject(w[i].ev, 0) } != WAIT_OBJECT_0 { return w[i].last.clone(); }
+            if unsafe { WaitForSingleObject(w[i].ev, 0) } != WAIT_OBJECT_0 {
+                let last = w[i].last.as_ref()?;
+                if tasks::start_of(last.pid) == last.born { return Some(last.name.clone()); }
+                // 没写停止时间就退出了。原监听仍有效，继续查其他应用。
+                w[i].last = using_scan(cap);
+                return w[i].last.as_ref().map(|u| u.name.clone());
+            }
             // 先重新挂上再读，读的途中又变也不会漏
-            if arm(w[i].key, w[i].ev) { w[i].last = using_scan(cap); return w[i].last.clone(); }
+            if arm(w[i].key, w[i].ev) { w[i].last = using_scan(cap); return w[i].last.as_ref().map(|u| u.name.clone()); }
             let u = w.remove(i);
             unsafe { let _ = RegCloseKey(u.key); let _ = CloseHandle(u.ev); }
-            return using_scan(cap);
+            return using_scan(cap).map(|u| u.name);
         }
         unsafe {
             let mut k = HKEY::default();
             let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}");
             if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(&path), None, KEY_READ | KEY_NOTIFY, &mut k).is_ok() {
                 match CreateEventW(None, false, false, None) {
-                    Ok(e) if arm(k, e) => { let last = using_scan(cap); w.push(Watch { cap: cap.into(), key: k, ev: e, last: last.clone() }); return last; }
+                    Ok(e) if arm(k, e) => { let last = using_scan(cap); let name = last.as_ref().map(|u| u.name.clone()); w.push(Watch { cap: cap.into(), key: k, ev: e, last }); return name; }
                     Ok(e) => { let _ = CloseHandle(e); let _ = RegCloseKey(k); }
                     Err(_) => { let _ = RegCloseKey(k); }
                 }
             }
         }
         // 监听不了：照旧每次都读
-        using_scan(cap)
+        using_scan(cap).map(|u| u.name)
     })
 }
-fn using_scan(cap: &str) -> Option<String> {
+fn using_scan(cap: &str) -> Option<Usage> {
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::System::Registry::*;
     let root = format!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}");
@@ -345,9 +402,11 @@ fn using_scan(cap: &str) -> Option<String> {
                 let (mut b, mut n) = ([0u16; 300], 300u32);
                 if RegEnumKeyExW(k, i, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
                 let get = |v: PCWSTR| { let (mut x, mut c) = (0u64, 8u32); RegGetValueW(k, PCWSTR(b.as_ptr()), v, RRF_RT_REG_QWORD, None, Some(&mut x as *mut _ as _), Some(&mut c)).is_ok().then_some(x) };
-                if get(windows::core::w!("LastUsedTimeStart")).is_some_and(|x| x > 0) && get(windows::core::w!("LastUsedTimeStop")) == Some(0) {
+                if let (Some(started), Some(0)) = (get(windows::core::w!("LastUsedTimeStart")), get(windows::core::w!("LastUsedTimeStop"))) {
                     let s = String::from_utf16_lossy(&b[..n as usize]);
-                    hit = Some(if plain { tasks::display_name(&s.replace('#', "\\")).unwrap_or_else(|| s.rsplit('#').next().unwrap_or("").trim_end_matches(".exe").into()) } else { s.split('_').next().unwrap_or("").rsplit('.').next().unwrap_or("").into() });
+                    let Some((pid, born)) = usage_owner(&s, plain, started) else { continue };
+                    let name = if plain { tasks::display_name(&s.replace('#', "\\")).unwrap_or_else(|| s.rsplit('#').next().unwrap_or("").trim_end_matches(".exe").into()) } else { s.split('_').next().unwrap_or("").rsplit('.').next().unwrap_or("").into() };
+                    hit = Some(Usage { name, pid, born });
                     break;
                 }
             }
@@ -877,13 +936,7 @@ impl App {
         }
         if self.isle.beat == 0 {
             if self.feat("mic") {
-                let n = (using("microphone"), using("webcam"));
-                if n != (self.isle.mic.clone(), self.isle.cam.clone()) { (self.isle.mic, self.isle.cam) = n;
-                    if self.isle.mic.is_none() { self.isle_mic_back(); }
-                    self.isle.hush = self.isle.mic.as_ref().and_then(|_| sys::mic_mute(None));
-                    self.island_update();
-                    self.draw_bar();
-                }
+                poll_privacy(self.ctl.0 as isize);
             }
             self.isle_battery();
             // 复制过的文字不久留
@@ -891,6 +944,15 @@ impl App {
             self.isle.clips.retain(|c| c.pin || c.at.elapsed().as_secs() < CLIP_LIFE);
             if self.isle.clips.len() != n { self.island_update(); }
         }
+    }
+    pub fn privacy_ready(&mut self) {
+        let Some(n) = PRIVACY.lock().unwrap().take() else { return };
+        if !self.feat("mic") || n == (self.isle.mic.clone(), self.isle.cam.clone()) { return; }
+        (self.isle.mic, self.isle.cam) = n;
+        if self.isle.mic.is_none() { self.isle_mic_back(); }
+        self.isle.hush = self.isle.mic.as_ref().and_then(|_| sys::mic_mute(None));
+        self.island_update();
+        self.draw_bar();
     }
     /// 在岛上关的麦克风，用完了还原，免得下次开会没声音
     pub fn isle_mic_back(&mut self) {
@@ -2004,6 +2066,15 @@ mod tests {
 
 #[cfg(test)]
 mod hush_tests {
+    #[test]
+    fn privacy_requires_same_owner_at_start() {
+        let desktop = |born| super::owner_start("C:#Apps#cam.exe", true, 100, r"c:\apps\Cam.exe", || born).is_some();
+        assert!(desktop(90));
+        assert!(!desktop(101) && !desktop(0));
+        assert!(!super::owner_start("C:#Apps#cam.exe", true, 100, r"D:\cam.exe", || 40).is_some());
+        assert!(super::owner_start("Camera_123", false, 100, "Camera_123!App", || 40).is_some());
+        assert!(!super::owner_start("Camera_12", false, 100, "Camera_123!App", || 40).is_some());
+    }
     use super::*;
     #[test]
     fn paused_qq_needs_a_window() {

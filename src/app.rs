@@ -1472,6 +1472,13 @@ impl App {
         let bar = if hide && c.bar_autohide && c.low() && !dock { 0.0 } else { c.bar_bot() };
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
+    /// 顶部 Dock 紧挨顶栏下沿。顶栏收起也不移动常驻 Dock。
+    pub fn ceiling(&self, hide: bool) -> f32 {
+        let c = &self.cfg;
+        if c.dock_on() && c.dock_pos == 3 && !(hide && c.autohide) {
+            c.bar_top() + self.dock.reserve(c)
+        } else if hide { c.top_reserve(self.bar.blocked) } else { c.bar_top() }
+    }
     /// 各边要占的物理像素：左 上 右 下
     pub(crate) fn edges(&self) -> [i32; 4] {
         let c = &self.cfg;
@@ -1483,7 +1490,8 @@ impl App {
         let dock = c.dock_room() && c.dock_pos == 0;
         // 系统任务栏自己占的那一条不归我们预留；上面叠着 Dock 时才从屏幕底边一起算
         let bot = if dock || c.low() { self.stack(dock, true) } else { 0.0 };
-        [side(1), px(c.top_reserve(self.bar.blocked)).max(top), side(2), px(bot).max(low)]
+        let upper = if c.dock_room() && c.dock_pos == 3 { self.ceiling(true) } else { c.top_reserve(self.bar.blocked) };
+        [side(1), px(upper).max(top), side(2), px(bot).max(low)]
     }
     /// 看一眼系统任务栏还在不在底边、有多高；返回有没有变
     pub fn look_under(&mut self) -> bool {
@@ -1510,12 +1518,13 @@ impl App {
         let dock = self.cfg.dock_room();
         // 顶栏和 Dock 都在底边时合成一条，免得系统把两条错开
         let bottom_bar = self.cfg.low() && b > 0 && !(dock && self.cfg.dock_pos == 0);
-        if t > 0 || bottom_bar {
+        // 两者都在顶部时共用 top。顶栏在底部时保留 top 给顶栏，用 bot 登记顶部 Dock。
+        if bottom_bar || t > 0 {
             self.top.side(if bottom_bar { ABE_BOTTOM } else { ABE_TOP });
             self.top.reserve(self.screen, if bottom_bar { b } else { t });
         } else { self.top.release(); }
-        if dock {
-            let (e, n) = match self.cfg.dock_pos { 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
+        if dock && (self.cfg.dock_pos != 3 || bottom_bar) {
+            let (e, n) = match self.cfg.dock_pos { 3 => (ABE_TOP, t), 1 => (ABE_LEFT, l), 2 => (ABE_RIGHT, r), _ => (ABE_BOTTOM, b) };
             self.bot.side(e);
             self.bot.reserve(self.screen, n);
         } else { self.bot.release(); }
@@ -2286,7 +2295,7 @@ impl App {
         let _slow = crate::shot::trace(&e);
         // 先找到事件属于哪块屏；不属于任何界面的（定时器、系统通知）在主位处理
         let to = match &e {
-            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::Drop(h, ..) | Ev::Over(h, ..) | Ev::Out(h) => self.view_of(*h),
+            Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::ImeFallback(h) | Ev::ShellDrop(h, ..) | Ev::Drop(h, ..) | Ev::Over(h, ..) | Ev::Out(h) => self.view_of(*h),
             // 用快捷键或命令行打开的面板，出现在鼠标所在的屏
             Ev::Hotkey(_) | Ev::Open(1..=10) => self.mouse_view(),
             _ => None,
@@ -2411,10 +2420,11 @@ impl App {
                     self.edge_poll(ago);
                 }
             }
-            Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.show_bin { tasks::bin_async(self.ctl); } }
+            Ev::Timer(T_BIN) => { self.untimer(T_BIN); if self.cfg.bin_visible() { tasks::bin_async(self.ctl); } }
             Ev::Timer(T_REFRESH) => { self.untimer(T_REFRESH); self.refresh_soon(); }
             Ev::Note(NOTE_WINS) => self.found(),
             Ev::Note(NOTE_IME) => self.ime_got(),
+            Ev::Note(NOTE_PRIVACY) => self.privacy_ready(),
             Ev::Timer(T_CLOCK) => {
                 self.arm_clock();
                 if self.bar.minute_changed() {
@@ -2425,7 +2435,7 @@ impl App {
                     if heavy() { self.timer(T_TRIM, 3000); }
                     // 主人改了系统时间：插件约的时间重新算
                     self.plug_tick();
-                    if self.cfg.show_bin { tasks::bin_async(self.ctl); }
+                    if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
                 self.draw_bars();
@@ -2609,6 +2619,7 @@ impl App {
             Ev::Open(k) => self.open_by_code(k),
             Ev::Move(h, x, y) => self.on_move(h, x, y),
             Ev::Leave(h) => self.on_leave(h),
+            Ev::ImeFallback(h) => if h == self.bar.surf.hwnd.0 as isize && self.pop.is_none() { self.ime_fallback(); },
             Ev::Down(h, b, x, y) => self.on_down(h, b, x, y),
             Ev::Up(h, b, x, y) => self.on_up(h, b, x, y),
             Ev::Dbl(h, x, y) => {
@@ -2656,8 +2667,11 @@ impl App {
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
+            Ev::ShellDrop(h, targets, x, y) => if h == self.dock.surf.hwnd.0 as isize {
+                self.dock_shell_drop(targets, x, y);
+            } else if self.is_pop(h) { self.apps_shell_drop(targets, x, y); },
             Ev::Drop(h, f, x, y) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x, y) } else { self.isle_drop(f) },
-            Ev::Over(h, x, y) => self.drag_over(h, x, y),
+            Ev::Over(h, x, y, shell) => self.drag_over(h, x, y, shell),
             Ev::Out(h) => self.drag_out(h),
             Ev::Start => { self.start_at = Instant::now(); self.start_check(); }
         }

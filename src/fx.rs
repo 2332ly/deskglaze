@@ -37,14 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
     pub x: f32, pub y: f32, pub w: f32,
-    /// Dock 在哪边：0 底边 1 左 2 右。画面朝那边流过去
+    /// Dock 在哪边：0 底边 1 左 2 右 3 顶部。画面朝那边流过去
     pub side: u8,
     /// Dock 收起着：离屏幕边缘还有多远。最小化时 Dock 会探出来接，用不上；关闭、还原时落在屏幕边缘
     pub off: f32,
 }
 impl Spot {
     /// 落到屏幕边缘
-    pub fn sunk(self) -> Spot { match self.side { 1 => Spot { x: self.x - self.off, off: 0.0, ..self }, 2 => Spot { x: self.x + self.off, off: 0.0, ..self }, _ => Spot { y: self.y + self.off, off: 0.0, ..self } } }
+    pub fn sunk(self) -> Spot { match self.side { 3 => Spot { y: self.y - self.off, off: 0.0, ..self }, 1 => Spot { x: self.x - self.off, off: 0.0, ..self }, 2 => Spot { x: self.x + self.off, off: 0.0, ..self }, _ => Spot { y: self.y + self.off, off: 0.0, ..self } } }
 }
 
 pub enum Cmd {
@@ -157,11 +157,12 @@ pub fn genie(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
     match s.side {
         1 => { let (x, y) = flow(Box4 { l: w.t, r: w.b, t: -w.r, b: -w.l }, Spot { x: s.y, y: -s.x, ..s }, t, v, 1.0 - u); (-y, x) }
         2 => { let (x, y) = flow(Box4 { l: w.t, r: w.b, t: w.l, b: w.r }, Spot { x: s.y, y: s.x, ..s }, t, v, u); (y, x) }
+        3 => { let (x, y) = flow(Box4 { t: -w.b, b: -w.t, ..w }, Spot { y: -s.y, ..s }, t, u, 1.0 - v); (x, -y) }
         _ => flow(w, s, t, u, v),
     }
 }
 /// 沿流动的方向切得密
-fn mesh(s: Spot) -> (usize, usize) { if s.side == 0 { (3, 100) } else { (100, 3) } }
+fn mesh(s: Spot) -> (usize, usize) { if matches!(s.side, 0 | 3) { (3, 100) } else { (100, 3) } }
 /// 先是两侧向图标弯曲、底边伸向图标，然后整个画面沿着弯曲的通道滑进去
 fn flow(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
     let bend = smooth(t / 0.5);
@@ -1959,7 +1960,7 @@ fn inside(a: RECT, b: RECT) -> bool { a.left >= b.left && a.top >= b.top && a.ri
 /// 窗口和图标之间会画到的范围
 fn path(b: Box4, s: Spot) -> RECT {
     let k = s.w / 2.0;
-    let (x, y) = if s.side == 0 { (k, 4.0) } else { (4.0, k) };
+    let (x, y) = if matches!(s.side, 0 | 3) { (k, 4.0) } else { (4.0, k) };
     RECT { left: b.l.min(s.x - x).floor() as i32, top: b.t.min(s.y - y).floor() as i32, right: b.r.max(s.x + x).ceil() as i32, bottom: b.b.max(s.y + y).ceil() as i32 }
 }
 
@@ -1967,6 +1968,7 @@ fn path(b: Box4, s: Spot) -> RECT {
 fn flight_area(b: Box4, s: Spot) -> RECT {
     let mut r = path(b, s);
     match s.side {
+        3 => r.top = r.top.min(b.b.floor() as i32 - 40),
         1 => r.left = r.left.min(b.r.floor() as i32 - 40),
         2 => r.right = r.right.max(b.l.ceil() as i32 + 40),
         _ => r.bottom = r.bottom.max(b.t.ceil() as i32 + 40),
@@ -3949,6 +3951,14 @@ mod tests {
         }
     }
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
+    #[test]
+    fn genie_top_edge() {
+        let s = Spot { side: 3, y: 50.0, off: 50.0, ..S };
+        let b = Box4 { l: 50.0, r: 900.0, t: 100.0, b: 640.0 };
+        assert_eq!(genie(b, s, 0.0, 0.0, 0.0), (b.l, b.t));
+        assert_eq!(genie(b, s, 1.0, 0.5, 1.0), (s.x, s.y));
+        assert_eq!(s.sunk().y, 0.0);
+    }
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0, side: 0, off: 0.0 };
 
     #[test]

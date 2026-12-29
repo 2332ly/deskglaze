@@ -133,7 +133,7 @@ pub struct Bar {
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
-        for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
+        for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
             slot: Default::default(),
             surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
@@ -921,6 +921,10 @@ impl App {
     /// 把启用的插件排到同一处的另一个插件那里；拖动时连续调用，松手后才保存
     pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
 
+    pub fn ime_fallback(&mut self) {
+        let r = self.bar.rect(&Hit::Ime);
+        if r.w > 0.0 { self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)); }
+    }
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
         let Some(h) = self.bar_hit(x, y) else {
@@ -978,6 +982,13 @@ impl App {
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
+            Hit::Ime if btn == 1 => {
+                self.close_pop();
+                let b = &self.bar.surf;
+                let px = |n: f32| (n * b.scale).round() as i32;
+                let area = RECT { left: b.x + px(r.x), top: b.y + px(r.y), right: b.x + px(r.x + r.w), bottom: b.y + px(r.y + r.h) };
+                sys::ime_context(b.hwnd.0 as isize, unsafe { GetForegroundWindow() }.0 as isize, POINT { x: b.x + x, y: b.y + y }, area);
+            }
             Hit::Ime => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
             Hit::Desk => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_TAB]); }
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),

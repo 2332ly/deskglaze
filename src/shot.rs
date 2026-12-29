@@ -1113,7 +1113,7 @@ pub fn run() {
                 let (v, how) = v.split_once('/').unwrap_or((v, ""));
                 let on = |f: &mut dyn FnMut(&mut app::App)| with(|a| { let to = (how == "2" && !a.rest.is_empty()).then_some(0); a.at_view(to, |a| f(a)) });
                 // Dock 内部的坐标 → 窗口里的位置
-                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
+                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 3 => (x, a.dock.surf.h as f32 / a.scale - y), 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
                 let list = || { let mut l: Vec<(String, gfx::R)> = vec![]; on(&mut |a| l = match v {
                     "dock" | "pins" => a.dock.items.iter().enumerate().filter(|i| i.1.k == if v == "pins" { dock::K::App } else { dock::K::Plug }).map(|(i, it)| { let p = flip(a, a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0); (it.name.clone(), gfx::R::new(p.0, p.1, 0.0, 0.0)) }).collect(),
                     "set" => { let mut l: Vec<_> = a.cfg.plugins.iter().filter_map(|id| Some((id.clone(), a.prefs.as_ref()?.find(&|x| matches!(x, popup::Act::PlugGrip(p) if p == id))?))).collect(); l.sort_by(|a, b| a.1.y.total_cmp(&b.1.y)); l }
@@ -1244,7 +1244,7 @@ pub fn run() {
                     p = Some((a.dock.surf.hwnd.0 as isize, (a.dock.center(i) * a.scale) as i32, ((a.dock.surf.h as f32 / a.scale - 24.0) * a.scale) as i32));
                 });
                 let Some((h, x, y)) = p else { say("Dock 上没有应用".into()); continue };
-                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y)); pump(50); };
+                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y, false)); pump(50); };
                 hold(250); emit(Ev::Out(h)); pump(700);
                 let left = icons();
                 hold(350); let early = icons();
