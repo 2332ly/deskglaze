@@ -1066,6 +1066,32 @@ pub fn run() {
                 with(|a| if let Some(w) = &a.sub { if let Some(r) = w.find(&|a| matches!(a, popup::Act::AppsView(4))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
                 if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); } else { say("没有子菜单".into()); }
             }
+            // Exercise the provider's three stages without moving the user's pointer.
+            "islepeek" => {
+                let mut target = None;
+                with(|a| if let Some(i) = &a.island {
+                    target = Some((i.surf.hwnd.0 as isize, i.surf.w / 2, i.surf.x, i.surf.y));
+                });
+                let Some((h, x, left, top)) = target else { say("没有岛".into()); continue };
+                *CURSOR.lock().unwrap() = Some((left + x, top + 2));
+                emit(Ev::Move(h, x, 2));
+                pump(800);
+                save("peek");
+                with(|a| if let Some(i) = &a.island {
+                    say(format!("预览 {:?} open={}", i.size(), i.open));
+                    let x=i.surf.w/2;
+                    a.island_down(0, x, 2);
+                    a.island_up(0, x, 2);
+                });
+                pump(750);
+                save("panel");
+                with(|a| if let Some(i) = &a.island { say(format!("点击 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = Some((left, top+800));
+                with(|a| a.island_leave());
+                pump(950);
+                with(|a| if let Some(i) = &a.island { say(format!("移出 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = None;
+            }
             // 像真实鼠标一样悬停在灵动岛上
             "islehover" => {
                 let mut p = None;

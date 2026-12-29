@@ -452,8 +452,12 @@ fn main() {
     unsafe {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
-        if !migrate::run() { return; }
-        install::sync_version();
+        // An isolated development preview must not migrate login entries or an installed copy.
+        let preview = cfg!(debug_assertions) && args.first().is_some_and(|a| a == "--island-preview");
+        if !preview {
+            if !migrate::run() { return; }
+            install::sync_version();
+        }
         if args.first().is_some_and(|a| a == autostart::ARG) {
             autostart::wait_shell();
             // 登录时在创建图形设备前就开始守护，覆盖初始化期间的驱动异常。

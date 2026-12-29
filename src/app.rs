@@ -800,7 +800,7 @@ fn pick_visible_rect(wr: RECT, ef: Option<RECT>) -> Option<RECT> {
     Some(use_ef.unwrap_or(wr))
 }
 
-fn visible_rect(h: HWND) -> Option<RECT> {
+pub(crate) fn visible_rect(h: HWND) -> Option<RECT> {
     let mut wr = RECT::default();
     unsafe { GetWindowRect(h, &mut wr).ok()?; }
     let mut ef = RECT::default();

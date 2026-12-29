@@ -86,6 +86,15 @@ mod tests {
         test_plugin as plug, Place, ISLE_ORDER, ISLE_PREFS, LEGACY_ISLE as ISLE, PROVIDER,
     };
     #[test]
+    fn island_settings_after_the_legacy_limit_are_bounded() {
+        let fields = (1..=49).map(|i| format!("set=k{i} | Slot {i} | switch 1\n")).collect::<String>();
+        let p = plug("custom", &format!("api=10\nprovides=island-host\n{fields}flash_hist={{@k38}}"));
+        assert_eq!(p.fields.len(), 48);
+        assert!(p.ext.island.unwrap().enabled("hist"));
+        assert_eq!(plug("other", &fields).fields.len(), 32);
+    }
+
+    #[test]
     fn island_options_and_preferences_are_independent() {
         let ini = "api=10\nopt_shape=1\nprovides=island-host\nflash_idle=1";
         for id in ["island", "custom"] {

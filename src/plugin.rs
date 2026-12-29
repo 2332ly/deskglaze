@@ -427,8 +427,9 @@ impl Plugin {
         }
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
+        let field_limit = if p.is_provider() { 48 } else { 32 };
         for f in lines().filter(|l| l.0 == "set").filter_map(|l| field(l.1)) {
-            if p.fields.len() == 32 { break; }
+            if p.fields.len() == field_limit { break; }
             if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
         }
         // set.en 按键名替换同一项，没写的保持原样

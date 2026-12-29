@@ -1,6 +1,7 @@
 //! 灵动岛：顶部中央的黑色胶囊，同时承载多个「活动」——倒计时、秒表、应用进度、正在播放、插件内容、文件中转站。
 //! 主活动在胶囊里，其余缩成右侧的小圆点；音量、充电、耳机、断网等短暂提示；鼠标停留展开，滚轮切换。
 //! 没有内容时窗口隐藏，没有动画时不重绘；不开对应功能就不检测。
+mod behavior;
 mod chrome;
 mod motion;
 mod surface;
@@ -80,6 +81,7 @@ impl Clip { pub fn new(text: String) -> Clip { Clip { kind: smart::kind(&text), 
 #[derive(Default)]
 pub struct Isle {
     provider: Option<String>,
+    context: behavior::Context,
     /// 倒计时：(结束时刻, 总秒数, 暂停时剩余秒数)
     timer: Option<(Instant, f32, Option<f32>)>,
     /// 秒表：(已累计秒数, 本段起点)
@@ -140,6 +142,9 @@ pub struct Island {
     to: (f32, f32),
     canvas: (f32, f32),
     pub open: bool,
+    peek: bool,
+    wait_exit: bool,
+    passing: bool,
     pub mouse: Option<(f32, f32)>,
     pub hits: Vec<(R, Do)>,
     /// 插件页里能点的元素：(插件, 动作)，和 hits 一起更新
@@ -193,7 +198,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -459,16 +464,21 @@ impl App {
     /// 只有暂停的音乐、不要紧的插件，没有别的活动：收起时回到平常的样子，它们缩成小圆点
     fn resting(&self) -> bool { !self.isle_plays() && self.acts().iter().all(|a| matches!(a, A::Music(_) | A::Tools) || self.minor(*a)) }
     /// 没有活动，又关掉了「平常也显示」：收起时只留一条细线
-    fn isle_quiet(&self) -> bool { !self.feat("idle") && self.island.as_ref().is_some_and(|i| i.flash.is_none()) && self.resting() && !self.acts().iter().any(|a| matches!(a,A::Plug(_))) }
+    fn isle_quiet(&self) -> bool {
+        self.island.as_ref().is_some_and(|i| i.flash.is_none() && !i.peek && i.over.is_none())
+            && (self.avoid_window() || !self.feat("idle") && self.resting()
+                && !self.acts().iter().any(|a| matches!(a, A::Plug(_))))
+    }
     fn isle_line(&self) -> bool { self.isle_quiet() && !self.island.as_ref().is_some_and(|i| i.open) }
     /// 平常显示的内容。1 时钟 2 日期 3 天气 4 处理器 5 内存 6 电量
     fn isle_rest(&self) -> Vec<String> {
         // 不显示就不取，天气也不联网
-        if !self.feat("idle") { return vec![]; }
+        if !self.feat("idle") && !self.island.as_ref().is_some_and(|i| i.peek) { return vec![]; }
         let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let v = [self.isle_opt("left"), self.isle_opt("right")];
+        let slots = [self.isle_opt("left"), self.isle_opt("right"), self.isle_opt("third"), self.isle_opt("fourth")];
+        let v = &slots[..match self.isle_opt("slots") { 1 => 1, 3 => 3, 4 => 4, _ => 2 }];
         let load = if v.iter().any(|k| matches!(k, 4 | 5)) { plugin::load() } else { (0, 0) };
-        v.into_iter().filter_map(|k| Some(match k {
+        v.iter().copied().filter_map(|k| Some(match k {
             1 => crate::config::fmt_time("HH:mm", &n),
             2 => crate::config::fmt_time(t!("date.weekday"), &n),
             3 => {
@@ -530,8 +540,10 @@ impl App {
         let main = self.stage().0;
         let v: Vec<(A, f32)> = self.acts().into_iter().filter(|a| *a == main || *a != A::Tools && !self.minor(*a)).map(|a| (a, self.isle_item_w(a))).collect();
         if v.len() < 2 || !v.iter().any(|x| x.0 == main) { return vec![]; }
-        let room = ((self.screen.right - self.screen.left) as f32 / self.scale * 0.5).clamp(360.0, 860.0);
-        let k = beside(&v.iter().map(|x| (x.1, x.0 == main)).collect::<Vec<_>>(), room, 4);
+        let mut room = ((self.screen.right - self.screen.left) as f32 / self.scale * 0.5).clamp(360.0, 860.0);
+        if let n @ 240..=860 = self.isle_opt("span") { room = room.min(n as f32); }
+        let most = match self.isle_opt("parts") { n @ 1..=4 => n as usize, _ => 4 };
+        let k = beside(&v.iter().map(|x| (x.1, x.0 == main)).collect::<Vec<_>>(), room, most);
         if k.len() < 2 { vec![] } else { k.into_iter().map(|i| v[i]).collect() }
     }
     /// 旁边的小圆点；已经并排显示的不再重复
@@ -546,7 +558,13 @@ impl App {
         let bold = self.cfg.bar_bold;
         let tw = |s: &str, step: f32| (self.g.width(s, 12.5, bold) / step).ceil() * step;
         match a {
-            A::Tools | A::Clips | A::Notes | A::Sound | A::Past | A::Drop => if self.isle.rest.is_empty() { 80.0 } else { self.isle.rest.iter().map(|s| tw(s, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0 },
+            A::Tools | A::Clips | A::Notes | A::Sound | A::Past | A::Drop => {
+                let min = self.isle_opt("min_width").min(600) as f32;
+                let width = if self.isle.rest.is_empty() { 80.0 } else {
+                    self.isle.rest.iter().map(|s| tw(s, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0
+                };
+                width.max(min)
+            }
             A::Timer => h + tw(&hms(self.isle.left().unwrap_or(0.0)), 12.0) + 14.0,
             A::Watch => h + tw(&hms(self.isle.passed().unwrap_or(0.0)), 12.0) + 14.0,
             A::Job(k) => h + tw(&self.isle.jobs[k].name, 12.0).min(150.0) + 56.0,
@@ -692,6 +710,8 @@ impl App {
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
         self.isle_progress();
+        if let Some(i) = &mut self.island { i.peek = false; i.wait_exit = false; }
+        self.isle.context = if want { self.island_context() } else { Default::default() };
         self.isle.rest = if want { self.isle_rest() } else { vec![] };
         self.island_update();
     }
@@ -704,6 +724,14 @@ impl App {
     /// 内容变化后重新计算目标尺寸并重绘
     pub fn island_update(&mut self) {
         if self.away() { return self.home(|a| a.island_update()); }
+        if let Some(i) = &mut self.island {
+            if i.open {
+                i.peek = false;
+            } else if i.requested.is_some_and(|(_, open)| open) {
+                i.wait_exit = true;
+            }
+        }
+        self.update_input();
         self.isle_notes_load();
         let c = self.island_compact();
         let was = self.island_gap();
@@ -861,6 +889,13 @@ impl App {
     /// 每秒一次的轻量检查
     pub fn isle_second(&mut self) {
         if self.island.is_none() || self.full { return; }
+        let context = self.island_context();
+        if context != self.isle.context {
+            self.isle.context = context;
+            self.island_update();
+            self.draw_bar();
+            self.anim();
+        }
         if self.island.as_ref().is_some_and(|i| i.open) && matches!(self.stage().0,A::Music(_) | A::Tools)
             || media::playing() && self.island.as_ref().is_some_and(|i| !i.open && i.flash.is_none()) && self.isle_hears() {
             self.island_update();
@@ -1295,10 +1330,12 @@ impl App {
             let ink = g.fg();
             g.ink.set(0);
             // 在顶栏上用顶栏的文字颜色，深浅底都看得清；压在壁纸或窗口上时（没有顶栏、顶栏悬浮）用白线加深色描边
-            let mut c = POINT::default();
-            unsafe { let _ = GetCursorPos(&mut c); }
+            let c = behavior::cursor();
             let q = &i.surf;
-            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + ph) { i.mouse = None; }
+            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + ph) {
+                i.mouse = None;
+                i.wait_exit = false;
+            }
             let hot = i.mouse.is_some();
             i.surf.draw(g, |g| {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
@@ -1601,7 +1638,12 @@ impl App {
                                     acts.push((owner.id.clone(), Act::Ui(c.act.clone())));
                                     Do::El(acts.len()-1)
                                 } else {
-                                    let Some(d)=st.bind(owner,act,&c.bind,&mut acts) else {continue};
+                                    let d = if act == A::Tools && c.bind.starts_with("page.") {
+                                        chrome::nav_action(&c.bind, &pages, None)
+                                    } else {
+                                        st.bind(owner, act, &c.bind, &mut acts)
+                                    };
+                                    let Some(d) = d else {continue};
                                     d
                                 };
                                 match d {
@@ -1777,7 +1819,8 @@ impl App {
         let motion = i.motion;
         let line = enter && self.isle_line();
         if enter {
-            self.timer(T_ISLE, if line { motion.line } else { motion.hover });
+            let delay = if line && self.isle_opt("press") != 2 { motion.line } else { motion.hover };
+            self.timer(T_ISLE, delay);
         }
         else if returned { self.untimer(T_ISLE); }
         if hit != was || line { self.island_draw(); }
@@ -1792,7 +1835,8 @@ impl App {
     }
     /// 停留 → 展开；离开 → 收起
     pub fn island_settle(&mut self) {
-        let (line, press) = (self.isle_line(), self.isle_opt("press") == 1);
+        let (line, press) = (self.isle_line(), self.isle_opt("press"));
+        let click_only = press == 1 && (!line || self.isle_opt("context") == 1);
         let Some(i) = &mut self.island else { return };
         // 拖着文件离开了：恢复原来的样子
         if let Some((_, was)) = i.over {
@@ -1804,14 +1848,27 @@ impl App {
             return self.isle_next();
         }
         // 尺寸变化时系统会误报离开，以光标实际位置为准
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
+        let p = behavior::cursor();
         let s = &i.surf;
         // 固定展开；或者设成点击才展开
         if i.open && (self.isle.keep || i.drag.is_some() || i.slide) { return; }
-        let click = press && !i.open && !line;
-        if click { return; }
-        let over = i.mouse.is_some() || (i.open && p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h);
+        let over = i.mouse.is_some() || ((i.open || i.peek) && p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h);
+        if !i.open && press == 2 {
+            // Enter once per visit. Only an explicit click can open a preview.
+            if i.peek && !over || line && over && !i.passing && !i.wait_exit {
+                i.wait_exit = !over;
+                i.peek = over;
+                self.isle.rest = self.isle_rest();
+                self.island_update();
+                self.draw_bar();
+                self.anim();
+            } else if i.peek && i.mouse.is_none() {
+                let leave = i.motion.leave;
+                self.timer(T_ISLE, leave);
+            }
+            return;
+        }
+        if click_only && !i.open { return; }
         let hit = i.mouse.and_then(|m| i.hit(m));
         if over != i.open && !i.dot(hit) && i.flash.is_none() {
             // 停在并排的哪一段上就展开哪一段
