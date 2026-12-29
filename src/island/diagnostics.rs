@@ -92,16 +92,22 @@ pub fn audit(a: &mut App) -> Vec<String> {
     ck("拿走一个", a.isle.shelf.len() == 49 && a.isle_picked() == [v[5].clone()]);
     a.isle_do(Do::ClearFiles); a.isle_do(Do::Unclear);
     ck("撤销清空", a.isle.shelf.len() == 49);
-    // 剪贴板：7 条能翻到；固定的排最前
-    a.isle.clips = (0..20).map(|i| Clip::new(format!("第 {i} 条"))).collect();
-    open(a, A::Clips);
-    a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true));
-    paint(a);
-    ck("第 20 条看得到", smart::leaf(a.isle.clips.len(), CLIP_PAGE, a.isle.leaf).0.contains(&19));
-    a.isle_do(Do::ClipPin(19));
-    ck("固定后在最前", a.isle.clips[0].text == "第 19 条" && a.isle.clips[0].pin);
-    a.isle_do(Do::ClipPin(0));
-    ck("取消固定", !a.isle.clips.iter().any(|c| c.pin) && a.isle.clips.len() == 20);
+    // Respect the provider's history preference in the same way as the real page list.
+    if a.feat("hist") {
+        ck("启用后可打开剪贴板", a.pages().contains(&A::Clips));
+        a.isle.clips = (0..20).map(|i| Clip::new(format!("第 {i} 条"))).collect();
+        open(a, A::Clips);
+        a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true));
+        paint(a);
+        ck("第 20 条看得到", smart::leaf(a.isle.clips.len(), CLIP_PAGE, a.isle.leaf).0.contains(&19));
+        a.isle_do(Do::ClipPin(19));
+        ck("固定后在最前", a.isle.clips[0].text == "第 19 条" && a.isle.clips[0].pin);
+        a.isle_do(Do::ClipPin(0));
+        ck("取消固定", !a.isle.clips.iter().any(|c| c.pin) && a.isle.clips.len() == 20);
+    } else {
+        open(a, A::Clips);
+        ck("关闭历史时不提供剪贴板页", !a.pages().contains(&A::Clips) && a.stage().0 != A::Clips);
+    }
     // 任务：第 6 个翻得到
     a.isle.jobs = (1..=6).map(|i| Job { win: i, name: format!("任务 {i}"), pct: 0.5, state: 2 }).collect();
     open(a, A::Job(0));
