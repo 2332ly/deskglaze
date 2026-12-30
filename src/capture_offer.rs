@@ -167,8 +167,8 @@ impl Bitmap {
 struct Picture {
     thumb_w: u32,
     thumb_h: u32,
-    thumb_px: std::sync::Arc<[u8]>,
-    png: std::sync::Arc<[u8]>,
+    thumb_px: std::sync::Arc<Vec<u8>>,
+    png: std::sync::Arc<Vec<u8>>,
     label: String,
 }
 impl Picture {
@@ -313,8 +313,14 @@ fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture>
     }
     None
 }
-fn read(seq: u32) -> Option<Picture> {
-    tasks::shared_clip_image_for_seq(seq).map(Picture::from_clip_img)
+static OFFER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn cancel_pending_reads() {
+    OFFER_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn read_if(seq: u32, still_valid: impl Fn() -> bool) -> Option<Picture> {
+    tasks::shared_clip_image_for_seq_if(seq, still_valid).map(Picture::from_clip_img)
 }
 fn save(bytes: &[u8]) -> Option<String> {
     let dir = unsafe {
@@ -405,11 +411,15 @@ impl App {
         self.timer(TIMER, 60);
     }
     fn offer_read(&mut self, seq: u32) {
+        let my_gen = OFFER_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("island image".into())
             .spawn(move || {
-                let _ = tx.send(read(seq));
+                let _ = tx.send(read_if(seq, || {
+                    OFFER_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
+                        && tasks::clip_seq() == seq
+                }));
             })
             .is_ok()
         {
@@ -421,9 +431,14 @@ impl App {
         let queued = self.offer.queued.take().filter(|(seq, expires)| {
             Instant::now() < *expires && *seq == unsafe { GetClipboardSequenceNumber() }
         });
-        if self.full || self.cfg.dnd || self.island.is_none() || !self.cfg.isle_shots {
+        let defer = self.defer_clip_img_capture();
+        if defer || self.cfg.dnd || self.island.is_none() || !self.cfg.isle_shots {
+            cancel_pending_reads();
             self.offer = Default::default();
-            if self.full && !self.cfg.dnd && self.island.is_some() && self.cfg.isle_shots {
+            if !self.hist_img_on() {
+                tasks::clear_shared_clip_image_cache();
+            }
+            if defer && !self.cfg.dnd && self.island.is_some() && self.cfg.isle_shots {
                 self.offer.queued = queued;
             }
             if self.island.as_ref().is_some_and(|i| i.offering()) {
@@ -453,6 +468,11 @@ impl App {
                 Ok(Some(pic)) => {
                     let i = self.island.as_ref().unwrap();
                     if i.busy_for_offer() {
+                        if !self.hist_img_on() {
+                            tasks::clear_shared_clip_image_cache();
+                        } else {
+                            tasks::evict_expired_shared_clip_image(Duration::from_secs(5));
+                        }
                         self.timer(TIMER, 100);
                         return;
                     }
@@ -484,7 +504,11 @@ impl App {
                         Some(Act::Isle(Do::Shot)),
                     ));
                 }
-                _ => {}
+                _ => {
+                    if self.offer.current.is_none() && self.offer.queued.is_none() && !self.hist_img_on() {
+                        tasks::clear_shared_clip_image_cache();
+                    }
+                }
             }
         }
         if let Some((s, from, at)) = &mut self.offer.flight {
@@ -509,7 +533,10 @@ impl App {
             }
             self.offer.current = None;
             self.offer.until = None;
-            if !self.feat("hist") {
+            if self.offer.pending.is_none() {
+                cancel_pending_reads();
+            }
+            if !self.hist_img_on() && self.offer.pending.is_none() && self.offer.queued.is_none() {
                 tasks::clear_shared_clip_image_cache();
             } else {
                 tasks::evict_expired_shared_clip_image(Duration::from_secs(5));
@@ -520,14 +547,20 @@ impl App {
             }
         }
         if self.offer.pending.is_none() && self.offer.queued.is_none() {
-            self.untimer(TIMER)
+            if self.offer.current.is_none() && !self.hist_img_on() {
+                tasks::clear_shared_clip_image_cache();
+            }
+            self.untimer(TIMER);
         }
     }
     pub fn offer_save(&mut self, drag: bool) {
         let Some(pic) = self.offer.current.take() else {
             return;
         };
-        if !self.feat("hist") {
+        if self.offer.pending.is_none() {
+            cancel_pending_reads();
+        }
+        if !self.hist_img_on() && self.offer.pending.is_none() && self.offer.queued.is_none() {
             tasks::clear_shared_clip_image_cache();
         } else {
             tasks::evict_expired_shared_clip_image(Duration::from_secs(5));
@@ -555,7 +588,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// One 4K clipboard bitmap, without touching the real clipboard or saving a file.
+    /// One 4K clipboard bitmap via the real production decode pipeline, without touching the real clipboard or saving a file.
     #[test]
     #[ignore = "4K bitmap resource profile, run in a separate process"]
     fn dib_offer_profile() {
@@ -581,21 +614,69 @@ mod tests {
         for (i, p) in dib[40..].chunks_exact_mut(4).enumerate() {
             p.copy_from_slice(&[(i / 3840) as u8, (i / 8) as u8, i as u8, 0]);
         }
-        let mut data = Some(dib);
         let start = peak();
         let now = Instant::now();
-        let pic = first_image(|id| {
-            if id == CF_DIB.0 as u32 {
-                data.take()
-            } else {
-                None
-            }
-        })
-        .unwrap();
+        let pic = tasks::decode_raw_dib_for_profile(dib).map(Picture::from_clip_img).unwrap();
         let elapsed = now.elapsed();
         assert_eq!((pic.thumb_w, pic.thumb_h), (256, 144));
         println!(
             "PROFILE 4k_dib elapsed_us={} extra_peak_KiB={}",
+            elapsed.as_micros(),
+            peak().saturating_sub(start)
+        );
+        unsafe { CoUninitialize() };
+    }
+    /// One ~10 MiB 4K PNG via the real production zero-copy decode pipeline.
+    #[test]
+    #[ignore = "4K PNG resource profile, run in a separate process"]
+    fn png_offer_profile() {
+        use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let peak = || unsafe {
+            let mut m = PROCESS_MEMORY_COUNTERS::default();
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut m,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+            .unwrap();
+            m.PeakWorkingSetSize / 1024
+        };
+        let png = if let Ok(path) = std::env::var("DESKGLAZE_PROFILE_PNG") {
+            std::fs::read(&path).expect("read DESKGLAZE_PROFILE_PNG")
+        } else {
+            let (w, h) = (3840u32, 2160u32);
+            let mut noisy = vec![0xFFu8; (w as usize) * (h as usize) * 4];
+            let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+            for chunk in noisy[..((w as usize) * 700 * 4)].as_chunks_mut::<8>().0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let mut b = state.to_le_bytes();
+                b[3] = 0xFF;
+                b[7] = 0xFF;
+                chunk.copy_from_slice(&b);
+            }
+            let png = tasks::encode_png_from_bgra(w, h, &noisy).expect("10 MiB 4K png");
+            drop(noisy);
+            if let Ok(out) = std::env::var("DESKGLAZE_PROFILE_PNG_OUT") {
+                std::fs::write(&out, &png).expect("write DESKGLAZE_PROFILE_PNG_OUT");
+                unsafe { CoUninitialize() };
+                return;
+            }
+            png
+        };
+        let png_len = png.len();
+        let png_ptr = png.as_ptr();
+        let start = peak();
+        let now = Instant::now();
+        let pic = tasks::decode_raw_png_for_profile(png).map(Picture::from_clip_img).unwrap();
+        let elapsed = now.elapsed();
+        assert_eq!((pic.thumb_w, pic.thumb_h), (256, 144));
+        assert_eq!(pic.png.as_ptr(), png_ptr);
+        println!(
+            "PROFILE 4k_png png_bytes={} elapsed_us={} extra_peak_KiB={}",
+            png_len,
             elapsed.as_micros(),
             peak().saturating_sub(start)
         );
@@ -667,10 +748,12 @@ mod tests {
                         }
                     }
                     let ptr = data.as_ptr();
-                    let image = Bitmap::decode(data).unwrap();
-                    assert_eq!(image.px, expected);
+                    let (rw, rh, px, opaque) = tasks::decode_dib_inplace(data).expect("production decode_dib_inplace");
+                    assert_eq!((rw as usize, rh as usize), (w, rows));
+                    assert!(opaque);
+                    assert_eq!(px, expected);
                     if bpp == 4 {
-                        assert_eq!(image.px.as_ptr(), ptr);
+                        assert_eq!(px.as_ptr(), ptr);
                     }
                 }
             }
@@ -692,10 +775,38 @@ mod tests {
         ] {
             data[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        data[52..].copy_from_slice(&[11, 33, 44, 0]);
-        assert_eq!(Bitmap::decode(data.clone()).unwrap().px, [11, 33, 44, 255]);
+        // 3 掩码 BI_BITFIELDS 无 Alpha 掩码，高字节垃圾值必须规整为 255
+        data[52..].copy_from_slice(&[11, 33, 44, 0x12]);
+        let (_, _, px, opaque) = tasks::decode_dib_inplace(data.clone()).expect("production 3-mask bitfields");
+        assert_eq!(px, [11, 33, 44, 255]);
+        assert!(opaque);
         data[48] = 0;
-        assert!(Bitmap::decode(data.clone()).is_none());
+        assert!(tasks::decode_dib_inplace(data).is_err());
+
+        // 32bpp BI_RGB 无显式 Alpha 通道，混合高字节同样规整为 255
+        let mut rgb = vec![0; 48];
+        rgb[0] = 40; rgb[4] = 2; rgb[8] = 1; rgb[12] = 1; rgb[14] = 32;
+        rgb[40..48].copy_from_slice(&[1, 2, 3, 0x00, 4, 5, 6, 0x55]);
+        let (_, _, rgb_px, rgb_opaque) = tasks::decode_dib_inplace(rgb).expect("production 32bpp BI_RGB");
+        assert_eq!(rgb_px, [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert!(rgb_opaque);
+
+        // DIBV5 显式声明 Alpha 掩码 0xFF000000 且像素全透明时必须保留 0 Alpha
+        let mut v5 = vec![0; 124 + 8];
+        v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        v5[4..8].copy_from_slice(&2i32.to_le_bytes());
+        v5[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v5[16..20].copy_from_slice(&3u32.to_le_bytes());
+        v5[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        v5[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+        v5[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        v5[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes());
+        v5[124..132].copy_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+        let (_, _, v5_px, v5_opaque) = tasks::decode_dib_inplace(v5).expect("production DIBV5 explicit alpha");
+        assert_eq!(v5_px, [10, 20, 30, 0, 40, 50, 60, 0]);
+        assert!(!v5_opaque);
     }
 
     #[test]

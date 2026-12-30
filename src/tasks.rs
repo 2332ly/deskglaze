@@ -1166,8 +1166,10 @@ pub fn drag_paths(v: &[String], copy_only:bool) -> bool {
 static LAST_SELF_CLIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static NEXT_CLIP_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static CLIP_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CLIP_IMG_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static COPY_IMG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FAILED_CLIP_IMG: std::sync::Mutex<Option<std::sync::Arc<[u8]>>> = std::sync::Mutex::new(None);
+type FailedClipImg = Option<(u64, u64, std::sync::Arc<Vec<u8>>)>;
+static FAILED_CLIP_IMG: std::sync::Mutex<FailedClipImg> = std::sync::Mutex::new(None);
 static PREVIEW_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READY_PREVIEW: std::sync::Mutex<Option<ReadyPreview>> = std::sync::Mutex::new(None);
 
@@ -1183,9 +1185,40 @@ pub fn current_clip_hist_gen() -> u64 {
     CLIP_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+pub fn current_clip_img_gen() -> u64 {
+    CLIP_IMG_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 仅取消排队与在途的图片历史采集/解码及待重试图片回写（关闭图片记录开关时调用，保留文字历史）
+pub fn clear_clip_img_tasks() {
+    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = FAILED_CLIP_IMG.lock() {
+        *slot = None;
+    }
+    if let Some(pair) = IMG_DECODE_QUEUE.get() {
+        if let Ok(mut q) = pair.0.lock() {
+            q.clear();
+        }
+    }
+    if let Ok(mut q) = READY_CLIPS.lock() {
+        q.retain(|item| !matches!(item.payload, ReadyClipPayload::Image(_)));
+    }
+}
+
 pub fn bump_clip_hist_gen() -> u64 {
     let g = CLIP_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = FAILED_CLIP_IMG.lock() {
+        *slot = None;
+    }
     clear_shared_clip_image_cache();
+    if let Some(pair) = IMG_DECODE_QUEUE.get() {
+        if let Ok(mut q) = pair.0.lock() {
+            q.clear();
+        }
+    }
     if let Ok(mut q) = READY_CLIPS.lock() {
         q.retain(|item| item.want_link && matches!(item.payload, ReadyClipPayload::Text(_)));
     }
@@ -1197,17 +1230,19 @@ pub fn is_self_clip_seq(seq: u32) -> bool {
 }
 
 pub fn copy_text(s: &str) -> bool {
-    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)).is_some() }
+    // 普通复制（应用内复制、转换结果、插件 clipWrite）不记为 self 回写，保持进入剪贴板历史
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), false).is_some() }
 }
 
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
-    put_clip_seq(kind, data).is_some()
+    put_clip_seq(kind, data, false).is_some()
 }
 
-unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
+unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
+    // 任意普通剪贴板写入（含文字与文件）都作废在途的历史图片异步回写，避免旧图覆盖新内容
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
     let p = GlobalLock(m) as *mut u8;
     if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
@@ -1230,7 +1265,7 @@ unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
     let seq = if ok {
         let s = GetClipboardSequenceNumber();
-        LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+        if record_self { LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst); }
         Some(s)
     } else {
         let _ = GlobalFree(Some(m));
@@ -1240,16 +1275,16 @@ unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
     seq
 }
 
-/// 剪贴板图片历史条目（仅存内存原图 PNG 与小尺寸预乘缩略图）
+/// 剪贴板图片历史条目（仅存内存原图 PNG 与小尺寸预乘缩略图，Arc<Vec<u8>> 避免整图二次拷贝）
 #[derive(Clone)]
 pub struct ClipImg {
     pub hash: u64,
     pub w: u32,
     pub h: u32,
-    pub png: std::sync::Arc<[u8]>,
+    pub png: std::sync::Arc<Vec<u8>>,
     pub thumb_w: u32,
     pub thumb_h: u32,
-    pub thumb_px: std::sync::Arc<[u8]>,
+    pub thumb_px: std::sync::Arc<Vec<u8>>,
 }
 
 /// 剪贴板后台读取并解码完成的条目载荷
@@ -1258,11 +1293,13 @@ pub enum ReadyClipPayload {
     Image(ClipImg),
 }
 
-/// 剪贴板后台捕获结果（携带捕获顺序与历史代次，供界面线程保序安全入库）
+/// 剪贴板后台捕获结果（携带捕获顺序与历史/图片代次，供界面线程保序安全入库）
 pub struct ReadyClip {
     pub order: u64,
     pub hist_gen: u64,
+    pub img_gen: u64,
     pub want_hist: bool,
+    pub want_img: bool,
     pub want_link: bool,
     pub payload: ReadyClipPayload,
 }
@@ -1322,8 +1359,37 @@ fn png_length(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-/// 给剪贴板 CF_DIB / CF_DIBV5 字节补上 14 字节 BITMAPFILEHEADER，并标记是否为 32 位 BI_RGB
-fn dib_to_bmp(dib: &[u8]) -> Option<(Vec<u8>, bool)> {
+/// 零分配快速结构预检：必须包含合法尺寸的 IHDR、至少一个非空 IDAT 与末尾 IEND，避免把空壳 PNG 当作有效候选而跳过 DIB
+fn png_looks_decodable(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return false; }
+    let mut offset = 8usize;
+    let mut has_ihdr = false;
+    let mut has_idat = false;
+    loop {
+        let Some(chunk) = bytes.get(offset..) else { return false };
+        let Some(len_bytes) = chunk.get(..4).and_then(|b| b.try_into().ok()) else { return false };
+        let size = u32::from_be_bytes(len_bytes) as usize;
+        let Some(kind) = chunk.get(4..8) else { return false };
+        let Some(next) = offset.checked_add(12).and_then(|o| o.checked_add(size)) else { return false };
+        if next > bytes.len() { return false; }
+        if offset == 8 {
+            if kind != b"IHDR" || size != 13 { return false; }
+            let Some(ihdr) = chunk.get(8..21) else { return false };
+            let w = u32::from_be_bytes(ihdr[0..4].try_into().unwrap());
+            let h = u32::from_be_bytes(ihdr[4..8].try_into().unwrap());
+            if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return false; }
+            if (w as u64).checked_mul(h as u64).is_none_or(|p| p > CLIP_IMG_MAX_PIXELS) { return false; }
+            has_ihdr = true;
+        } else if kind == b"IDAT" && size > 0 {
+            has_idat = true;
+        } else if kind == b"IEND" {
+            return size == 0 && has_ihdr && has_idat;
+        }
+        offset = next;
+    }
+}
+
+fn parse_dib_header(dib: &[u8]) -> Option<(u32, u32, bool)> {
     if dib.len() < 40 { return None; }
     let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
     if (bi_size as usize) < 40 || (bi_size as usize) > dib.len() { return None; }
@@ -1355,13 +1421,29 @@ fn dib_to_bmp(dib: &[u8]) -> Option<(Vec<u8>, bool)> {
         .checked_add(palette_bytes)?;
     let file_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
     if off_bits > file_size { return None; }
+    // BI_RGB (0)、BI_BITFIELDS (3)、BI_ALPHABITFIELDS (6) 为未压缩位图，校验像素载荷长度防截断 DIBV5 误通过
+    if matches!(compression, 0 | 3 | 6) {
+        let row_bits = (width as u64).checked_mul(bit_count as u64)?;
+        let stride = row_bits.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
+        let min_pixels = stride.checked_mul(height.unsigned_abs() as u64)?;
+        let header_bytes = (off_bits - 14) as u64;
+        if header_bytes.checked_add(min_pixels)? > dib.len() as u64 {
+            return None;
+        }
+    }
+    Some((off_bits, file_size, bit_count == 32 && compression == 0))
+}
+
+/// 给剪贴板 CF_DIB / CF_DIBV5 字节补上 14 字节 BITMAPFILEHEADER，并标记是否为 32 位 BI_RGB
+fn dib_to_bmp(dib: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let (off_bits, file_size, fix_alpha) = parse_dib_header(dib)?;
     let mut bmp = Vec::with_capacity(file_size as usize);
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&file_size.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
     bmp.extend_from_slice(&off_bits.to_le_bytes());
     bmp.extend_from_slice(dib);
-    Some((bmp, bit_count == 32 && compression == 0))
+    Some((bmp, fix_alpha))
 }
 
 /// 将 32bppBGRA 顶向下像素打包为标准自底向上 32 位 CF_DIB
@@ -1386,7 +1468,7 @@ fn bgra_to_dib(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 将 32bppBGRA 编码为内存 PNG 字节（保持 1:1 原始分辨率，仅校验安全上限）
+/// 将 32bppBGRA 编码为内存 PNG 字节（保持 1:1 原始分辨率，使用 HGlobal 流匹配主线峰值特征）
 pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Imaging::*;
     if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
@@ -1394,7 +1476,7 @@ pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     if bgra.len() < (w as usize).checked_mul(h as usize)?.checked_mul(4)? { return None; }
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = SHCreateMemStream(None)?;
+        let stream = windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
         let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
         enc.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
         let mut frame: Option<IWICBitmapFrameEncode> = None;
@@ -1413,12 +1495,128 @@ pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
         let len = usize::try_from(stat.cbSize).ok()?;
         if len == 0 || len > CLIP_IMG_RAW_PNG_CAP { return None; }
         stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
-        let mut out = vec![0u8; len];
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 0);
         let mut read = 0u32;
         if stream.Read(out.as_mut_ptr() as _, len as u32, Some(&mut read)).is_err() { return None; }
         out.truncate(read as usize);
         (!out.is_empty()).then_some(out)
     }
+}
+
+/// 常见未压缩 24/32 位 CF_DIB / CF_DIBV5 原地转换为顶向下 32bppBGRA（复用原 Vec，零整图副本）：
+/// 返回 Ok((w, h, bgra, opaque))；冷门格式（调色板/16bpp/RLE/非标掩码）原样退回 Err(bytes) 交 WIC BMP 回退。
+pub(crate) fn decode_dib_inplace(mut bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>, bool), Vec<u8>> {
+    let get_i32 = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|s| s.try_into().ok()).map(i32::from_le_bytes);
+    let get_u32 = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes);
+    let Some(hdr) = get_i32(&bytes, 0) else { return Err(bytes) };
+    let (Some(w), Some(h), Some(clr_used)) = (get_i32(&bytes, 4), get_i32(&bytes, 8), get_u32(&bytes, 32)) else {
+        return Err(bytes);
+    };
+    if ![40, 52, 56, 108, 124].contains(&hdr)
+        || w <= 0
+        || (w as u32) > CLIP_IMG_MAX_DIM
+        || h == 0
+        || h.unsigned_abs() > CLIP_IMG_MAX_DIM
+        || clr_used != 0
+        || bytes.get(12..14) != Some(&[1, 0])
+    {
+        return Err(bytes);
+    }
+    let bpp = match bytes.get(14..16) {
+        Some([24, 0]) => 3usize,
+        Some([32, 0]) => 4usize,
+        _ => return Err(bytes),
+    };
+    let Some(comp) = get_u32(&bytes, 16) else { return Err(bytes) };
+    let (offset, has_explicit_alpha) = match comp {
+        0 => (hdr as usize, false),
+        3 if bpp == 4 => {
+            let masks = (get_u32(&bytes, 40), get_u32(&bytes, 44), get_u32(&bytes, 48));
+            if masks != (Some(0x00ff_0000), Some(0x0000_ff00), Some(0x0000_00ff)) {
+                return Err(bytes);
+            }
+            let alpha_mask = if hdr >= 56 { get_u32(&bytes, 52) } else { None };
+            if matches!(alpha_mask, Some(a) if a != 0 && a != 0xff00_0000) {
+                return Err(bytes);
+            }
+            ((hdr as usize).max(52), alpha_mask == Some(0xff00_0000))
+        }
+        6 if bpp == 4 => {
+            let masks = (get_u32(&bytes, 40), get_u32(&bytes, 44), get_u32(&bytes, 48), get_u32(&bytes, 52));
+            if masks != (Some(0x00ff_0000), Some(0x0000_ff00), Some(0x0000_00ff), Some(0xff00_0000)) {
+                return Err(bytes);
+            }
+            ((hdr as usize).max(56), true)
+        }
+        _ => return Err(bytes),
+    };
+    let (width, height) = (w as usize, h.unsigned_abs() as usize);
+    let Some(pixels) = (width as u64).checked_mul(height as u64) else { return Err(bytes) };
+    if pixels > CLIP_IMG_MAX_PIXELS { return Err(bytes); }
+    let Some(stride) = width.checked_mul(bpp).and_then(|v| v.checked_add(3)).map(|v| v & !3) else { return Err(bytes) };
+    let Some(n) = width.checked_mul(height).and_then(|v| v.checked_mul(4)) else { return Err(bytes) };
+    let Some(end) = stride.checked_mul(height).and_then(|v| offset.checked_add(v)) else { return Err(bytes) };
+    if end > bytes.len() { return Err(bytes); }
+    if n > bytes.len() && bytes.try_reserve_exact(n - bytes.len()).is_err() {
+        return Err(bytes);
+    }
+    bytes.copy_within(offset..end, 0);
+    bytes.resize(n, 0);
+    let opaque = if bpp == 4 {
+        if has_explicit_alpha {
+            // 显式声明 Alpha 掩码时原样保留透明通道（含全透明像素）
+            bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+        } else {
+            // BI_RGB / 3 掩码 BI_BITFIELDS 的高字节为保留填充位，统一规整为不透明
+            for p in bytes.as_chunks_mut::<4>().0 { p[3] = 255; }
+            true
+        }
+    } else {
+        // 24 位 BGR 每行字节数 <= BGRA 行宽，倒序原地展开不会覆盖未读源像素
+        for y in (0..height).rev() {
+            for x in (0..width).rev() {
+                let src = y * stride + x * 3;
+                let dst = (y * width + x) * 4;
+                let pixel = [bytes[src], bytes[src + 1], bytes[src + 2], 255];
+                bytes[dst..dst + 4].copy_from_slice(&pixel);
+            }
+        }
+        true
+    };
+    if h > 0 {
+        let row = width * 4;
+        for y in 0..height / 2 {
+            let (top, bottom) = bytes.split_at_mut((height - 1 - y) * row);
+            top[y * row..][..row].swap_with_slice(&mut bottom[..row]);
+        }
+    }
+    Ok((w as u32, h.unsigned_abs(), bytes, opaque))
+}
+
+/// 直接从 32bppBGRA 顶向下缓冲采样生成缩略图（预乘 32bppPBGRA），避免 PNG 编码后再次解码
+fn thumb_from_bgra(w: u32, h: u32, bgra: &[u8], opaque: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (tw, th) = fit_dims(w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE);
+    let len = (tw as usize).checked_mul(th as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(len).ok()?;
+    let (sw, sh) = (w as usize, h as usize);
+    for ty in 0..th as usize {
+        let sy = (ty * sh / th as usize).min(sh - 1);
+        for tx in 0..tw as usize {
+            let sx = (tx * sw / tw as usize).min(sw - 1);
+            let i = (sy * sw + sx) * 4;
+            let [b, g, r, a] = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
+            if opaque || a == 255 {
+                px.extend_from_slice(&[b, g, r, a]);
+            } else {
+                let pm = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+                px.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
+            }
+        }
+    }
+    Some((tw, th, px))
 }
 
 unsafe fn wic_scale_frame_pbgra(
@@ -1447,22 +1645,18 @@ unsafe fn wic_scale_frame_pbgra(
     Some((tw, th, px))
 }
 
-/// 解码内存 PNG/BMP 流并生成缩略图（预乘 32bppPBGRA）：
-/// 安全上限内（单边 <= 16384、像素 <= 32 MiP [约 33.55 MP]、单张 PNG <= 24 MiB）完整保留 1:1 原始分辨率用于回写，仅缩放预览缩略图；
-/// 超出安全上限时直接返回 None 跳过，避免静默篡改用户原图尺寸。
-fn decode_clip_img(raw: &[u8], is_png: bool, fix_zero_alpha: bool) -> Option<ClipImg> {
+/// 零拷贝 PNG 捕获：使用 IWICStream::InitializeFromMemory 直接借用原始 Vec 流式生成缩略图，最后零拷贝移入 Arc<Vec<u8>>
+fn decode_png_owned(mut bytes: Vec<u8>) -> Option<ClipImg> {
     use windows::Win32::Graphics::Imaging::*;
-    let clean_raw = if is_png {
-        let len = png_length(raw)?;
-        if len > CLIP_IMG_RAW_PNG_CAP { return None; }
-        &raw[..len]
-    } else {
-        raw
-    };
-    unsafe {
+    let len = png_length(&bytes)?;
+    if len > CLIP_IMG_RAW_PNG_CAP { return None; }
+    bytes.truncate(len);
+    let (w, h, tw, th, thumb_px) = unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(clean_raw))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        if is_png && dec.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng) {
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(&bytes).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        if dec.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng) {
             return None;
         }
         let frame = dec.GetFrame(0).ok()?;
@@ -1471,54 +1665,81 @@ fn decode_clip_img(raw: &[u8], is_png: bool, fix_zero_alpha: bool) -> Option<Cli
         if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
         let pixels = (w as u64).checked_mul(h as u64)?;
         if pixels > CLIP_IMG_MAX_PIXELS { return None; }
-
-        if is_png {
-            // PNG 源无需分配全分辨率 BGRA，直接流式缩放生成缩略图并完整保留原始 PNG 字节
-            let (tw, th, thumb_px) = wic_scale_frame_pbgra(&f, &frame, w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
-            let hash = fnv1a64(w, h, &thumb_px);
-            return Some(ClipImg {
-                hash,
-                w,
-                h,
-                png: clean_raw.to_vec().into(),
-                thumb_w: tw,
-                thumb_h: th,
-                thumb_px: thumb_px.into(),
-            });
-        }
-
-        let target_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        let conv = f.CreateFormatConverter().ok()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut bgra = Vec::new();
-        bgra.try_reserve_exact(target_bytes).ok()?;
-        bgra.resize(target_bytes, 0);
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
-        if fix_zero_alpha && bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
-            for p in bgra.as_chunks_mut::<4>().0 { p[3] = 255; }
-        }
-        let png_bytes = encode_png_from_bgra(w, h, &bgra)?;
-        let (tw, th, thumb_px) = decode_png_fit(&png_bytes, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
-        let hash = fnv1a64(w, h, &thumb_px);
-        Some(ClipImg {
-            hash,
-            w,
-            h,
-            png: png_bytes.into(),
-            thumb_w: tw,
-            thumb_h: th,
-            thumb_px: thumb_px.into(),
-        })
-    }
+        let (tw, th, thumb_px) = wic_scale_frame_pbgra(&f, &frame, w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
+        (w, h, tw, th, thumb_px)
+    };
+    let hash = fnv1a64(w, h, &thumb_px);
+    Some(ClipImg {
+        hash,
+        w,
+        h,
+        png: std::sync::Arc::new(bytes),
+        thumb_w: tw,
+        thumb_h: th,
+        thumb_px: std::sync::Arc::new(thumb_px),
+    })
 }
 
-/// 将内存 PNG 等比缩放解码为预乘 32bppPBGRA，供缩略图与悬停大图预览使用
+/// 零拷贝 DIB 捕获：常见 24/32bpp 走原地转换、直接采样缩略图并单次编码 PNG；冷门格式走 WIC BMP 回退
+fn decode_dib_owned(bytes: Vec<u8>) -> Option<ClipImg> {
+    let (w, h, bgra, opaque) = match decode_dib_inplace(bytes) {
+        Ok(decoded) => decoded,
+        Err(orig) => {
+            use windows::Win32::Graphics::Imaging::*;
+            let (bmp, fix_alpha) = dib_to_bmp(&orig)?;
+            drop(orig);
+            unsafe {
+                let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                let stream = f.CreateStream().ok()?;
+                stream.InitializeFromMemory(&bmp).ok()?;
+                let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+                let frame = dec.GetFrame(0).ok()?;
+                let (mut w, mut h) = (0u32, 0u32);
+                frame.GetSize(&mut w, &mut h).ok()?;
+                if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+                let pixels = (w as u64).checked_mul(h as u64)?;
+                if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+                let target_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                let conv = f.CreateFormatConverter().ok()?;
+                conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+                let mut bgra = Vec::new();
+                bgra.try_reserve_exact(target_bytes).ok()?;
+                bgra.resize(target_bytes, 0);
+                conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+                let opaque = if fix_alpha && bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+                    for p in bgra.as_chunks_mut::<4>().0 { p[3] = 255; }
+                    true
+                } else {
+                    bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+                };
+                (w, h, bgra, opaque)
+            }
+        }
+    };
+    let (tw, th, thumb_px) = thumb_from_bgra(w, h, &bgra, opaque)?;
+    let png_bytes = encode_png_from_bgra(w, h, &bgra)?;
+    drop(bgra);
+    let hash = fnv1a64(w, h, &thumb_px);
+    Some(ClipImg {
+        hash,
+        w,
+        h,
+        png: std::sync::Arc::new(png_bytes),
+        thumb_w: tw,
+        thumb_h: th,
+        thumb_px: std::sync::Arc::new(thumb_px),
+    })
+}
+
+/// 将内存 PNG 等比缩放解码为预乘 32bppPBGRA，供悬停大图预览与测试使用
 pub fn decode_png_fit(png: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Imaging::*;
     if png.is_empty() || max_w == 0 || max_h == 0 { return None; }
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(png))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
@@ -1535,7 +1756,9 @@ pub(crate) fn decode_png_to_dib(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let png = &png[..clean_len];
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(png))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
@@ -1554,15 +1777,41 @@ pub(crate) fn decode_png_to_dib(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// 在后台线程中将内存 PNG 1:1 解码为 32 位 CF_DIB 并双格式写回剪贴板，写前校验请求代次
-fn write_image_clip_sync(png: &[u8], my_gen: u64) -> Option<u32> {
+#[cfg(test)]
+pub(crate) fn decode_raw_dib_for_profile(dib: Vec<u8>) -> Option<ClipImg> {
+    decode_dib_owned(dib)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_raw_png_for_profile(png: Vec<u8>) -> Option<ClipImg> {
+    decode_png_owned(png)
+}
+
+enum WriteImgResult {
+    Written,
+    Superseded,
+    Failed { post_seq: u32 },
+}
+
+/// 在后台线程中将内存 PNG 1:1 解码为 32 位 CF_DIB 并双格式写回剪贴板；
+/// 写前及 OpenClipboard 加锁后紧接 EmptyClipboard 之前双重核对代次与 expected_seq，避免覆盖外部应用新复制的内容；
+/// 若 EmptyClipboard 之后双格式写失败，在持锁状态下记录 post_seq，避免被自身的序号递增误吞失败提示。
+fn write_image_clip_sync(png: &[u8], my_gen: u64, my_hist_gen: u64, my_img_gen: u64, expected_seq: u32) -> WriteImgResult {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return None; }
-    let clean_len = png_length(png)?;
+    let valid = || {
+        COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
+            && current_clip_hist_gen() == my_hist_gen
+            && current_clip_img_gen() == my_img_gen
+    };
+    if !valid() || clip_seq() != expected_seq { return WriteImgResult::Superseded; }
+    let Some(clean_len) = png_length(png) else { return WriteImgResult::Failed { post_seq: expected_seq } };
     let png = &png[..clean_len];
     let dib = decode_png_to_dib(png).map(|(_, _, b)| b);
-    if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return None; }
+    if !valid() || clip_seq() != expected_seq { return WriteImgResult::Superseded; }
     unsafe {
+        let Some(owner) = crate::find_ctl() else {
+            return WriteImgResult::Failed { post_seq: expected_seq };
+        };
         let alloc = |data: &[u8]| -> Option<HGLOBAL> {
             let m = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
             let p = GlobalLock(m) as *mut u8;
@@ -1571,24 +1820,35 @@ fn write_image_clip_sync(png: &[u8], my_gen: u64) -> Option<u32> {
             let _ = GlobalUnlock(m);
             Some(m)
         };
-        let m_png = alloc(png)?;
+        let Some(m_png) = alloc(png) else { return WriteImgResult::Failed { post_seq: expected_seq } };
         let m_dib = dib.as_deref().and_then(alloc);
-        let owner = crate::find_ctl();
         let mut n = 0;
-        while OpenClipboard(owner).is_err() {
+        while OpenClipboard(Some(owner)).is_err() {
             n += 1;
-            if n > 5 || COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            if !valid() || clip_seq() != expected_seq {
                 let _ = GlobalFree(Some(m_png));
                 if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
-                return None;
+                return WriteImgResult::Superseded;
+            }
+            if n > 5 {
+                let _ = GlobalFree(Some(m_png));
+                if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+                return WriteImgResult::Failed { post_seq: expected_seq };
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen || EmptyClipboard().is_err() {
+        // 已持有剪贴板锁：此刻其他应用无法改写剪贴板，校验序号确保不覆盖外部新内容
+        if !valid() || GetClipboardSequenceNumber() != expected_seq {
             let _ = GlobalFree(Some(m_png));
             if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
             let _ = CloseClipboard();
-            return None;
+            return WriteImgResult::Superseded;
+        }
+        if EmptyClipboard().is_err() {
+            let _ = GlobalFree(Some(m_png));
+            if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+            let _ = CloseClipboard();
+            return WriteImgResult::Failed { post_seq: expected_seq };
         }
         let png_fmt = RegisterClipboardFormatW(w!("PNG"));
         let ok_png = png_fmt != 0 && SetClipboardData(png_fmt, Some(HANDLE(m_png.0))).is_ok();
@@ -1598,47 +1858,70 @@ fn write_image_clip_sync(png: &[u8], my_gen: u64) -> Option<u32> {
             if !ok { let _ = GlobalFree(Some(m)); }
             ok
         } else { false };
-        let seq = if ok_png || ok_dib {
+        let res = if ok_png || ok_dib {
             let s = GetClipboardSequenceNumber();
             LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
-            Some(s)
+            WriteImgResult::Written
         } else {
-            None
+            WriteImgResult::Failed { post_seq: GetClipboardSequenceNumber() }
         };
         let _ = CloseClipboard();
-        seq
+        res
     }
 }
 
-pub fn take_failed_clip_img() -> Option<std::sync::Arc<[u8]>> {
-    FAILED_CLIP_IMG.lock().unwrap().take()
+pub fn take_failed_clip_img() -> Option<std::sync::Arc<Vec<u8>>> {
+    let (hist_gen, img_gen, png) = FAILED_CLIP_IMG.lock().unwrap().take()?;
+    (hist_gen == current_clip_hist_gen() && img_gen == current_clip_img_gen()).then_some(png)
 }
 
 /// 异步在后台线程 1:1 解码图片、构造 DIB 并写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
-pub fn copy_image_async(png: std::sync::Arc<[u8]>, ctl: HWND) {
+pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND) {
+    let expected_seq = clip_seq();
+    let my_hist_gen = current_clip_hist_gen();
+    let my_img_gen = current_clip_img_gen();
     let my_gen = COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let ui = ctl.0 as isize;
     let _ = std::thread::Builder::new().name("clip-copy".into()).stack_size(256 * 1024).spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let written = write_image_clip_sync(&png, my_gen);
+        let written = write_image_clip_sync(&png, my_gen, my_hist_gen, my_img_gen, expected_seq);
         if com.is_ok() { CoUninitialize(); }
-        if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
-        if written.is_some() {
-            if ui != 0 {
-                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0));
+        let still_valid = || {
+            COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
+                && current_clip_hist_gen() == my_hist_gen
+                && current_clip_img_gen() == my_img_gen
+        };
+        if !still_valid() { return; }
+        match written {
+            WriteImgResult::Written => {
+                if ui != 0 {
+                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0));
+                }
             }
-        } else {
-            *FAILED_CLIP_IMG.lock().unwrap() = Some(png);
-            if ui != 0 {
-                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPY_FAIL), LPARAM(0));
+            WriteImgResult::Superseded => {}
+            WriteImgResult::Failed { post_seq } => {
+                if clip_seq() != post_seq { return; }
+                let stored = {
+                    let mut slot = FAILED_CLIP_IMG.lock().unwrap();
+                    if still_valid() && clip_seq() == post_seq {
+                        *slot = Some((my_hist_gen, my_img_gen, png));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stored && ui != 0 {
+                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPY_FAIL), LPARAM(0));
+                }
             }
         }
     });
 }
 
 pub fn cancel_preview_decode() {
+    let mut slot = READY_PREVIEW.lock().unwrap();
     PREVIEW_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *READY_PREVIEW.lock().unwrap() = None;
+    *slot = None;
 }
 
 pub fn take_ready_preview() -> Option<ReadyPreview> {
@@ -1652,7 +1935,7 @@ pub fn request_preview_decode(
     img_id: u64,
     ow: u32,
     oh: u32,
-    png: std::sync::Arc<[u8]>,
+    png: std::sync::Arc<Vec<u8>>,
     max_w: u32,
     max_h: u32,
     ctl: HWND,
@@ -1665,20 +1948,26 @@ pub fn request_preview_decode(
         let decoded = decode_png_fit(&png, max_w, max_h);
         if com.is_ok() { CoUninitialize(); }
         if let Some((pw, ph, px)) = decoded {
-            if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-                *READY_PREVIEW.lock().unwrap() = Some(ReadyPreview {
-                    clip_id,
-                    img_id,
-                    ow,
-                    oh,
-                    byte_len: png.len(),
-                    pw,
-                    ph,
-                    px,
-                });
-                if ui != 0 {
-                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_PREVIEW), LPARAM(0));
+            let published = {
+                let mut slot = READY_PREVIEW.lock().unwrap();
+                if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                    *slot = Some(ReadyPreview {
+                        clip_id,
+                        img_id,
+                        ow,
+                        oh,
+                        byte_len: png.len(),
+                        pw,
+                        ph,
+                        px,
+                    });
+                    true
+                } else {
+                    false
                 }
+            };
+            if published && ui != 0 {
+                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_PREVIEW), LPARAM(0));
             }
         }
     });
@@ -1708,23 +1997,30 @@ pub(crate) unsafe fn clip_barred() -> bool {
         }
 }
 
-unsafe fn read_clip_bytes(fmt: u32, cap: usize) -> Option<Vec<u8>> {
+enum ReadClipBytes {
+    Data(Vec<u8>),
+    TooLarge,
+    TransientErr,
+}
+
+unsafe fn read_clip_bytes_ex(fmt: u32, cap: usize) -> ReadClipBytes {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    if fmt == 0 { return None; }
-    let h = GetClipboardData(fmt).ok()?;
+    if fmt == 0 { return ReadClipBytes::TransientErr; }
+    let Ok(h) = GetClipboardData(fmt) else { return ReadClipBytes::TransientErr };
     let g = HGLOBAL(h.0);
     let sz = GlobalSize(g);
-    if sz == 0 || sz > cap { return None; }
+    if sz == 0 { return ReadClipBytes::TransientErr; }
+    if sz > cap { return ReadClipBytes::TooLarge; }
     let p = GlobalLock(g) as *const u8;
-    if p.is_null() { return None; }
+    if p.is_null() { return ReadClipBytes::TransientErr; }
     let mut out = Vec::new();
     if out.try_reserve_exact(sz).is_err() {
         let _ = GlobalUnlock(g);
-        return None;
+        return ReadClipBytes::TransientErr;
     }
     out.extend_from_slice(std::slice::from_raw_parts(p, sz));
     let _ = GlobalUnlock(g);
-    Some(out)
+    ReadClipBytes::Data(out)
 }
 
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
@@ -1752,174 +2048,791 @@ pub fn clip_note() -> Option<String> {
     }
 }
 
+const CLIP_IMG_QUEUE_BYTES_CAP: usize = 48 << 20;
+const CLIP_IMG_DIB_WITH_PNG_CAP: usize = 24 << 20;
+const CLIP_IMG_DUAL_DIB_CAP: usize = 16 << 20;
+const CLIP_IMG_SINGLE_JOB_CAP: usize = CLIP_IMG_RAW_DIB_CAP + CLIP_IMG_RAW_PNG_CAP;
+
+const DIB_FMT_V5: u8 = 1 << 0;
+const DIB_FMT_STD: u8 = 1 << 1;
+
 enum RawImgCand {
     Png(Vec<u8>),
     Dib(Vec<u8>),
 }
 
+impl RawImgCand {
+    fn capacity(&self) -> usize {
+        match self { RawImgCand::Png(b) | RawImgCand::Dib(b) => b.capacity() }
+    }
+}
+
+struct RawPayload {
+    cands: Vec<RawImgCand>,
+    attempted_dib_fmts: u8,
+    has_omitted_dib: bool,
+    transient_read_err: bool,
+}
+
+enum RawSlot {
+    Raw(RawPayload),
+    InProgress,
+    Decoded(Option<ClipImg>),
+}
+
+struct RawClipImgData {
+    byte_len: usize,
+    slot: std::sync::Mutex<RawSlot>,
+    cv: std::sync::Condvar,
+}
+
+impl RawClipImgData {
+    fn new(cands: Vec<RawImgCand>, attempted_dib_fmts: u8, has_omitted_dib: bool, transient_read_err: bool, byte_len: usize) -> Self {
+        Self {
+            byte_len,
+            slot: std::sync::Mutex::new(RawSlot::Raw(RawPayload {
+                cands,
+                attempted_dib_fmts,
+                has_omitted_dib,
+                transient_read_err,
+            })),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
 enum SeqImgState {
-    InFlight,
+    Reading(u64, usize),
+    // (epoch, raw, remaining waiters, keep_raw)
+    Handoff(u64, std::sync::Arc<RawClipImgData>, usize, bool),
+    Raw(std::sync::Arc<RawClipImgData>, std::time::Instant),
+    Decoding(u64, std::sync::Arc<RawClipImgData>),
     Ready(Option<ClipImg>, std::time::Instant),
 }
 
-type SeqImgCache = (std::sync::Mutex<Option<(u32, SeqImgState)>>, std::sync::Condvar);
-static SEQ_IMG_CACHE: std::sync::LazyLock<SeqImgCache> =
-    std::sync::LazyLock::new(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()));
+enum ReadRawOutcome {
+    Data(std::sync::Arc<RawClipImgData>),
+    Barred,
+    TransientMiss,
+}
 
-/// 清空单槽按序号图片共享缓存（清空历史、关闭功能或空闲回收时释放引用）
+enum DecodeOutcome {
+    Decoded(ClipImg),
+    DefinitiveFail,
+    TransientFail,
+}
+
+enum AcquireRaw {
+    AlreadyDecoded(ClipImg),
+    Raw(std::sync::Arc<RawClipImgData>),
+    DefinitiveMiss,
+    CancelledOrTransient,
+}
+
+fn is_active_seq_state(st: &SeqImgState) -> bool {
+    matches!(st, SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..))
+}
+
+type SeqImgCache = (std::sync::Mutex<Vec<(u32, SeqImgState)>>, std::sync::Condvar);
+static NEXT_SEQ_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SEQ_IMG_CACHE: std::sync::LazyLock<SeqImgCache> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(Vec::with_capacity(2)), std::sync::Condvar::new()));
+
+fn insert_seq_entry(entries: &mut Vec<(u32, SeqImgState)>, seq: u32, state: SeqImgState) {
+    if let Some(pos) = entries.iter().position(|(s, _)| *s == seq) {
+        entries[pos].1 = state;
+        return;
+    }
+    while entries.len() >= 2 {
+        if let Some(evict) = entries.iter().position(|(_, st)| !is_active_state(st)) {
+            entries.remove(evict);
+        } else {
+            break;
+        }
+    }
+    entries.push((seq, state));
+}
+
+#[inline]
+fn is_active_state(st: &SeqImgState) -> bool {
+    is_active_seq_state(st)
+}
+
+fn trim_seq_entries(entries: &mut Vec<(u32, SeqImgState)>) {
+    while entries.len() > 2 {
+        if let Some(evict) = entries.iter().position(|(_, st)| !is_active_seq_state(st)) {
+            entries.remove(evict);
+        } else {
+            break;
+        }
+    }
+}
+
+/// 清空按序号图片共享缓存（清空历史、关闭功能或空闲回收时释放引用）
 pub fn clear_shared_clip_image_cache() {
     let (lock, cv) = &*SEQ_IMG_CACHE;
     let mut guard = lock.lock().unwrap();
-    *guard = None;
+    guard.clear();
     cv.notify_all();
 }
 
-/// 淘汰超过指定存活期的单槽图片共享缓存，避免仅开 5 秒截图预览时在静态缓存长期留存图片
+/// 淘汰超过指定存活期的图片共享缓存项，保留仍在读取、交接或解码中的条目
 pub fn evict_expired_shared_clip_image(max_age: std::time::Duration) {
     let (lock, _) = &*SEQ_IMG_CACHE;
     let mut guard = lock.lock().unwrap();
-    if matches!(&*guard, Some((_, SeqImgState::Ready(_, at))) if at.elapsed() >= max_age) {
-        *guard = None;
-    }
+    guard.retain(|(_, st)| match st {
+        SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..) => true,
+        SeqImgState::Raw(_, at) | SeqImgState::Ready(_, at) => at.elapsed() < max_age,
+    });
 }
 
 fn mark_clip_seq_barred(seq: u32) {
     if seq == 0 { return; }
     let (lock, cv) = &*SEQ_IMG_CACHE;
     let mut guard = lock.lock().unwrap();
-    if !matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == seq) {
-        *guard = Some((seq, SeqImgState::Ready(None, std::time::Instant::now())));
+    if !guard.iter().any(|(s, st)| *s == seq && is_active_seq_state(st)) {
+        insert_seq_entry(&mut guard, seq, SeqImgState::Ready(None, std::time::Instant::now()));
         cv.notify_all();
     }
 }
 
-/// 按剪贴板序号去重合并并发/重复图片读取与解码：同一序号仅执行一次 loader，其余调用方等待或直接复用 Arc 句柄
-pub(crate) fn shared_image_for_seq_with(seq: u32, loader: impl FnOnce() -> Option<ClipImg>) -> Option<ClipImg> {
-    if seq == 0 { return None; }
+/// 原子占位并共享读取同一剪贴板序号的原始图片候选：
+/// 避免并发重复 OpenClipboard；瞬时读取失败仅释放占位不写入负缓存；失效调用方不残留缓存。
+fn acquire_raw_for_seq_with(
+    seq: u32,
+    still_valid: &impl Fn() -> bool,
+    reader: impl FnOnce() -> ReadRawOutcome,
+) -> AcquireRaw {
+    if seq == 0 || !still_valid() { return AcquireRaw::CancelledOrTransient; }
     let (lock, cv) = &*SEQ_IMG_CACHE;
+    let my_epoch = NEXT_SEQ_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut guard = lock.lock().unwrap();
         loop {
-            match &*guard {
-                Some((s, SeqImgState::InFlight)) if *s == seq => {
-                    guard = cv.wait(guard).unwrap();
-                }
-                Some((s, SeqImgState::Ready(img, _))) if *s == seq => {
-                    return img.clone();
-                }
-                _ => {
-                    *guard = Some((seq, SeqImgState::InFlight));
+            if !still_valid() { return AcquireRaw::CancelledOrTransient; }
+            match guard.iter().position(|(s, _)| *s == seq) {
+                Some(pos) => match &mut guard[pos].1 {
+                    SeqImgState::Reading(ep, waiters) => {
+                        let waited_epoch = *ep;
+                        *waiters += 1;
+                        guard = cv.wait(guard).unwrap();
+                        if let Some(p) = guard.iter().position(|(s, _)| *s == seq) {
+                            match &mut guard[p].1 {
+                                SeqImgState::Reading(e, w) if *e == waited_epoch => {
+                                    *w = w.saturating_sub(1);
+                                }
+                                SeqImgState::Handoff(e, r, rem, keep_raw) if *e == waited_epoch => {
+                                    let cloned = std::sync::Arc::clone(r);
+                                    let waiter_valid = still_valid();
+                                    if waiter_valid { *keep_raw = true; }
+                                    *rem = rem.saturating_sub(1);
+                                    let is_last = *rem == 0;
+                                    if is_last {
+                                        if *keep_raw {
+                                            guard[p].1 = SeqImgState::Raw(std::sync::Arc::clone(&cloned), std::time::Instant::now());
+                                        } else {
+                                            guard.remove(p);
+                                        }
+                                        trim_seq_entries(&mut guard);
+                                        cv.notify_all();
+                                    }
+                                    if waiter_valid {
+                                        return AcquireRaw::Raw(cloned);
+                                    } else {
+                                        return AcquireRaw::CancelledOrTransient;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    SeqImgState::Handoff(_, r, _, keep_raw) => {
+                        *keep_raw = true;
+                        return AcquireRaw::Raw(std::sync::Arc::clone(r));
+                    }
+                    SeqImgState::Raw(r, _) | SeqImgState::Decoding(_, r) => {
+                        return AcquireRaw::Raw(std::sync::Arc::clone(r));
+                    }
+                    SeqImgState::Ready(Some(img), _) => {
+                        return AcquireRaw::AlreadyDecoded(img.clone());
+                    }
+                    SeqImgState::Ready(None, _) => {
+                        return AcquireRaw::DefinitiveMiss;
+                    }
+                },
+                None => {
+                    insert_seq_entry(&mut guard, seq, SeqImgState::Reading(my_epoch, 0));
                     break;
                 }
             }
         }
     }
-    struct InFlightGuard {
+    struct ReadingGuard {
         seq: u32,
+        epoch: u64,
         done: bool,
     }
-    impl Drop for InFlightGuard {
+    impl Drop for ReadingGuard {
         fn drop(&mut self) {
             if !self.done {
                 let (lock, cv) = &*SEQ_IMG_CACHE;
                 let mut guard = lock.lock().unwrap();
-                if matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == self.seq) {
-                    *guard = Some((self.seq, SeqImgState::Ready(None, std::time::Instant::now())));
+                guard.retain(|(s, st)| !(*s == self.seq && matches!(st, SeqImgState::Reading(e, _) if *e == self.epoch)));
+                cv.notify_all();
+            }
+        }
+    }
+    let mut guard_drop = ReadingGuard { seq, epoch: my_epoch, done: false };
+    if !still_valid() {
+        return AcquireRaw::CancelledOrTransient;
+    }
+    let outcome = reader();
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    let valid_now = still_valid();
+    let pos = guard.iter().position(|(s, st)| *s == seq && matches!(st, SeqImgState::Reading(e, _) if *e == my_epoch));
+    let ret = match outcome {
+        ReadRawOutcome::Data(raw) => {
+            if let Some(p) = pos {
+                let waiters = match guard[p].1 {
+                    SeqImgState::Reading(_, w) => w,
+                    _ => 0,
+                };
+                if waiters > 0 {
+                    // 只要有已注册等待方就经由 Handoff 移交，避免有效 leader 抢先进入 Decoding 并提前移除条目
+                    guard[p].1 = SeqImgState::Handoff(my_epoch, std::sync::Arc::clone(&raw), waiters, valid_now);
+                } else if valid_now {
+                    guard[p].1 = SeqImgState::Raw(std::sync::Arc::clone(&raw), std::time::Instant::now());
+                } else {
+                    guard.remove(p);
+                }
+            }
+            if valid_now { AcquireRaw::Raw(raw) } else { AcquireRaw::CancelledOrTransient }
+        }
+        ReadRawOutcome::Barred => {
+            if let Some(p) = pos {
+                if valid_now {
+                    guard[p].1 = SeqImgState::Ready(None, std::time::Instant::now());
+                } else {
+                    guard.remove(p);
+                }
+            }
+            AcquireRaw::DefinitiveMiss
+        }
+        ReadRawOutcome::TransientMiss => {
+            if let Some(p) = pos {
+                guard.remove(p);
+            }
+            AcquireRaw::CancelledOrTransient
+        }
+    };
+    trim_seq_entries(&mut guard);
+    guard_drop.done = true;
+    cv.notify_all();
+    ret
+}
+
+/// 按剪贴板序号共享读取与解码：
+/// 每个调用方拿到独立的 Arc<RawClipImgData>；发起解码的调用方失效时仅撤销自己的缓存占位，
+/// 其余仍有效的等待方（如剪贴板历史）可凭自己的 Arc 独立完成解码，不因序号变化或截图提示失效而丢图。
+fn shared_decode_for_seq_with(
+    seq: u32,
+    preloaded: Option<std::sync::Arc<RawClipImgData>>,
+    still_valid: impl Fn() -> bool,
+    reader: impl FnOnce() -> ReadRawOutcome,
+    mut decoder: impl FnMut(&RawClipImgData) -> DecodeOutcome,
+) -> Option<ClipImg> {
+    if seq == 0 || !still_valid() { return None; }
+    let raw = match preloaded {
+        Some(r) => r,
+        None => match acquire_raw_for_seq_with(seq, &still_valid, reader) {
+            AcquireRaw::AlreadyDecoded(img) => return Some(img),
+            AcquireRaw::Raw(r) => r,
+            AcquireRaw::DefinitiveMiss | AcquireRaw::CancelledOrTransient => return None,
+        },
+    };
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    loop {
+        if !still_valid() { return None; }
+        let my_epoch = NEXT_SEQ_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let became_leader = {
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if !still_valid() { return None; }
+                match guard.iter().position(|(s, _)| *s == seq) {
+                    Some(pos) => match &guard[pos].1 {
+                        SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..) => {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        SeqImgState::Ready(img, _) => {
+                            return img.clone();
+                        }
+                        SeqImgState::Raw(_, _) => {
+                            guard[pos].1 = SeqImgState::Decoding(my_epoch, std::sync::Arc::clone(&raw));
+                            break true;
+                        }
+                    },
+                    None => {
+                        insert_seq_entry(&mut guard, seq, SeqImgState::Decoding(my_epoch, std::sync::Arc::clone(&raw)));
+                        break true;
+                    }
+                }
+            }
+        };
+        if !became_leader { continue; }
+        struct DecodingGuard {
+            seq: u32,
+            epoch: u64,
+            done: bool,
+        }
+        impl Drop for DecodingGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*SEQ_IMG_CACHE;
+                    let mut guard = lock.lock().unwrap();
+                    guard.retain(|(s, st)| !(*s == self.seq && matches!(st, SeqImgState::Decoding(e, _) if *e == self.epoch)));
                     cv.notify_all();
                 }
             }
         }
-    }
-    let mut guard_drop = InFlightGuard { seq, done: false };
-    let result = loader();
-    {
-        let mut guard = lock.lock().unwrap();
-        if matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == seq) {
-            *guard = Some((seq, SeqImgState::Ready(result.clone(), std::time::Instant::now())));
+        let mut guard_drop = DecodingGuard { seq, epoch: my_epoch, done: false };
+        if !still_valid() {
+            return None;
         }
-        guard_drop.done = true;
-        cv.notify_all();
+        let outcome = decoder(&raw);
+        let (valid_now, out) = {
+            let mut guard = lock.lock().unwrap();
+            let valid = still_valid();
+            let pos = guard.iter().position(|(s, st)| *s == seq && matches!(st, SeqImgState::Decoding(e, _) if *e == my_epoch));
+            let res = match outcome {
+                DecodeOutcome::Decoded(img) if valid => {
+                    if let Some(p) = pos {
+                        guard[p].1 = SeqImgState::Ready(Some(img.clone()), std::time::Instant::now());
+                    }
+                    Some(img)
+                }
+                DecodeOutcome::DefinitiveFail if valid => {
+                    if let Some(p) = pos {
+                        guard[p].1 = SeqImgState::Ready(None, std::time::Instant::now());
+                    }
+                    None
+                }
+                DecodeOutcome::Decoded(_) | DecodeOutcome::DefinitiveFail | DecodeOutcome::TransientFail => {
+                    if let Some(p) = pos {
+                        guard.remove(p);
+                    }
+                    None
+                }
+            };
+            trim_seq_entries(&mut guard);
+            guard_drop.done = true;
+            cv.notify_all();
+            (valid, res)
+        };
+        if valid_now { return out; }
+        return None;
     }
-    result
 }
 
-fn read_and_decode_clip_image_seq(seq: u32) -> Option<ClipImg> {
-    use windows::Win32::System::DataExchange::*;
-    if seq == 0 || is_self_clip_seq(seq) || clip_seq() != seq { return None; }
-    let cands = unsafe {
-        let mut n = 0;
-        let mut opened = false;
-        while n < 12 {
-            if OpenClipboard(None).is_ok() { opened = true; break; }
-            if clip_seq() != seq { break; }
-            n += 1;
-            std::thread::sleep(std::time::Duration::from_millis(10));
+struct DibReadResult {
+    cands: Vec<RawImgCand>,
+    attempted_fmts: u8,
+    omitted_fmts: u8,
+    transient_err: bool,
+}
+
+unsafe fn read_dib_candidates_unlocked(dibv5_fmt: u32, dib_fmt: u32, max_bytes: usize, skip_fmts: u8) -> DibReadResult {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let has_v5 = (skip_fmts & DIB_FMT_V5) == 0 && IsClipboardFormatAvailable(dibv5_fmt).is_ok();
+    let has_dib = (skip_fmts & DIB_FMT_STD) == 0
+        && (IsClipboardFormatAvailable(dib_fmt).is_ok() || IsClipboardFormatAvailable(2).is_ok());
+    let mut out = DibReadResult {
+        cands: Vec::with_capacity(2),
+        attempted_fmts: skip_fmts,
+        omitted_fmts: 0,
+        transient_err: false,
+    };
+    if max_bytes < 40 {
+        if has_v5 { out.omitted_fmts |= DIB_FMT_V5; }
+        if has_dib { out.omitted_fmts |= DIB_FMT_STD; }
+        return out;
+    }
+    let mut used = 0usize;
+    if has_v5 {
+        match read_clip_bytes_ex(dibv5_fmt, max_bytes) {
+            ReadClipBytes::Data(mut b) => {
+                out.attempted_fmts |= DIB_FMT_V5;
+                if parse_dib_header(&b).is_some() {
+                    b.shrink_to_fit();
+                    used = b.capacity();
+                    out.cands.push(RawImgCand::Dib(b));
+                }
+            }
+            ReadClipBytes::TooLarge => {
+                if max_bytes >= CLIP_IMG_RAW_DIB_CAP {
+                    out.attempted_fmts |= DIB_FMT_V5;
+                } else {
+                    out.omitted_fmts |= DIB_FMT_V5;
+                }
+            }
+            ReadClipBytes::TransientErr => {
+                out.omitted_fmts |= DIB_FMT_V5;
+                out.transient_err = true;
+            }
         }
-        if !opened { return None; }
+    }
+    if has_dib {
+        let cap = if out.cands.is_empty() {
+            max_bytes
+        } else {
+            CLIP_IMG_DUAL_DIB_CAP.min(max_bytes).saturating_sub(used)
+        };
+        if cap < 40 {
+            out.omitted_fmts |= DIB_FMT_STD;
+        } else {
+            match read_clip_bytes_ex(dib_fmt, cap) {
+                ReadClipBytes::Data(mut b) => {
+                    out.attempted_fmts |= DIB_FMT_STD;
+                    if parse_dib_header(&b).is_some() {
+                        b.shrink_to_fit();
+                        out.cands.push(RawImgCand::Dib(b));
+                    }
+                }
+                ReadClipBytes::TooLarge => {
+                    if cap >= CLIP_IMG_RAW_DIB_CAP {
+                        out.attempted_fmts |= DIB_FMT_STD;
+                    } else {
+                        out.omitted_fmts |= DIB_FMT_STD;
+                    }
+                }
+                ReadClipBytes::TransientErr => {
+                    out.omitted_fmts |= DIB_FMT_STD;
+                    out.transient_err = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn open_clipboard_for_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized)) -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    let mut n = 0;
+    while n < 12 {
+        if !still_valid() || clip_seq() != seq { return false; }
+        if unsafe { OpenClipboard(None) }.is_ok() { return true; }
+        n += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+fn read_raw_clip_image_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized)) -> ReadRawOutcome {
+    use windows::Win32::System::DataExchange::*;
+    if seq == 0 || !still_valid() || is_self_clip_seq(seq) || clip_seq() != seq {
+        return ReadRawOutcome::TransientMiss;
+    }
+    if !open_clipboard_for_seq(seq, still_valid) {
+        return ReadRawOutcome::TransientMiss;
+    }
+    unsafe {
         let cur_seq = GetClipboardSequenceNumber();
-        let v = if cur_seq != seq || is_self_clip_seq(cur_seq) || clip_barred() {
-            Vec::new()
+        let res = if !still_valid() || cur_seq != seq || is_self_clip_seq(cur_seq) {
+            ReadRawOutcome::TransientMiss
+        } else if clip_barred() {
+            ReadRawOutcome::Barred
         } else {
             let [png_fmt, mime_fmt, dibv5_fmt, dib_fmt] = clip_image_formats();
-            let mut v = Vec::with_capacity(4);
-            let mut has_valid_png = false;
-            for fmt in [png_fmt, mime_fmt] {
-                if fmt == 0 || (fmt == mime_fmt && mime_fmt == png_fmt) { continue; }
+            let mut cands = Vec::with_capacity(4);
+            let mut transient_png_err = false;
+            let png_fmts = [png_fmt, if mime_fmt == png_fmt { 0 } else { mime_fmt }];
+            for fmt in png_fmts {
+                if fmt == 0 { continue; }
                 if IsClipboardFormatAvailable(fmt).is_ok() {
-                    if let Some(mut b) = read_clip_bytes(fmt, CLIP_IMG_RAW_PNG_CAP) {
-                        if let Some(len) = png_length(&b) {
-                            b.truncate(len);
-                            v.push(RawImgCand::Png(b));
-                            has_valid_png = true;
+                    match read_clip_bytes_ex(fmt, CLIP_IMG_RAW_PNG_CAP) {
+                        ReadClipBytes::Data(mut b) => {
+                            if let Some(len) = png_length(&b) {
+                                b.truncate(len);
+                                b.shrink_to_fit();
+                                if !cands.iter().any(|c| matches!(c, RawImgCand::Png(prev) if prev == &b)) {
+                                    cands.push(RawImgCand::Png(b));
+                                }
+                            }
+                        }
+                        ReadClipBytes::TransientErr => transient_png_err = true,
+                        ReadClipBytes::TooLarge => {}
+                    }
+                }
+            }
+            let png_cap: usize = cands.iter().map(RawImgCand::capacity).sum();
+            let has_dib = IsClipboardFormatAvailable(dibv5_fmt).is_ok()
+                || IsClipboardFormatAvailable(dib_fmt).is_ok()
+                || IsClipboardFormatAvailable(2).is_ok();
+            let has_plausible_png = cands.iter().any(|c| matches!(c, RawImgCand::Png(b) if png_looks_decodable(b)));
+            let dib_res = if !has_dib {
+                DibReadResult { cands: Vec::new(), attempted_fmts: 0, omitted_fmts: 0, transient_err: false }
+            } else if !has_plausible_png {
+                read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, CLIP_IMG_RAW_DIB_CAP, 0)
+            } else {
+                let rem = CLIP_IMG_DIB_WITH_PNG_CAP.saturating_sub(png_cap);
+                read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, rem, 0)
+            };
+            cands.extend(dib_res.cands);
+            if cands.is_empty() {
+                ReadRawOutcome::TransientMiss
+            } else {
+                let byte_len = cands.iter().map(RawImgCand::capacity).sum();
+                ReadRawOutcome::Data(std::sync::Arc::new(RawClipImgData::new(
+                    cands,
+                    dib_res.attempted_fmts,
+                    dib_res.omitted_fmts != 0,
+                    dib_res.transient_err || transient_png_err,
+                    byte_len,
+                )))
+            }
+        };
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn read_dib_fallback_seq(seq: u32, skip_fmts: u8, still_valid: &impl Fn() -> bool) -> (ReadRawOutcome, u8) {
+    use windows::Win32::System::DataExchange::*;
+    if seq == 0 || !still_valid() || is_self_clip_seq(seq) || clip_seq() != seq {
+        return (ReadRawOutcome::TransientMiss, skip_fmts);
+    }
+    if !open_clipboard_for_seq(seq, still_valid) {
+        return (ReadRawOutcome::TransientMiss, skip_fmts);
+    }
+    unsafe {
+        let cur_seq = GetClipboardSequenceNumber();
+        let out = if !still_valid() || cur_seq != seq || is_self_clip_seq(cur_seq) {
+            (ReadRawOutcome::TransientMiss, skip_fmts)
+        } else if clip_barred() {
+            (ReadRawOutcome::Barred, skip_fmts)
+        } else {
+            let [_, _, dibv5_fmt, dib_fmt] = clip_image_formats();
+            let res = read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, CLIP_IMG_RAW_DIB_CAP, skip_fmts);
+            if res.cands.is_empty() {
+                if res.transient_err || res.omitted_fmts != 0 {
+                    (ReadRawOutcome::TransientMiss, res.attempted_fmts)
+                } else {
+                    (ReadRawOutcome::Barred, res.attempted_fmts)
+                }
+            } else {
+                let byte_len = res.cands.iter().map(RawImgCand::capacity).sum();
+                (
+                    ReadRawOutcome::Data(std::sync::Arc::new(RawClipImgData::new(
+                        res.cands,
+                        res.attempted_fmts,
+                        res.omitted_fmts != 0,
+                        res.transient_err,
+                        byte_len,
+                    ))),
+                    res.attempted_fmts,
+                )
+            }
+        };
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn decode_candidates_in_order_owned(cands: Vec<RawImgCand>) -> Option<ClipImg> {
+    cands.into_iter().find_map(|c| match c {
+        RawImgCand::Png(b) => decode_png_owned(b),
+        RawImgCand::Dib(b) => decode_dib_owned(b),
+    })
+}
+
+fn decode_raw_clip_img_with_fallback(seq: u32, raw: &RawClipImgData, still_valid: &impl Fn() -> bool) -> DecodeOutcome {
+    decode_raw_clip_img_with_reader(seq, raw, still_valid, |s, v| read_raw_clip_image_seq(s, v))
+}
+
+fn decode_raw_clip_img_with_reader(
+    seq: u32,
+    raw: &RawClipImgData,
+    still_valid: &impl Fn() -> bool,
+    mut reread: impl FnMut(u32, &dyn Fn() -> bool) -> ReadRawOutcome,
+) -> DecodeOutcome {
+    if !still_valid() { return DecodeOutcome::TransientFail; }
+    let payload = {
+        let mut slot = raw.slot.lock().unwrap();
+        loop {
+            match std::mem::replace(&mut *slot, RawSlot::InProgress) {
+                RawSlot::Raw(p) => break p,
+                RawSlot::InProgress => {
+                    *slot = RawSlot::InProgress;
+                    if !still_valid() { return DecodeOutcome::TransientFail; }
+                    slot = raw.cv.wait(slot).unwrap();
+                }
+                RawSlot::Decoded(Some(img)) => {
+                    *slot = RawSlot::Decoded(Some(img.clone()));
+                    return DecodeOutcome::Decoded(img);
+                }
+                RawSlot::Decoded(None) => {
+                    *slot = RawSlot::Decoded(None);
+                    return DecodeOutcome::DefinitiveFail;
+                }
+            }
+        }
+    };
+    struct RawSlotGuard<'a> {
+        raw: &'a RawClipImgData,
+        done: bool,
+    }
+    impl Drop for RawSlotGuard<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut slot = self.raw.slot.lock().unwrap();
+                if matches!(*slot, RawSlot::InProgress) {
+                    *slot = RawSlot::Raw(RawPayload {
+                        cands: Vec::new(),
+                        attempted_dib_fmts: DIB_FMT_V5 | DIB_FMT_STD,
+                        has_omitted_dib: false,
+                        transient_read_err: true,
+                    });
+                }
+                self.raw.cv.notify_all();
+            }
+        }
+    }
+    let mut guard = RawSlotGuard { raw, done: false };
+    let out = unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let exhausted_transient = payload.cands.is_empty() && !payload.has_omitted_dib && payload.transient_read_err;
+        let res = if exhausted_transient {
+            // 并发消费方拿到已被前任因瞬时错误耗尽的共享 Arc：若剪贴板序号仍未变，执行一次有界全新读取恢复
+            if !still_valid() || clip_seq() != seq {
+                DecodeOutcome::TransientFail
+            } else {
+                match reread(seq, still_valid) {
+                    ReadRawOutcome::TransientMiss => DecodeOutcome::TransientFail,
+                    ReadRawOutcome::Barred => DecodeOutcome::DefinitiveFail,
+                    ReadRawOutcome::Data(fresh) => {
+                        let fp = match std::mem::replace(&mut *fresh.slot.lock().unwrap(), RawSlot::Decoded(None)) {
+                            RawSlot::Raw(p) => p,
+                            _ => RawPayload { cands: Vec::new(), attempted_dib_fmts: 0, has_omitted_dib: false, transient_read_err: true },
+                        };
+                        if let Some(img) = decode_candidates_in_order_owned(fp.cands) {
+                            DecodeOutcome::Decoded(img)
+                        } else if fp.transient_read_err || fp.has_omitted_dib {
+                            DecodeOutcome::TransientFail
+                        } else {
+                            DecodeOutcome::DefinitiveFail
+                        }
+                    }
+                }
+            }
+        } else if let Some(img) = decode_candidates_in_order_owned(payload.cands) {
+            DecodeOutcome::Decoded(img)
+        } else if payload.has_omitted_dib {
+            let mut tried = payload.attempted_dib_fmts;
+            let mut final_out = DecodeOutcome::DefinitiveFail;
+            for _ in 0..2 {
+                if !still_valid() {
+                    final_out = DecodeOutcome::TransientFail;
+                    break;
+                }
+                if clip_seq() != seq {
+                    final_out = if payload.transient_read_err { DecodeOutcome::TransientFail } else { DecodeOutcome::DefinitiveFail };
+                    break;
+                }
+                let (fb, next_tried) = read_dib_fallback_seq(seq, tried, still_valid);
+                tried = next_tried;
+                match fb {
+                    ReadRawOutcome::TransientMiss => {
+                        final_out = DecodeOutcome::TransientFail;
+                        break;
+                    }
+                    ReadRawOutcome::Barred => {
+                        final_out = if payload.transient_read_err { DecodeOutcome::TransientFail } else { DecodeOutcome::DefinitiveFail };
+                        break;
+                    }
+                    ReadRawOutcome::Data(dib_raw) => {
+                        let cands = match std::mem::replace(&mut *dib_raw.slot.lock().unwrap(), RawSlot::Decoded(None)) {
+                            RawSlot::Raw(p) => p,
+                            _ => continue,
+                        };
+                        if let Some(img) = decode_candidates_in_order_owned(cands.cands) {
+                            final_out = DecodeOutcome::Decoded(img);
+                            break;
+                        }
+                        if !cands.has_omitted_dib {
+                            final_out = if cands.transient_read_err || payload.transient_read_err {
+                                DecodeOutcome::TransientFail
+                            } else {
+                                DecodeOutcome::DefinitiveFail
+                            };
                             break;
                         }
                     }
                 }
             }
-            // 仅在剪贴板无有效 PNG 时才拷贝可能数十 MiB 的 DIB 回退，缩短持锁与内存峰值
-            if !has_valid_png {
-                if IsClipboardFormatAvailable(dibv5_fmt).is_ok() {
-                    if let Some(b) = read_clip_bytes(dibv5_fmt, CLIP_IMG_RAW_DIB_CAP) {
-                        v.push(RawImgCand::Dib(b));
-                    }
-                }
-                if IsClipboardFormatAvailable(dib_fmt).is_ok() || IsClipboardFormatAvailable(2).is_ok() {
-                    if let Some(b) = read_clip_bytes(dib_fmt, CLIP_IMG_RAW_DIB_CAP) {
-                        v.push(RawImgCand::Dib(b));
-                    }
-                }
-            }
-            v
+            final_out
+        } else if payload.transient_read_err {
+            DecodeOutcome::TransientFail
+        } else {
+            DecodeOutcome::DefinitiveFail
         };
-        let _ = CloseClipboard();
-        v
-    };
-    if cands.is_empty() { return None; }
-    unsafe {
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let decoded = cands.into_iter().find_map(|c| match c {
-            RawImgCand::Png(b) => decode_clip_img(&b, true, false),
-            RawImgCand::Dib(b) => {
-                let (bmp, fix_alpha) = dib_to_bmp(&b)?;
-                decode_clip_img(&bmp, false, fix_alpha)
-            }
-        });
         if com.is_ok() { CoUninitialize(); }
-        decoded
+        res
+    };
+    {
+        let mut slot = raw.slot.lock().unwrap();
+        *slot = match &out {
+            DecodeOutcome::Decoded(img) => RawSlot::Decoded(Some(img.clone())),
+            DecodeOutcome::DefinitiveFail => RawSlot::Decoded(None),
+            DecodeOutcome::TransientFail => RawSlot::Raw(RawPayload {
+                cands: Vec::new(),
+                attempted_dib_fmts: payload.attempted_dib_fmts,
+                has_omitted_dib: payload.has_omitted_dib,
+                transient_read_err: true,
+            }),
+        };
+        guard.done = true;
+        raw.cv.notify_all();
     }
+    out
 }
 
-/// 按剪贴板序号共享读取并解码剪贴板图片（供剪贴板历史与 5 秒截图预览复用，同一序号只读一次、只解码一次）
-pub fn shared_clip_image_for_seq(seq: u32) -> Option<ClipImg> {
-    if seq == 0 || is_self_clip_seq(seq) || clip_seq() != seq { return None; }
-    shared_image_for_seq_with(seq, || read_and_decode_clip_image_seq(seq))
+/// 按剪贴板序号共享读取并解码剪贴板图片（供 5 秒截图预览使用），每次唤醒与写入前后均校验调用方有效性
+pub fn shared_clip_image_for_seq_if(seq: u32, still_valid: impl Fn() -> bool) -> Option<ClipImg> {
+    if seq == 0 || is_self_clip_seq(seq) || !still_valid() { return None; }
+    shared_decode_for_seq_with(
+        seq,
+        None,
+        &still_valid,
+        || read_raw_clip_image_seq(seq, &still_valid),
+        |raw| decode_raw_clip_img_with_fallback(seq, raw, &still_valid),
+    )
+}
+
+/// 历史后台解码任务专用入口：优先解码入队时已抓取的原始字节，同时校验历史代次与图片开关代次
+fn shared_clip_image_for_hist_job(
+    seq: u32,
+    preloaded: Option<std::sync::Arc<RawClipImgData>>,
+    hist_gen: u64,
+    img_gen: u64,
+) -> Option<ClipImg> {
+    if seq == 0 || is_self_clip_seq(seq) { return None; }
+    let valid = || current_clip_hist_gen() == hist_gen && current_clip_img_gen() == img_gen;
+    shared_decode_for_seq_with(
+        seq,
+        preloaded,
+        valid,
+        || read_raw_clip_image_seq(seq, &valid),
+        |raw| decode_raw_clip_img_with_fallback(seq, raw, &valid),
+    )
 }
 
 struct ClipReadReq {
     seq: u32,
     order: u64,
     hist_gen: u64,
+    img_gen: u64,
     want_hist: bool,
+    want_img: bool,
     want_link: bool,
     ui: isize,
 }
@@ -1928,7 +2841,41 @@ struct ImgDecodeJob {
     seq: u32,
     order: u64,
     hist_gen: u64,
+    img_gen: u64,
     ui: isize,
+    raw: Option<std::sync::Arc<RawClipImgData>>,
+}
+
+impl ImgDecodeJob {
+    fn byte_len(&self) -> usize {
+        self.raw.as_ref().map_or(0, |r| r.byte_len)
+    }
+}
+
+type ImgDecodeQueuePair = std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)>;
+static IMG_DECODE_QUEUE: std::sync::OnceLock<ImgDecodeQueuePair> = std::sync::OnceLock::new();
+
+fn push_img_decode_job_to(q: &mut std::collections::VecDeque<ImgDecodeJob>, job: ImgDecodeJob) -> bool {
+    let incoming = job.byte_len();
+    // 单任务超过硬上限时直接丢弃，避免空队列绕过字节预算接纳异常超大候选
+    if incoming > CLIP_IMG_SINGLE_JOB_CAP { return false; }
+    let mut total: usize = q.iter().map(ImgDecodeJob::byte_len).sum();
+    // 有界队列最多保留 2 个待解码任务且总原始字节不超过 48 MiB；空队列允许单张合法 4K DIB 入队
+    while !q.is_empty() && (q.len() >= 2 || total.saturating_add(incoming) > CLIP_IMG_QUEUE_BYTES_CAP) {
+        if let Some(old) = q.pop_front() {
+            total = total.saturating_sub(old.byte_len());
+        }
+    }
+    q.push_back(job);
+    true
+}
+
+fn push_img_decode_job(job: ImgDecodeJob) {
+    let (lock, cv) = &**img_decode_queue();
+    let mut q = lock.lock().unwrap();
+    if push_img_decode_job_to(&mut q, job) {
+        cv.notify_one();
+    }
 }
 
 fn clip_image_formats() -> [u32; 4] {
@@ -1962,10 +2909,8 @@ pub fn drain_ready_clips() -> Vec<ReadyClip> {
     READY_CLIPS.lock().unwrap().drain(..).collect()
 }
 
-fn img_decode_queue() -> &'static std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)> {
-    static QUEUE: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)>> =
-        std::sync::OnceLock::new();
-    QUEUE.get_or_init(|| {
+fn img_decode_queue() -> &'static ImgDecodeQueuePair {
+    IMG_DECODE_QUEUE.get_or_init(|| {
         let pair = std::sync::Arc::new((
             std::sync::Mutex::new(std::collections::VecDeque::<ImgDecodeJob>::new()),
             std::sync::Condvar::new(),
@@ -1981,13 +2926,15 @@ fn img_decode_queue() -> &'static std::sync::Arc<(std::sync::Mutex<std::collecti
                     }
                     q.pop_front().unwrap()
                 };
-                if job.hist_gen != current_clip_hist_gen() { continue; }
-                let Some(img) = shared_clip_image_for_seq(job.seq) else { continue };
-                if job.hist_gen == current_clip_hist_gen() {
+                if job.hist_gen != current_clip_hist_gen() || job.img_gen != current_clip_img_gen() { continue; }
+                let Some(img) = shared_clip_image_for_hist_job(job.seq, job.raw, job.hist_gen, job.img_gen) else { continue };
+                if job.hist_gen == current_clip_hist_gen() && job.img_gen == current_clip_img_gen() {
                     READY_CLIPS.lock().unwrap().push_back(ReadyClip {
                         order: job.order,
                         hist_gen: job.hist_gen,
+                        img_gen: job.img_gen,
                         want_hist: true,
+                        want_img: true,
                         want_link: false,
                         payload: ReadyClipPayload::Image(img),
                     });
@@ -2054,20 +3001,52 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                     READY_CLIPS.lock().unwrap().push_back(ReadyClip {
                         order: req.order,
                         hist_gen: req.hist_gen,
+                        img_gen: req.img_gen,
                         want_hist: req.want_hist,
+                        want_img: false,
                         want_link: req.want_link,
                         payload: ReadyClipPayload::Text(s),
                     });
                     if req.ui != 0 {
                         unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
                     }
-                } else if req.want_hist && req.hist_gen == current_clip_hist_gen() && has_clip_image_format() {
-                    let (lock, cv) = &**img_decode_queue();
-                    let mut q = lock.lock().unwrap();
-                    // 有界队列最多保留 2 个待解码序号，防连拍堆积且不因后续文字复制取消已在解码的图片
-                    while q.len() >= 2 { q.pop_front(); }
-                    q.push_back(ImgDecodeJob { seq: req.seq, order: req.order, hist_gen: req.hist_gen, ui: req.ui });
-                    cv.notify_one();
+                } else if req.want_img
+                    && req.hist_gen == current_clip_hist_gen()
+                    && req.img_gen == current_clip_img_gen()
+                    && has_clip_image_format()
+                {
+                    let valid = || req.hist_gen == current_clip_hist_gen() && req.img_gen == current_clip_img_gen();
+                    match acquire_raw_for_seq_with(req.seq, &valid, || read_raw_clip_image_seq(req.seq, &valid)) {
+                        AcquireRaw::AlreadyDecoded(img) => {
+                            if valid() {
+                                READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                                    order: req.order,
+                                    hist_gen: req.hist_gen,
+                                    img_gen: req.img_gen,
+                                    want_hist: true,
+                                    want_img: true,
+                                    want_link: false,
+                                    payload: ReadyClipPayload::Image(img),
+                                });
+                                if req.ui != 0 {
+                                    unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                                }
+                            }
+                        }
+                        AcquireRaw::Raw(raw) => {
+                            if valid() {
+                                push_img_decode_job(ImgDecodeJob {
+                                    seq: req.seq,
+                                    order: req.order,
+                                    hist_gen: req.hist_gen,
+                                    img_gen: req.img_gen,
+                                    ui: req.ui,
+                                    raw: Some(raw),
+                                });
+                            }
+                        }
+                        AcquireRaw::DefinitiveMiss | AcquireRaw::CancelledOrTransient => {}
+                    }
                 }
             }
         });
@@ -2076,12 +3055,24 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
 }
 
 /// 将剪贴板文本/图片读取提交给后台线程，UI 线程绝不调用 OpenClipboard/GetClipboardData
-pub fn enqueue_clip_capture(seq: u32, order: u64, hist_gen: u64, want_hist: bool, want_link: bool, ctl: HWND) {
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_clip_capture(
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    img_gen: u64,
+    want_hist: bool,
+    want_img: bool,
+    want_link: bool,
+    ctl: HWND,
+) {
     let _ = clip_reader_tx().send(ClipReadReq {
         seq,
         order,
         hist_gen,
+        img_gen,
         want_hist,
+        want_img,
         want_link,
         ui: ctl.0 as isize,
     });
@@ -3504,16 +4495,14 @@ mod prog_tests {
         let mut bgra = vec![0u8; 32 * 16 * 4];
         for px in bgra.as_chunks_mut::<4>().0 { px.copy_from_slice(&[0xFF, 0x84, 0x0A, 0xFF]); }
         let png = encode_png_from_bgra(32, 16, &bgra).expect("png encode");
-        let img1 = decode_clip_img(&png, true, false).expect("png decode");
+        let img1 = decode_png_owned(png.clone()).expect("png decode");
         assert_eq!((img1.w, img1.h), (32, 16));
         assert_eq!((img1.thumb_w, img1.thumb_h), (32, 16));
         // 模拟 GDI BitBlt 32 位 BI_RGB 全零 Alpha 剪贴板 DIB，修复后应恢复为不透明并与原图一致
         let mut zero_alpha = bgra.clone();
         for px in zero_alpha.as_chunks_mut::<4>().0 { px[3] = 0; }
         let dib = bgra_to_dib(32, 16, &zero_alpha).expect("dib build");
-        let (bmp, fix_alpha) = dib_to_bmp(&dib).expect("dib to bmp");
-        assert!(fix_alpha);
-        let img2 = decode_clip_img(&bmp, false, fix_alpha).expect("dib decode");
+        let img2 = decode_dib_owned(dib).expect("dib decode");
         assert_eq!((img2.w, img2.h), (32, 16));
         assert_eq!(img2.hash, img1.hash);
         assert!(img2.thumb_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
@@ -3525,7 +4514,7 @@ mod prog_tests {
         let mut padded = png.clone();
         padded.extend_from_slice(&[0u8; 64]);
         assert_eq!(png_length(&padded), Some(png.len()));
-        let img3 = decode_clip_img(&padded, true, false).expect("padded png decode");
+        let img3 = decode_png_owned(padded).expect("padded png decode");
         assert_eq!(img3.png.len(), png.len());
         // BITMAPINFOHEADER + BI_BITFIELDS (12B 掩码) + 16 色调色板 (64B) 偏移应独立累加到 14+40+12+64=130
         let mut bf = vec![0u8; 40 + 12 + 64 + 16];
@@ -3541,60 +4530,448 @@ mod prog_tests {
         assert_eq!(u32::from_le_bytes(bmp_bf[10..14].try_into().unwrap()), 130);
     }
 
+    #[cfg(test)]
+    static SEQ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn shared_seq_decoder_deduplicates_concurrent_and_repeat_reads() {
         use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Barrier};
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_shared_clip_image_cache();
-        let calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(Barrier::new(2));
         let seq = 0x51A0_0001u32;
+        let mk_raw = |tag: u8| Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![tag; 16])],
+            0,
+            false,
+            false,
+            16,
+        ));
         let mk = |tag: u8| ClipImg {
             hash: tag as u64,
             w: 64,
             h: 32,
-            png: vec![tag; 16].into(),
+            png: Arc::new(vec![tag; 16]),
             thumb_w: 64,
             thumb_h: 32,
-            thumb_px: vec![tag; 64 * 32 * 4].into(),
+            thumb_px: Arc::new(vec![tag; 64 * 32 * 4]),
         };
-        let c1 = Arc::clone(&calls);
-        let b1 = Arc::clone(&started);
+        let (rc1, dc1, b1) = (Arc::clone(&read_calls), Arc::clone(&decode_calls), Arc::clone(&started));
         let t1 = std::thread::spawn(move || {
-            shared_image_for_seq_with(seq, || {
-                c1.fetch_add(1, Ordering::SeqCst);
-                b1.wait();
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                Some(mk(7))
-            })
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || true,
+                || {
+                    rc1.fetch_add(1, Ordering::SeqCst);
+                    ReadRawOutcome::Data(mk_raw(7))
+                },
+                |_| {
+                    dc1.fetch_add(1, Ordering::SeqCst);
+                    b1.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    DecodeOutcome::Decoded(mk(7))
+                },
+            )
         });
         started.wait();
-        let r2 = shared_image_for_seq_with(seq, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(mk(9))
-        }).expect("concurrent hit");
+        let r2 = shared_decode_for_seq_with(
+            seq,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(9)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(9)) },
+        ).expect("concurrent hit");
         let r1 = t1.join().unwrap().expect("leader result");
-        let r3 = shared_image_for_seq_with(seq, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(mk(11))
-        }).expect("repeat cache hit");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let r3 = shared_decode_for_seq_with(
+            seq,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(11)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(11)) },
+        ).expect("repeat cache hit");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(&r1.png, &r2.png) && Arc::ptr_eq(&r1.png, &r3.png));
         assert!(Arc::ptr_eq(&r1.thumb_px, &r2.thumb_px));
-        // 新序号应替换单槽并重新读取一次
-        let r4 = shared_image_for_seq_with(seq + 1, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(mk(22))
-        }).expect("next seq");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // 新序号保留在两槽缓存中并读取解码一次
+        let r4 = shared_decode_for_seq_with(
+            seq + 1,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(22)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(22)) },
+        ).expect("next seq");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 2);
         assert_eq!(r4.hash, 22);
         clear_shared_clip_image_cache();
-        // 清空缓存后同一序号会重新读取
-        let _ = shared_image_for_seq_with(seq + 1, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(mk(33))
-        }).expect("after clear");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // 清空缓存后同一序号会重新读取解码
+        let _ = shared_decode_for_seq_with(
+            seq + 1,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(33)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(33)) },
+        ).expect("after clear");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
         clear_shared_clip_image_cache();
+    }
+
+    #[test]
+    fn shared_seq_invalidated_waiter_does_not_reload_or_cache() {
+        use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Barrier};
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_shared_clip_image_cache();
+        let seq = 0x51A0_0020u32;
+        let mk_raw = |tag: u8| Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![tag; 8])],
+            0,
+            false,
+            false,
+            8,
+        ));
+        let mk = |tag: u8| ClipImg {
+            hash: tag as u64,
+            w: 4,
+            h: 4,
+            png: Arc::new(vec![tag; 8]),
+            thumb_w: 4,
+            thumb_h: 4,
+            thumb_px: Arc::new(vec![tag; 4 * 4 * 4]),
+        };
+        // 情况 A：leader 与 waiter 同时失效且缓存被清空，waiter 唤醒后不能重读，缓存必须为空
+        let calls = Arc::new(AtomicUsize::new(0));
+        let valid1 = Arc::new(AtomicBool::new(true));
+        let valid2 = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (c1, v1, e1, rel1) = (Arc::clone(&calls), Arc::clone(&valid1), Arc::clone(&entered), Arc::clone(&release));
+        let t1 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || v1.load(Ordering::SeqCst),
+                || ReadRawOutcome::Data(mk_raw(1)),
+                |_| {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    e1.wait();
+                    rel1.wait();
+                    DecodeOutcome::Decoded(mk(1))
+                },
+            )
+        });
+        entered.wait();
+        let (c2, v2) = (Arc::clone(&calls), Arc::clone(&valid2));
+        let t2 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || v2.load(Ordering::SeqCst),
+                || { c2.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(2)) },
+                |_| { c2.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(2)) },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        valid1.store(false, Ordering::SeqCst);
+        valid2.store(false, Ordering::SeqCst);
+        clear_shared_clip_image_cache();
+        release.wait();
+        assert!(t1.join().unwrap().is_none());
+        assert!(t2.join().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(SEQ_IMG_CACHE.0.lock().unwrap().is_empty());
+
+        // 情况 B：screenshot offer 发起解码后因 seq 变化失效，history 已借得独立 Arc<RawClipImgData> 仍可无重读完成解码
+        let offer_valid = Arc::new(AtomicBool::new(true));
+        let hist_reads = Arc::new(AtomicUsize::new(0));
+        let offer_entered = Arc::new(Barrier::new(2));
+        let offer_release = Arc::new(Barrier::new(2));
+        let (ov, oe, orl) = (Arc::clone(&offer_valid), Arc::clone(&offer_entered), Arc::clone(&offer_release));
+        let tb1 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq + 1,
+                None,
+                || ov.load(Ordering::SeqCst),
+                || ReadRawOutcome::Data(mk_raw(10)),
+                |_| { oe.wait(); orl.wait(); DecodeOutcome::Decoded(mk(10)) },
+            )
+        });
+        offer_entered.wait();
+        let hr = Arc::clone(&hist_reads);
+        let acquired = acquire_raw_for_seq_with(seq + 1, &|| true, || {
+            hr.fetch_add(1, Ordering::SeqCst);
+            ReadRawOutcome::TransientMiss
+        });
+        let hist_raw = match acquired {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected shared raw arc while offer is decoding"),
+        };
+        assert_eq!(hist_reads.load(Ordering::SeqCst), 0);
+        offer_valid.store(false, Ordering::SeqCst);
+        offer_release.wait();
+        assert!(tb1.join().unwrap().is_none());
+        let got_hist = shared_decode_for_seq_with(
+            seq + 1,
+            Some(hist_raw),
+            || true,
+            || { hist_reads.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::TransientMiss },
+            |_| DecodeOutcome::Decoded(mk(20)),
+        ).expect("history completes with cloned raw arc");
+        assert_eq!(got_hist.hash, 20);
+        assert_eq!(hist_reads.load(Ordering::SeqCst), 0);
+
+        // 情况 C：瞬时读取失败与瞬时解码回退失败均不写入负缓存，后续仍可重试成功
+        let miss = acquire_raw_for_seq_with(seq + 2, &|| true, || ReadRawOutcome::TransientMiss);
+        assert!(matches!(miss, AcquireRaw::CancelledOrTransient));
+        let retry = acquire_raw_for_seq_with(seq + 2, &|| true, || ReadRawOutcome::Data(mk_raw(30)));
+        assert!(matches!(retry, AcquireRaw::Raw(_)));
+        let tfail = shared_decode_for_seq_with(
+            seq + 2,
+            None,
+            || true,
+            || ReadRawOutcome::TransientMiss,
+            |_| DecodeOutcome::TransientFail,
+        );
+        assert!(tfail.is_none());
+        let retry_dec = shared_decode_for_seq_with(
+            seq + 2,
+            None,
+            || true,
+            || ReadRawOutcome::Data(mk_raw(30)),
+            |_| DecodeOutcome::Decoded(mk(31)),
+        ).expect("retry after transient decode fail");
+        assert_eq!(retry_dec.hash, 31);
+        clear_shared_clip_image_cache();
+
+        // 情况 D：Reading 阶段 leader 失效时，已注册的 valid waiter 通过 Handoff 接管原始字节且不重读；双失效不残留缓存
+        let h_valid = Arc::new(AtomicBool::new(true));
+        let h_entered = Arc::new(Barrier::new(2));
+        let h_release = Arc::new(Barrier::new(2));
+        let h_reads = Arc::new(AtomicUsize::new(0));
+        let (hv, he, hr2, hcnt) = (Arc::clone(&h_valid), Arc::clone(&h_entered), Arc::clone(&h_release), Arc::clone(&h_reads));
+        let th1 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 3, &|| hv.load(Ordering::SeqCst), || {
+                hcnt.fetch_add(1, Ordering::SeqCst);
+                he.wait();
+                hr2.wait();
+                ReadRawOutcome::Data(mk_raw(44))
+            })
+        });
+        h_entered.wait();
+        let hcnt2 = Arc::clone(&h_reads);
+        let th2 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 3, &|| true, || {
+                hcnt2.fetch_add(1, Ordering::SeqCst);
+                ReadRawOutcome::TransientMiss
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h_valid.store(false, Ordering::SeqCst);
+        h_release.wait();
+        assert!(matches!(th1.join().unwrap(), AcquireRaw::CancelledOrTransient));
+        assert!(matches!(th2.join().unwrap(), AcquireRaw::Raw(_)));
+        assert_eq!(h_reads.load(Ordering::SeqCst), 1);
+        clear_shared_clip_image_cache();
+
+        // 情况 D2 (Astra 4a)：leader 在 Reading 阶段 valid_now=true，但仍有已注册 waiter 时须经由 Handoff，
+        // 即使 leader 随后在解码阶段失效，waiter 仍凭自己的 Arc 无重读完成解码
+        let d2_leader_valid = Arc::new(AtomicBool::new(true));
+        let d2_entered = Arc::new(Barrier::new(2));
+        let d2_release = Arc::new(Barrier::new(2));
+        let d2_reads = Arc::new(AtomicUsize::new(0));
+        let (lv, le, lr, lrc) = (Arc::clone(&d2_leader_valid), Arc::clone(&d2_entered), Arc::clone(&d2_release), Arc::clone(&d2_reads));
+        let td1 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 4, &|| lv.load(Ordering::SeqCst), || {
+                lrc.fetch_add(1, Ordering::SeqCst);
+                le.wait();
+                lr.wait();
+                ReadRawOutcome::Data(mk_raw(55))
+            })
+        });
+        d2_entered.wait();
+        let lrc2 = Arc::clone(&d2_reads);
+        let td2 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 4, &|| true, || {
+                lrc2.fetch_add(1, Ordering::SeqCst);
+                ReadRawOutcome::TransientMiss
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        d2_release.wait();
+        let leader_raw = match td1.join().unwrap() {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected leader raw"),
+        };
+        let waiter_raw = match td2.join().unwrap() {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected waiter raw via handoff"),
+        };
+        assert_eq!(d2_reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&leader_raw, &waiter_raw));
+        d2_leader_valid.store(false, Ordering::SeqCst);
+        let got_waiter = shared_decode_for_seq_with(
+            seq + 4,
+            Some(waiter_raw),
+            || true,
+            || { d2_reads.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::TransientMiss },
+            |_| DecodeOutcome::Decoded(mk(55)),
+        ).expect("waiter completes despite invalidated leader");
+        assert_eq!(got_waiter.hash, 55);
+        assert_eq!(d2_reads.load(Ordering::SeqCst), 1);
+        clear_shared_clip_image_cache();
+
+        // 情况 E：parse_dib_header 应拒绝仅含文件头的截断未压缩 DIBV5
+        let mut trunc_v5 = vec![0u8; 124];
+        trunc_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        trunc_v5[4..8].copy_from_slice(&4i32.to_le_bytes());
+        trunc_v5[8..12].copy_from_slice(&4i32.to_le_bytes());
+        trunc_v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        trunc_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(parse_dib_header(&trunc_v5).is_none());
+        let good_dib = bgra_to_dib(2, 2, &[0xFFu8; 2 * 2 * 4]).expect("good dib");
+        assert!(parse_dib_header(&good_dib).is_some());
+
+        // 情况 F：bump_clip_hist_gen 与 clear_clip_img_tasks 均作废 COPY_IMG_GEN、CLIP_IMG_HIST_GEN 并清空 FAILED_CLIP_IMG
+        let gen0 = COPY_IMG_GEN.load(Ordering::SeqCst);
+        let old_hist = current_clip_hist_gen();
+        let old_img = current_clip_img_gen();
+        *FAILED_CLIP_IMG.lock().unwrap() = Some((old_hist, old_img, Arc::new(vec![1, 2, 3])));
+        let _ = bump_clip_hist_gen();
+        assert_ne!(COPY_IMG_GEN.load(Ordering::SeqCst), gen0);
+        assert_ne!(current_clip_img_gen(), old_img);
+        assert!(take_failed_clip_img().is_none());
+        // 模拟旧代次的失败回写晚到
+        *FAILED_CLIP_IMG.lock().unwrap() = Some((old_hist, old_img, Arc::new(vec![4, 5, 6])));
+        assert!(take_failed_clip_img().is_none());
+        // 仅关闭图片记录开关（clear_clip_img_tasks）不改文字历史代次，但作废在途图片采集代次
+        let hist_before = current_clip_hist_gen();
+        let img_before = current_clip_img_gen();
+        clear_clip_img_tasks();
+        assert_eq!(current_clip_hist_gen(), hist_before);
+        assert_ne!(current_clip_img_gen(), img_before);
+
+        // 情况 G (Astra #5)：存在瞬时读取失败时，剩余损坏候选不写入负缓存，
+        // 且持有同一共享 Arc 的第二并发消费方在剪贴板序号未变时能通过一次有界重读恢复成功
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        clear_shared_clip_image_cache();
+        let cur_seq = clip_seq();
+        let good_png = encode_png_from_bgra(2, 2, &[0xAAu8; 2 * 2 * 4]).expect("recovery png");
+        let trans_raw = Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![0u8; 8])],
+            0,
+            false,
+            true,
+            8,
+        ));
+        let got_none = shared_decode_for_seq_with(
+            cur_seq,
+            Some(Arc::clone(&trans_raw)),
+            || true,
+            || ReadRawOutcome::TransientMiss,
+            |raw| decode_raw_clip_img_with_fallback(cur_seq, raw, &|| true),
+        );
+        assert!(got_none.is_none());
+        assert!(SEQ_IMG_CACHE.0.lock().unwrap().is_empty(), "transient PNG read error must not poison negative cache");
+        if cur_seq != 0 {
+            let mut reread_calls = 0usize;
+            let recovered = decode_raw_clip_img_with_reader(cur_seq, &trans_raw, &|| true, |_, _| {
+                reread_calls += 1;
+                ReadRawOutcome::Data(Arc::new(RawClipImgData::new(
+                    vec![RawImgCand::Png(good_png.clone())],
+                    0,
+                    false,
+                    false,
+                    good_png.len(),
+                )))
+            });
+            assert_eq!(reread_calls, 1);
+            assert!(matches!(recovered, DecodeOutcome::Decoded(ref img) if img.w == 2 && img.h == 2));
+        }
+    }
+
+    #[test]
+    fn decode_clip_candidates_falls_back_from_corrupt_png_to_valid_png_and_dib() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        // 仅含签名与空 IEND 的 20 字节伪 PNG
+        let stub_png: Vec<u8> = [
+            &b"\x89PNG\r\n\x1a\n"[..],
+            &[0, 0, 0, 0],
+            b"IEND",
+            &[0xAE, 0x42, 0x60, 0x82],
+        ].concat();
+        assert_eq!(png_length(&stub_png), Some(20));
+        assert!(!png_looks_decodable(&stub_png));
+
+        let px = vec![0xFFu8; 4 * 4 * 4];
+        let valid_png = encode_png_from_bgra(4, 4, &px).expect("valid png");
+        assert!(png_looks_decodable(&valid_png));
+        let valid_dib = bgra_to_dib(4, 4, &px).expect("valid dib");
+
+        // 1) 伪 PNG 回退到有效 image/png
+        let got_png = decode_candidates_in_order_owned(vec![
+            RawImgCand::Png(stub_png.clone()),
+            RawImgCand::Png(valid_png.clone()),
+        ]).expect("fallback to valid png");
+        assert_eq!((got_png.w, got_png.h), (4, 4));
+
+        // 2) 含合法 IHDR/IDAT/IEND 头但 IDAT 数据损坏的 PNG 回退到有效 CF_DIB
+        let mut corrupt_idat = valid_png;
+        if let Some(pos) = corrupt_idat.windows(4).position(|w| w == b"IDAT") {
+            let idx = pos + 4;
+            if idx < corrupt_idat.len() { corrupt_idat[idx] ^= 0xFF; }
+        }
+        assert!(png_looks_decodable(&corrupt_idat));
+        let got_dib = decode_candidates_in_order_owned(vec![
+            RawImgCand::Png(stub_png),
+            RawImgCand::Png(corrupt_idat),
+            RawImgCand::Dib(valid_dib),
+        ]).expect("fallback to valid dib");
+        assert_eq!((got_dib.w, got_dib.h), (4, 4));
+    }
+
+    #[test]
+    fn queued_clip_image_with_preloaded_bytes_survives_clipboard_seq_change() {
+        use std::sync::Arc;
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_shared_clip_image_cache();
+        let px = vec![0x80u8; 2 * 2 * 4];
+        let png = encode_png_from_bgra(2, 2, &px).expect("png");
+        let raw = Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(png)],
+            0,
+            false,
+            false,
+            0,
+        ));
+        let stale_seq = clip_seq().wrapping_add(0x12345).max(1);
+        let img = shared_clip_image_for_hist_job(stale_seq, Some(raw), current_clip_hist_gen(), current_clip_img_gen())
+            .expect("preloaded raw survives seq change");
+        assert_eq!((img.w, img.h), (2, 2));
+        clear_shared_clip_image_cache();
+
+        // 有界队列应同时受条数 (2) 与字节上限 (48 MiB) 约束
+        let mk_job = |seq: u32, byte_len: usize| ImgDecodeJob {
+            seq,
+            order: seq as u64,
+            hist_gen: 1,
+            img_gen: 1,
+            ui: 0,
+            raw: Some(Arc::new(RawClipImgData::new(vec![], 0, false, false, byte_len))),
+        };
+        let mut q = std::collections::VecDeque::new();
+        assert!(!push_img_decode_job_to(&mut q, mk_job(99, CLIP_IMG_SINGLE_JOB_CAP + 1)));
+        assert!(q.is_empty());
+        assert!(push_img_decode_job_to(&mut q, mk_job(1, 30 << 20)));
+        assert!(push_img_decode_job_to(&mut q, mk_job(2, 30 << 20)));
+        assert_eq!(q.iter().map(|j| j.seq).collect::<Vec<_>>(), vec![2]);
+        assert!(push_img_decode_job_to(&mut q, mk_job(3, 10 << 20)));
+        assert!(push_img_decode_job_to(&mut q, mk_job(4, 10 << 20)));
+        assert_eq!(q.iter().map(|j| j.seq).collect::<Vec<_>>(), vec![3, 4]);
     }
 
     #[test]
@@ -3611,18 +4988,15 @@ mod prog_tests {
             }
         }
         let dib = bgra_to_dib(w, h, &grad).expect("4k dib");
-        let (bmp, fix_alpha) = dib_to_bmp(&dib).expect("4k dib_to_bmp");
-        let from_dib = decode_clip_img(&bmp, false, fix_alpha).expect("4k dib decode");
+        let from_dib = decode_dib_owned(dib).expect("4k dib decode");
         assert_eq!((from_dib.w, from_dib.h), (w, h));
         assert_eq!((from_dib.thumb_w, from_dib.thumb_h), (256, 135));
-        let (dw, dh, out_dib) = decode_png_to_dib(&from_dib.png).expect("4k dib copy-back");
+        let (dw, dh, out_dib) = decode_png_to_dib(from_dib.png.as_slice()).expect("4k dib copy-back");
         assert_eq!((dw, dh), (w, h));
         assert_eq!(i32::from_le_bytes(out_dib[4..8].try_into().unwrap()), w as i32);
         assert_eq!(i32::from_le_bytes(out_dib[8..12].try_into().unwrap()), h as i32);
         assert_eq!(out_dib.len(), 40 + (w as usize) * (h as usize) * 4);
         drop(grad);
-        drop(dib);
-        drop(bmp);
         drop(out_dib);
 
         // 2) 4096x2160 且体积 > 8 MiB（旧 8 MiB 软降采样阈值）的 PNG：完整保留原 PNG 字节与 4096x2160 回写尺寸
@@ -3641,11 +5015,14 @@ mod prog_tests {
         let big_png = encode_png_from_bgra(w, h, &noisy).expect("4k >8MiB png encode");
         drop(noisy);
         assert!(big_png.len() > (8 << 20), "expected > 8 MiB png, got {}", big_png.len());
-        let from_png = decode_clip_img(&big_png, true, false).expect("4k >8MiB png decode");
+        let expected_len = big_png.len();
+        let expected_ptr = big_png.as_ptr();
+        let from_png = decode_png_owned(big_png).expect("4k >8MiB png decode");
         assert_eq!((from_png.w, from_png.h), (w, h));
         assert_eq!((from_png.thumb_w, from_png.thumb_h), (256, 135));
-        assert_eq!(from_png.png.as_ref(), big_png.as_slice());
-        let (pw, ph, out_dib2) = decode_png_to_dib(&from_png.png).expect("4k >8MiB copy-back");
+        assert_eq!(from_png.png.len(), expected_len);
+        assert_eq!(from_png.png.as_ptr(), expected_ptr, "PNG buffer should move into Arc<Vec<u8>> without copying");
+        let (pw, ph, out_dib2) = decode_png_to_dib(from_png.png.as_slice()).expect("4k >8MiB copy-back");
         assert_eq!((pw, ph), (w, h));
         assert_eq!(i32::from_le_bytes(out_dib2[4..8].try_into().unwrap()), w as i32);
         assert_eq!(i32::from_le_bytes(out_dib2[8..12].try_into().unwrap()), h as i32);

@@ -33,6 +33,7 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 ### 剪贴板图片与增强文本视图
 
+- 图片记录由独立开关 `flash_hist_img` 控制（提供者字段上限已扩至 64，旧插件未声明 `flash_hist_img` 时默认关闭，不影响纯文字历史 `flash_hist`）。
 - 展开剪贴板页且拥有 `clipboard` 权限时，图片条目带有 `image: true`、`w`、`h`、`label` 与 `dim`（尺寸文案，同时在 `text` 中保留 `图片 · 宽 × 高` 供旧版提供者回退）；在 `surface.motion === 1` 时可在 `frame.layers` 中使用 `source:'clipboard.0'` 至 `'clipboard.5'` 放置当页对应图片的原生缩略图图层。
 - 文本条目额外提供 `lines`（至多两行）和可选 `color`（十六进制色值），旧版提供者继续使用 `text` 渲染。
 

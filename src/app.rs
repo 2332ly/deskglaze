@@ -98,7 +98,7 @@ pub const T_DRAG: usize = 47;
 const T_TRAY_BLINK: usize = 48;
 pub const T_WORDS: usize = 50;
 /// 剪贴板图片悬停 180ms 后弹出岛下大图预览
-pub const T_ISLE_PREVIEW: usize = 52;
+pub const T_ISLE_PREVIEW: usize = 53;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -2336,6 +2336,9 @@ impl App {
             self.publish_displays();
             self.anim();
         }
+        if !self.game.active && !self.any_full() {
+            self.flush_pending_clip_img();
+        }
         if settings_changed || game_changed || self.capture_paused.is_none() {
             notify::preview::watch(&self.cfg, !self.game.active);
         }
@@ -3602,6 +3605,17 @@ mod tests {
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn isle_preview_timer_id_is_distinct_from_ui_boost_and_flash_timers() {
+        use super::{T_FLASH, T_ISLE, T_ISLE_PREVIEW, T_UI_BOOST};
+        let ids = [T_ISLE_PREVIEW, T_UI_BOOST, T_ISLE, T_FLASH, crate::capture_offer::TIMER];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j], "timer ID collision between slots {i} and {j}");
+            }
+        }
+    }
 
     #[test]
     fn apps_inbox_discards_closed_sessions_and_waits_for_shell() {

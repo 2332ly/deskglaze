@@ -1902,7 +1902,7 @@ pub fn run() {
                         }
                         let png = tasks::encode_png_from_bgra(w, h, &bgra).unwrap();
                         let (tw, th, tpx) = tasks::decode_png_fit(&png, 256, 256).unwrap();
-                        island::Clip::from_image(tasks::ClipImg { hash, w, h, png: png.into(), thumb_w: tw, thumb_h: th, thumb_px: tpx.into() })
+                        island::Clip::from_image(tasks::ClipImg { hash, w, h, png: std::sync::Arc::new(png), thumb_w: tw, thumb_h: th, thumb_px: std::sync::Arc::new(tpx) })
                     };
                     with(|a| {
                         a.isle.clips = vec![
