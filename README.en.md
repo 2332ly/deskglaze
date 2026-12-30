@@ -136,6 +136,8 @@ Explore the [desktop clock](examples/plugins/desk-clock), [app search](examples/
 
 Share your work in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
+[API 11 guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md#api-11) · [TypeScript definitions](sdk/deskglaze.d.ts)
+
 **[Plugin developer handbook](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)** · [简体中文](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)
 
 Build your first plugin, publish island activities and explore native APIs, desktop layers, tray integration, testing and publishing.

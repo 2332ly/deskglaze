@@ -2,27 +2,49 @@
 
 在 `plugin.ini` 声明 `api=11` 后，JS 宿主才会载入扩展。旧版插件继续使用原有运行时。新增权限在清单的 `permissions` 中按需声明，可在插件设置中管理。接口类型见 [deskglaze.d.ts](../sdk/deskglaze.d.ts)。
 
-可以一起安装 [一刻专注](../examples/plugins/focus-leaf) 和 [专注状态](../examples/plugins/focus-reader)。启动计时后，桌面卡片显示进度，顶栏通过服务查询状态。用「预览到点提醒」检查通知按钮。计时结束时才响铃。
+第一次写插件可先读[开发手册](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)。清单的 `api` 是最低宿主版本，`desk.api` 是当前主程序支持的版本。旧清单即使运行在新主程序里，也要显式升级到 `api=11` 才能加载这些扩展。只用原有接口的插件可以保留原版本。
+
+| 想做什么 | 需要的权限 | 入口 |
+| --- | --- | --- |
+| 响铃、播放音效、朗读 | `sound` | [声音和提醒](#声音和提醒) |
+| 控制应用音量、订阅五段频谱 | 分别用 `audio`、`spectrum` | [服务与事件](#服务与事件) |
+| 动画、拖入文件 | 分别用 `layer`、`files`，图层接收拖放需两者 | [画面、拖放与二进制](#画面拖放与二进制) |
+| 查找和调用其他插件的服务 | 双方都要 `bus` | [服务与事件](#服务与事件) |
+| 定时、存表、翻译、长连接 | 只有网络请求需要 `net` | [持久化、网络与翻译](#持久化网络与翻译) |
 
 ## 声音和提醒
 
+在 `%APPDATA%\DeskGlaze\plugins\bell-check\` 新建以下两个 UTF-8 文件。在插件中心启用后，点击顶栏「试听」。这里用系统提示音，无需准备音频文件。
+
+**plugin.ini**
+
 ```ini
-name=Reminder
+name=提示音测试
+version=1.0.0
 api=11
 js=main.js
 permissions=sound
 ```
 
+**main.js**
+
 ```js
+desk.bar({text:'试听', act:'demo'});
 desk.on('act', async ({act}) => {
-  if (act === 'stop') await desk.sound.stopAll();
-  if (act === 'demo') {
-    const sound = await desk.sound.play('bell.wav', {volume: 0.35});
-    if (!sound.id) return;
-    await desk.notify({id:'bell', title:'时间到了', actions:[{text:'停止',act:'stop'}]});
+  if (act !== 'demo') return;
+  try {
+    await desk.sound.beep('info');
+  } catch (error) {
+    console.error(String(error));
   }
 });
-desk.bar({text:'试听',act:'demo'});
+```
+
+要试听自己的文件，把 `bell.wav` 放在 `main.js` 同级，并把上例的 `await desk.sound.beep('info');` 替换为以下代码。发布时也将文件加入安装包的 `FILES` 列表。
+
+```js
+const sound = await desk.sound.play('bell.wav', {volume:0.35});
+if (sound.id === 0) console.log('当前处于静音状态');
 ```
 
 - `sound` 允许播放插件根目录的 WAV、MP3、OGG 文件，单文件最大 4 MiB。实际解码能力取决于 Windows 组件。播放返回的句柄支持暂停、继续、音量和停止，提交成功不保证设备实际发声。音量区间为 0 到 1，`loop` 控制循环。
@@ -51,22 +73,22 @@ desk.on('drop', async ({files}) => {
 双方声明 `bus`。服务提供者给出调用者实例 ID 白名单，服务名使用 1 到 48 位英文字母、数字、点、下划线或短横线。版本范围为 1 到 65535。每实例最多 32 项服务，每项最多允许 32 个调用者。
 
 ```js
-// 提供者
-const release = desk.plugins.expose('status',['focus-reader'], () => ({end:0}), 1);
+// 提供者 weather-demo/main.js
+const release = desk.plugins.expose('temperature', ['clock-demo'], () => 26, 2);
 await release.ready;
 // 停止提供时调用 await release()
 ```
 
 ```js
-// 调用者
-const providers = await desk.plugins.discover('status', 1);
+// 调用者 clock-demo/main.js
+const providers = await desk.plugins.discover('temperature', 2);
 if (providers.length) {
-  const status = await desk.plugins.connect('status', 1, providers[0].id);
-  console.log(await status.call());
+  const service = await desk.plugins.connect('temperature', 2, providers[0].id);
+  console.log(await service.call());
 }
 ```
 
-发现只返回允许当前实例调用的在线服务。连接会记住提供者和版本，版本更换后重新发现。每实例至多 16 个未完成调用，超时为 5 秒。监听 `plugins.changed` 处理上下线，业务状态变化用 `desk.events.emit` 和 `desk.events.on`，广播内容对其他获准使用总线的插件可见，避免广播敏感数据。
+示例中先启用提供者，再启用调用者。如果提供者后启动，订阅 `desk.on('plugins.changed', refresh)` 并在 `refresh` 中重试。服务名和实例 ID 要与提供者的声明完全一致。发现只返回允许当前实例调用的在线服务。连接会记住提供者和版本，版本更换后重新发现。每实例至多 16 个未完成调用，超时为 5 秒。监听 `plugins.changed` 处理上下线，业务状态变化用 `desk.events.emit` 和 `desk.events.on`，广播内容对其他获准使用总线的插件可见，避免广播敏感数据。
 
 通过 `const off=desk.on(name,fn)` 订阅，调用 `off()` 释放。宿主按订阅启用监听。
 
@@ -93,3 +115,10 @@ if (providers.length) {
 ## 资源管理
 
 打开运行中 JS 插件的设置详情页可见资源卡片、已发布服务及有声音权限的插件的独立静音开关。CPU 采样仅在检查期间启用，首个样本没有时间差，显示横线。JS CPU 是回调期间的线程单核占用，JS 堆来自 QuickJS，网络统计累计的请求和响应内容字节数。原生解码、工作线程、GPU 和整个宿主进程的占用需要另用系统工具测量。插件卸载会清除订阅、服务和拖放授权，关闭连接并停止播放。
+
+### 调试检查
+
+- 启用前运行 `python tools/plugin.py check <插件目录>`。检查通过后重新加载插件，查看运行日志里的权限、文件名或解码错误。
+- 没有声音时，依次检查 `api=11`、`permissions=sound`、插件详情的「允许播放声音」、勿扰和全屏状态。系统提示音还会受 Windows 声音方案影响。
+- 只在面板展示期间需要频谱时，在 `show` 注册 `desk.media.onSpectrum`，在 `hide` 调用它返回的取消函数。用完的长连接调用 `close()`，循环播放调用 `stop()`，避免插件常驻时继续占用资源。
+- 验证持久化任务时，先用稳定 ID 创建一次性任务，再重载插件并调用 `restore`。每次启动都用新的时间调用 `at` 会不断推迟触发时间。

@@ -134,6 +134,8 @@ menu=任务管理器 | open=taskmgr.exe
 
 </details>
 
+[API 11 开发指南](docs/plugin-api-11.md) · [TypeScript 类型](sdk/deskglaze.d.ts)
+
 **[插件开发手册](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)** · [English](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)　从第一个插件开始，按需查阅灵动岛、原生接口、桌面图层、托盘插槽、调试与发布。
 
 欢迎到[插件仓库](https://github.com/perfree/deskglaze-plugins)分享自己的插件。
