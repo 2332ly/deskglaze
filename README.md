@@ -1,6 +1,6 @@
 <div align="center">
 
-<p><img src="assets/banner.webp" width="100%" alt="DeskGlaze 琉璃桌面，森林海岸壁纸上的透明顶栏和浅色玻璃 Dock"></p>
+<p><img src="assets/banner-v2.webp" width="100%" alt="DeskGlaze 琉璃桌面，森林海岸壁纸上的透明顶栏和浅色玻璃 Dock"></p>
 
 **DeskGlaze 为 Windows 10 / 11 提供轻量、开源的 Dock 和顶栏，可与系统任务栏共存。**
 
@@ -15,8 +15,8 @@
 - **按需扩展**　在[插件中心](docs/guide.md#插件)安装灵动岛、桌面小组件、网速监视或图标包。
 
 <p align="center">
-  <a href="assets/layout-zh.gif"><img src="assets/layout-zh.gif" width="49%" alt="浅色模式下预览 Dock 和顶栏布局"></a>
-  <a href="assets/style-zh.gif"><img src="assets/style-zh.gif" width="49%" alt="浅色模式下预览整套风格"></a>
+  <a href="assets/layout-zh-v2.gif"><img src="assets/layout-zh-v2.gif" width="49%" alt="浅色模式下预览 Dock 和顶栏布局"></a>
+  <a href="assets/style-zh-v2.gif"><img src="assets/style-zh-v2.gif" width="49%" alt="浅色模式下预览整套风格"></a>
 </p>
 
 ## 快速上手

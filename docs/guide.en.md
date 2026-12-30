@@ -29,13 +29,13 @@ Under **Settings → Appearance**, **hover to preview and click to apply**. Each
 
 Choose **macOS** for a centered Dock, **Ubuntu** for a Dock on the left or **Windows taskbar** to keep the original taskbar. Your apps stay pinned when you switch layouts.
 
-![Previewing macOS, Windows 11, Ubuntu, Floating islands and Windows taskbar layouts in light mode](../assets/layout-en.gif)
+![Previewing macOS, Windows 11, Ubuntu, Floating islands and Windows taskbar layouts in light mode](../assets/layout-en-v2.gif)
 
 ### Themes
 
 Choose from 23 themes, including Liquid glass, Solid and Floating island. To change the palette, go to **Colors & font**.
 
-![Previewing Liquid glass, Pills, Tinted, Floating island and Sakura themes in light mode](../assets/style-en.gif)
+![Previewing Liquid glass, Pills, Tinted, Floating island and Sakura themes in light mode](../assets/style-en-v2.gif)
 
 Scroll down to **My setups** under **Appearance → Themes** to save up to three combinations of layout, theme, pinned apps and enabled plugins. Save your current setup before experimenting so you can switch back.
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-<p><img src="assets/banner.webp" width="100%" alt="DeskGlaze with a transparent top bar and a light glass Dock over a forest coastline"></p>
+<p><img src="assets/banner-v2.webp" width="100%" alt="DeskGlaze with a transparent top bar and a light glass Dock over a forest coastline"></p>
 
 **DeskGlaze adds a lightweight, open-source Dock and top bar to Windows 10 and 11. You can keep the taskbar.**
 
@@ -15,8 +15,8 @@
 - **Add plugins.** Get Dynamic Island, desktop widgets, a network speed monitor or icon packs from the [plugin center](docs/guide.en.md#plugins).
 
 <p align="center">
-  <a href="assets/layout-en.gif"><img src="assets/layout-en.gif" width="49%" alt="Previewing Dock and top bar layouts in light mode"></a>
-  <a href="assets/style-en.gif"><img src="assets/style-en.gif" width="49%" alt="Previewing themes in light mode"></a>
+  <a href="assets/layout-en-v2.gif"><img src="assets/layout-en-v2.gif" width="49%" alt="Previewing Dock and top bar layouts in light mode"></a>
+  <a href="assets/style-en-v2.gif"><img src="assets/style-en-v2.gif" width="49%" alt="Previewing themes in light mode"></a>
 </p>
 
 ## Getting started
