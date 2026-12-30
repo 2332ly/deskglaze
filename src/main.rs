@@ -47,6 +47,7 @@ mod lunar;
 mod media;
 mod migrate;
 mod monitor;
+mod mixer;
 mod ncm;
 mod net;
 mod news;
@@ -63,6 +64,7 @@ mod seam;
 mod shape;
 mod seek;
 mod popup;
+mod placement;
 mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
@@ -161,6 +163,7 @@ pub const NOTE_SHELF: usize = 64;
 pub const NOTE_DESKTOP_CLICK: usize = 67;
 pub const NOTE_CHAT_PREVIEW: usize = 68;
 pub const NOTE_USAGE: usize = 69;
+pub const NOTE_MIXER: usize = 70;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -435,7 +438,7 @@ fn main() {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).map(String::as_str)); } return; }
         Some("--apps" | "--app-icons") => {
             unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
-            helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
+            helper::child(args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(96).clamp(96, 256), args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
             return;
         }
         // 抓窗口预览，见 peek.rs

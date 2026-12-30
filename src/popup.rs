@@ -63,10 +63,10 @@ pub enum Act {
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Divider(String), Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, SoundFold, Mixer, AppVol(String), AppMute(String, bool), Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
-    App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
+    App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
     Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
@@ -310,6 +310,10 @@ pub struct Popup {
     pub mouse: (f32, f32),
     pub scroll: f32,
     pub tab: usize,
+    pub category: Option<u8>,
+    pub stars_expanded: bool,
+    pub control_rail: std::cell::Cell<Option<crate::launcher::Rail>>,
+    pub mixer: Option<crate::mixer::Mixer>,
     pub max: f32,
     pub query: String,
     pub month: i32,
@@ -442,7 +446,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -667,6 +671,7 @@ impl App {
         if !crate::sys::win10() { v.insert(5, mi(t!("menu.snap"), Act::Keys(vec![VK_LWIN, VK_Z])).hint("Win+Z")); }
         if let Some(w) = self.active() {
             v.push(sep());
+            v.push(mi(t!("window.placement"), Act::WindowRule(w.key.clone())).hint("›"));
             for x in self.wins.iter().filter(|x| x.key == w.key).take(12) { v.push(mi(&shorten(&x.title, 36), Act::Activate(x.hwnd)).check(x.hwnd == f)); }
         }
         v
@@ -717,6 +722,9 @@ impl App {
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
                 }
                 if it.target == crate::drop::BIN { v.push(Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }); }
+                if !it.key.is_empty() && (!it.wins.is_empty() || exe.to_lowercase().ends_with(".exe") || it.target.starts_with(crate::launcher::PREFIX)) {
+                    v.push(mi(t!("window.placement"), Act::WindowRule(it.key.clone())).hint("›"));
+                }
                 if !it.group.is_empty() { v.push(mi(t!("menu.eject"), Act::Ungroup(it.key.clone()))); }
                 v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
                 if self.icon_own(it) { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
@@ -836,7 +844,7 @@ impl App {
             #[cfg(feature = "shot")]
             let usage = start.elapsed();
             self.start_refresh();
-            self.icons.apps_open(self.ctl, false);
+            self.icons.apps_open(self.ctl, false, self.launcher_pixels());
             #[cfg(feature = "shot")]
             crate::shot::APP_LAP.set([(start.elapsed() - usage).as_secs_f32(), usage.as_secs_f32(), 0.0, 0.0]);
         }
@@ -883,6 +891,10 @@ impl App {
             // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
             if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
+            if matches!(p.kind, Kind::Apps) { p.category = self.category_next.take(); }
+            if matches!(p.kind, Kind::Control) && self.cfg.mixer_open && self.cfg.ctl_on("sound") {
+                p.mixer = Some(crate::mixer::Mixer::open(self.ctl));
+            }
             p.quiet = quiet;
             p.from = if switcher && self.switcher.prev_fg != 0 { self.switcher.prev_fg } else { from };
             if switcher { p.fade.snap(); }
@@ -1438,6 +1450,7 @@ impl App {
         self.g.dry.set(true);
         #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         if matches!(p.kind, Kind::Apps) { self.prepare_apps(p); }
+        if p.drag.is_none() { if let Some(m) = &mut p.mixer { m.refresh(); } }
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
         #[cfg(feature = "shot")] crate::shot::lap(0, lap);
         self.g.dry.set(false);
@@ -1971,7 +1984,10 @@ impl App {
         let st = |b: Option<bool>| match b { None => t!("state.none"), Some(true) => t!("state.on"), Some(false) => t!("state.off") };
         let oo = |b: bool| st(Some(b)).to_string();
         let net = match self.st.net { sys::Net::Off => t!("state.net.off"), sys::Net::Wifi => t!("state.net.on"), sys::Net::Wired => t!("state.net.wired") };
-        let mut y = M + 12.0;
+        let limit = ((self.screen.bottom - self.screen.top) as f32 / self.scale
+            - self.ceiling(false) - self.floor(false) - M * 2.0 - 16.0).max(160.0);
+        let mut y = M + 12.0 - p.scroll;
+        if !g.dry.get() { g.clip(Some(R::new(M, M + 5.0, w, limit - 10.0))); }
         // 当前行：形状、已放几个
         let (mut kind, mut n) = (9u8, 0usize);
         let row = |k: u8| match k { 0 => (2, 60.0), 2 => (5, 60.0), _ => (1, 0.0) };
@@ -2079,7 +2095,23 @@ impl App {
         p.hover(g, e, 12.0, e.has(mx, my));
         g.text(t!("control.edit"), e, 11.5, false, Al::C, g.fg2());
         hits.push((e, Act::Goto(crate::settings::CONTROL)));
-        (w, y + 30.0 - M, 0.0)
+        let height = y + p.scroll + 30.0 - M;
+        let max = (height - limit).max(0.0);
+        if !g.dry.get() {
+            g.clip(None);
+            p.control_rail.set(None);
+            if max > 0.0 {
+                let rail = crate::launcher::Rail { x: M + w - 8.0, top: M + 12.0, bot: M + limit - 6.0, at: p.scroll, max };
+                p.control_rail.set(Some(rail));
+                rail.draw(g, p, hits, g.fg2());
+                for (r, _) in hits.iter_mut() {
+                    let end = (r.y + r.h).min(M + limit - 5.0);
+                    r.y = r.y.max(M + 5.0);
+                    r.h = (end - r.y).max(0.0);
+                }
+            }
+        }
+        (w, height.min(limit), max)
     }
 
     /// 占整行的模块；返回占用高度，0 表示当前没有内容
@@ -2143,21 +2175,28 @@ impl App {
                 60.0
             }
             _ => {
-                let outs = self.audio.as_ref().map(|a| a.outputs()).unwrap_or_default();
-                let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
-                g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
+                let expanded = !self.cfg.sound_folded;
+                let outs = self.audio.as_ref().filter(|_| expanded).map(|a| a.outputs()).unwrap_or_default();
+                let extra = if outs.len() > 1 { outs.len() as f32 * 26.0 + 6.0 } else { 0.0 };
+                let sound = if expanded { 62.0 + extra } else { 34.0 };
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, cw - 192.0, 18.0), 12.0, true, Al::L, g.fg());
-                let mixer = R::new(r.x + cw - 174.0, y + 3.0, 110.0, 23.0);
-                p.hover(g, mixer, 6.0, mixer.has(mx, my));
-                g.text(t!("control.mixer"), mixer, 11.0, false, Al::C, g.accent);
-                hits.push((mixer, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
-                let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
-                g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.0, false, Al::R, g.accent);
+                let header = |hits: &mut Vec<(R, Act)>, y, title: &str, open, action| {
+                    let h = R::new(r.x + 6.0, y + 3.0, cw - 130.0, 28.0);
+                    p.hover(g, h, 8.0, h.has(mx, my));
+                    g.glyph(if open { 0xE70D } else { 0xE76C }, R::new(h.x, h.y, 23.0, h.h), 10.0, g.fg2());
+                    g.text(title, R::new(h.x + 25.0, h.y, h.w - 25.0, h.h), 12.0, true, Al::L, g.fg());
+                    hits.push((h, action));
+                };
+                g.fill(R { h: sound, ..r }, g.soft(14.0), g.card());
+                header(hits, y, t!("control.sound"), expanded, Act::SoundFold);
+                let mr = R::new(r.x + cw - 104.0, y + 3.0, 90.0, 28.0);
+                g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.5, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));
-                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
+                if expanded {
+                    slider(g, hits, r.x + 12.0, y + 30.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
+                }
                 if extra > 0.0 {
-                    for (k, (id, n, on)) in outs.iter().take(6).enumerate() {
+                    for (k, (id, n, on)) in outs.iter().enumerate() {
                         let q = R::new(r.x + 8.0, y + 60.0 + k as f32 * 26.0, cw - 16.0, 25.0);
                         p.hover(g, q, 7.0, q.has(mx, my));
                         if *on { g.glyph(0xE73E, R::new(q.x + 4.0, q.y, 16.0, 25.0), 11.0, g.accent); }
@@ -2165,7 +2204,34 @@ impl App {
                         hits.push((q, Act::Output(id.clone())));
                     }
                 }
-                70.0 + extra
+                let top = y + sound + 8.0;
+                let h = 34.0 + p.mixer.as_ref().map_or(0.0, |a| (a.rows.len() as f32 * 51.0).max(36.0) + 6.0);
+                g.fill(R { y: top, h, ..r }, g.soft(14.0), g.card());
+                header(hits, top, t!("control.mixer"), p.mixer.is_some(), Act::Mixer);
+                let more = R::new(r.x + cw - 124.0, top + 3.0, 112.0, 28.0);
+                g.text(t!("control.more_sound"), more, 11.0, false, Al::R, g.accent);
+                hits.push((more, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
+                if let Some(mix) = &p.mixer {
+                    if mix.rows.is_empty() {
+                        g.text(mix.state, R::new(r.x, top + 34.0, cw, 34.0), 12.0, false, Al::C, g.fg2());
+                    }
+                    for (n, row) in mix.rows.iter().enumerate() {
+                        let y = top + 34.0 + n as f32 * 51.0;
+                        let icon = R::new(r.x + 12.0, y + 10.0, 26.0, 26.0);
+                        let bitmap = if g.dry.get() || row.path.is_empty() { None }
+                            else { self.icons.get(&format!("mix:{}", row.key), &row.path, 0, (32.0 * self.scale).ceil() as i32) };
+                        if let Some(b) = bitmap { g.image(&b, icon, 1.0); }
+                        else { g.glyph(0xE8D6, icon, 18.0, g.fg2()); }
+                        g.text(&row.name, R::new(r.x + 48.0, y, cw - 146.0, 20.0), 12.0, false, Al::L, g.fg());
+                        g.text(&format!("{:.0}%", row.level * 100.0), R::new(r.x + cw - 90.0, y, 44.0, 20.0), 11.5, false, Al::R, g.fg2());
+                        slider(g, hits, r.x + 46.0, y + 19.0, cw - 89.0, row.level, 0, Act::AppVol(row.key.clone()));
+                        let b = R::new(r.x + cw - 39.0, y + 6.0, 31.0, 31.0);
+                        p.hover(g, b, 9.0, b.has(mx, my));
+                        g.glyph(vol_glyph(Some((row.level, row.muted))), b, 15.0, if row.muted { g.accent } else { g.fg() });
+                        hits.push((b, Act::AppMute(row.key.clone(), !row.muted)));
+                    }
+                }
+                sound + h + 16.0
             }
         }
     }
@@ -2234,7 +2300,7 @@ impl App {
                 p.mouse = (r.x, m.1);
                 return self.glide.wheel.set(Some(r.to(m.1, k)));
             }
-            let rail = self.apps_geo.borrow().rail;
+            let rail = if matches!(p.kind, Kind::Control) { p.control_rail.get() } else { self.apps_geo.borrow().rail };
             // 鼠标偏到旁边也当作还在滚动条上，免得经过的应用亮起来
             p.mouse = (rail.map_or(m.0, |r| r.x), m.1);
             let to = rail.map(|r| r.to(m.1, k));
@@ -2414,6 +2480,13 @@ impl App {
                 }
             }
             if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
+            if b == 0 && matches!(p.kind, Kind::Control) {
+                if let Some(rail) = p.control_rail.get().filter(|r| r.zone().has(p.mouse.0, p.mouse.1)) {
+                    p.grip = Some(rail.grab(p.mouse.1));
+                    unsafe { SetCapture(p.surf.hwnd); }
+                    return self.on_move(h, x, y);
+                }
+            }
             if matches!(p.kind, Kind::Apps) {
                 clear_tip = true;
                 p.tip_key.clear();
@@ -2475,7 +2548,7 @@ impl App {
                             }
                         }
                     }
-                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
+                } else if b == 0 && matches!(a, Act::Vol | Act::AppVol(_) | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
@@ -2600,8 +2673,9 @@ impl App {
                 if let Some(n) = gname { self.run(Act::Group(crate::launcher::Do::Menu(n))); }
             }
             (1, Act::App(t)) => {
-                let n = self.apps_all().iter().find(|a| a.target == t).map(|a| a.name.clone()).unwrap_or_default();
-                let mut own = vec![mi(t!("group.to"), Act::Group(crate::launcher::Do::To(t.clone()))).hint("›")];
+                let n = self.apps_all().iter().find(|a| a.target == t).map(|a| a.label().to_owned()).unwrap_or_default();
+                let star = if self.cfg.stars.contains(&t) { t!("apps.star.remove") } else { t!("apps.star.add") };
+                let mut own = vec![mi(star, Act::Star(t.clone())), mi(t!("group.to"), Act::Group(crate::launcher::Do::To(t.clone()))).hint("›")];
                 own.extend(self.cfg.groups.iter().filter(|g| g.items.contains(&t)).map(|g| mi(&t!("group.take", shorten(&g.name, 20)), Act::Group(crate::launcher::Do::Take(g.name.clone(), t.clone())))));
                 let key = tasks::target_key(&t);
                 let pinned = flat(&self.dock.items).any(|i| i.pinned && (i.target == t || i.key == key));
@@ -2629,7 +2703,8 @@ impl App {
                 }
                 m.extend([
                     sep(),
-                    if pinned { mi(t!("menu.unpin"), Act::Unpin(key)) } else { mi(t!("menu.pin"), Act::PinApp(n, t.clone())) },
+                    if pinned { mi(t!("menu.unpin"), Act::Unpin(key.clone())) } else { mi(t!("menu.pin"), Act::PinApp(n, t.clone())) },
+                    mi(t!("window.placement"), Act::WindowRule(key.clone())).hint("›"),
                     mi(t!("menu.kind"), Act::KindMenu(t.clone())).hint("›"),
                 ]);
                 m.extend(own);
@@ -2657,6 +2732,11 @@ impl App {
 
     fn slide(&mut self, a: &Act, v: f32) {
         match a {
+            Act::AppVol(key) => {
+                if let Some(m) = self.pop.as_mut().and_then(|p| p.mixer.as_mut()) {
+                    m.change(key, crate::mixer::Change::Volume(v));
+                }
+            }
             Act::Vol => {
                 if let Some(x) = &self.audio { x.set(v); }
                 self.st.vol = Some((v, false));
@@ -3036,7 +3116,7 @@ impl App {
     pub fn run(&mut self, a: Act) {
         // 留在面板内的操作
         match &a {
-            Act::Vol | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
+            Act::Vol | Act::AppVol(_) | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
             Act::Guide(_) | Act::ResetOption(_) => return self.setting(a),
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
@@ -3084,6 +3164,21 @@ impl App {
                 if self.plugins.list.iter().any(|p| p.id == id && !p.panel.is_empty()) && self.on_pop(|a| a.panel_id()).as_ref() != Some(&id) { self.open_plugin(&id); }
                 return;
             }
+            Act::SoundFold | Act::Mixer | Act::AppMute(..) => {
+                if let Some(p) = &mut self.pop {
+                    match &a {
+                        Act::SoundFold => self.cfg.sound_folded = !self.cfg.sound_folded,
+                        Act::Mixer => {
+                            self.cfg.mixer_open = p.mixer.is_none();
+                            p.mixer = self.cfg.mixer_open.then(|| crate::mixer::Mixer::open(self.ctl));
+                        }
+                        Act::AppMute(key, mute) => if let Some(m) = &mut p.mixer { m.change(key, crate::mixer::Change::Mute(*mute)); },
+                        _ => {}
+                    }
+                }
+                if !matches!(a, Act::AppMute(..)) { self.save_cfg(); }
+                return self.draw_pop();
+            }
             Act::Mute => { if let (Some(x), Some((_, m))) = (&self.audio, self.st.vol) { x.mute(!m); } return; }
             Act::Wifi | Act::Bt => {
                 let wifi = matches!(a, Act::Wifi);
@@ -3103,9 +3198,19 @@ impl App {
             Act::NoteDel(i) if !matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { notify::send(notify::Cmd::Remove(*i)); return; }
             Act::NoteDelMany(v) if !matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { notify::send(notify::Cmd::RemoveMany(v.clone())); return; }
             Act::NoteGroup(k) => { if !self.note_open.remove(k) { self.note_open.insert(k.clone()); } return self.draw_pop(); }
-            Act::AppsTab(i) => {
-                self.cfg.apps_tab = *i;
+            Act::StarExpand => {
+                if let Some(p) = &mut self.pop { p.stars_expanded = !p.stars_expanded; }
+                return self.draw_pop();
+            }
+            Act::Star(target) => {
+                if self.cfg.stars.contains(target) { self.cfg.stars.retain(|t| t != target); }
+                else { self.cfg.stars.push(target.clone()); }
                 self.cfg.save();
+                self.close_pop();
+                return self.draw_pop();
+            }
+            Act::AppsTab(i) => {
+                if let Some(p) = &mut self.pop { p.category = Some(*i); }
                 if let Some(p) = &mut self.pop { p.page = None; p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.clear_query(); (p.scroll, p.sel) = (0.0, 0); p.tip_key.clear(); p.tip_ready = false; }
                 self.untimer(T_APPS_TIP);
                 return self.draw_pop();
@@ -3244,7 +3349,12 @@ impl App {
             }
             Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) | Act::HotkeySet(..) | Act::PlugSet(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
             Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::PlugOld(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) | Act::SwitchReset | Act::SwitcherKey(_) | Act::CalSource(..) => return self.setting(a),
-            Act::Sub(..) => {
+            Act::SetWindowRule(key, mode) => {
+                self.close_pop();
+                self.set_placement(key, *mode);
+                return;
+            }
+            Act::WindowRule(_) | Act::Sub(..) => {
                 self.cascade_current(&a, false);
                 return;
             }
@@ -3255,7 +3365,7 @@ impl App {
                 }
                 let v = vec![head(t), mi(t!("menu.ok"), (**x).clone()), mi(t!("island.cancel"), Act::Keys(vec![]))];
                 // 面板变成了确认框，资源监视就不用再采样
-                if let Some(p) = &mut self.pop { if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); } p.kind = Kind::Menu(v); p.sel = 0; }
+                if let Some(p) = &mut self.pop { if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); p.mixer = None; } p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
             }
             Act::CloseWin(h) => { self.win_close(*h); return; }
@@ -3417,7 +3527,7 @@ impl App {
         let in_view = match self.view() {
             3 => p.tab == 0,
             4 | 6 => false,
-            _ => self.cfg.apps_tab == 4,
+            _ => p.category.unwrap_or(self.cfg.apps_tab) == 4,
         };
         in_view && self.cfg.groups.iter().any(|g| g.name == fname)
     }
@@ -3437,7 +3547,7 @@ impl App {
         let is_pick = page.starts_with('*');
         let is_new = page.starts_with('+');
         let apps_view = self.view();
-        let apps_tab = self.cfg.apps_tab;
+        let apps_tab = self.pop.as_ref().and_then(|p| p.category).unwrap_or(self.cfg.apps_tab);
         let nudge_y = page.strip_prefix('=').and_then(|old| {
             let geo = self.apps_geo.borrow();
             let sec = geo.groups.iter().find(|s| !s.sidebar && s.header.w > 0.0 && s.name == old)?;
@@ -3481,7 +3591,7 @@ impl App {
         } else {
             self.cfg.group_new(&name);
             self.cfg.group_put(&name, &k[1..]);
-            self.cfg.apps_tab = 4;
+            if let Some(p) = &mut self.pop { p.category = Some(4); }
             let base = self.split_group_base();
             tab = Some(if self.view() == 4 { base + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
         }
@@ -3715,13 +3825,18 @@ impl App {
 
     /// 哪些菜单项支持鼠标悬停自动级联展开二级菜单（确认框如删除/关机需点击才展开，防止误扫弹出）
     fn has_hover_submenu(&self, a: &Act) -> bool {
-        matches!(a, Act::Group(crate::launcher::Do::SortMenu(_) | crate::launcher::Do::To(_)) | Act::KindMenu(_) | Act::Sub(..))
+        matches!(a, Act::Group(crate::launcher::Do::SortMenu(_) | crate::launcher::Do::To(_)) | Act::KindMenu(_) | Act::WindowRule(_) | Act::Sub(..))
     }
 
     /// 构造某菜单项对应的级联二级菜单条目；返回 None 表示不是二级菜单项
     fn menu_child_items(&self, a: &Act, hover: bool) -> Option<Vec<Mi>> {
         use crate::launcher::{Do, Sort};
         match a {
+            Act::WindowRule(key) => {
+                let mode = self.cfg.placement.get(key).map_or(0, crate::placement::Rule::mode);
+                Some([t!("window.follow"), t!("window.remember"), t!("window.center")].into_iter()
+                    .enumerate().map(|(i, label)| mi(label, Act::SetWindowRule(key.clone(), i as u8)).check(mode == i as u8)).collect())
+            }
             Act::Group(Do::SortMenu(n)) => Some(vec![
                 mi(t!("apps.sort.name"), Act::Group(Do::Sort(n.clone(), Sort::NameAsc))),
                 mi(t!("apps.sort.name_desc"), Act::Group(Do::Sort(n.clone(), Sort::NameDesc))),
@@ -3988,6 +4103,18 @@ impl App {
         use crate::launcher::{compute_apps_drop, AppsDragKind, AppsDrop};
         let drop = compute_apps_drop(&d.kind, d.pos, &self.apps_geo.borrow(), &self.cfg.groups);
         let changed = match (&d.kind, drop) {
+            (AppsDragKind::Item { group: src, item, .. }, AppsDrop::ItemAt { group: dst, idx, .. }) if src.is_empty() && dst.is_empty() => {
+                let geo = self.apps_geo.borrow();
+                let peers: Vec<_> = geo.cells.iter().filter(|c| c.group.is_empty() && c.target != item.target).collect();
+                let stars = &mut self.cfg.stars;
+                stars.retain(|t| *t != item.target);
+                let to = match peers.get(idx) {
+                    Some(next) => stars.iter().position(|t| *t == next.target).unwrap_or(stars.len()),
+                    None => peers.last().and_then(|last| stars.iter().position(|t| *t == last.target)).map_or(stars.len(), |i| i + 1),
+                };
+                stars.insert(to, item.target.clone());
+                true
+            }
             (AppsDragKind::Item { group: src, item, .. }, AppsDrop::ItemAt { group: dst, idx, .. }) => {
                 // 提取目标分组当前可见同伴（不含正在拖拽的 item），确保与隐藏/离线项兼容
                 let all = self.apps_all();
@@ -4030,10 +4157,9 @@ impl App {
     /// 选好了要放进分组的文件（每行一个）：放进去，再打开面板给主人看
     pub fn group_picked(&mut self, n: &str, files: &str) {
         for f in files.lines() { self.cfg.group_put(n, f.trim()); }
-        self.cfg.apps_tab = 4;
         self.cfg.save();
-        let open = self.on_pop(|a| { let on = matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })); if on { a.draw_pop(); } on });
-        if !open { unsafe { let _ = PostMessageW(Some(self.ctl), WM_OPEN, WPARAM(3), LPARAM(0)); } }
+        let open = self.on_pop(|a| { let on = matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })); if on { if let Some(p) = &mut a.pop { p.category = Some(4); } a.draw_pop(); } on });
+        if !open { self.category_next = Some(4); unsafe { let _ = PostMessageW(Some(self.ctl), WM_OPEN, WPARAM(3), LPARAM(0)); } }
     }
 
     /// 溢出面板里右键托盘图标：保持面板不收起，等应用的右键菜单结束后再归还焦点或收起

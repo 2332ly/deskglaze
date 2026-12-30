@@ -2355,6 +2355,51 @@ pub fn run() {
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }
             // 鼠标停在第 n 个运行中的应用上，检查预览
+            // 离屏验证折叠、独立音量和默认分类。不接触实际的应用音频会话。
+            "issue166" => {
+                use popup::Act;
+                with(|a| {
+                    a.cfg.mixer_open = false;
+                    a.cfg.sound_folded = false;
+                    a.open_by_code(1);
+                    // 直接检验布局终态，避免在高度过渡的首帧查找仍被裁掉的行。
+                    if let Some(p) = &mut a.pop {
+                        p.mixer = Some(crate::mixer::Mixer::sample());
+                        p.go = Default::default();
+                    }
+                    a.draw_pop();
+                });
+                save("mix");
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(p.find(&|a| matches!(a, Act::AppVol(k) if k == "Game")).is_some());
+                    assert!(p.find(&|a| matches!(a, Act::Vol)).is_some());
+                    a.glide.still.set(true);
+                    a.run(Act::SoundFold);
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(p.find(&|a| matches!(a, Act::Vol)).is_none());
+                    assert!(p.find(&|a| matches!(a, Act::AppMute(..))).is_some());
+                    a.close_pop();
+                    a.cfg.apps_view = 0;
+                    a.cfg.apps_tab = launcher::STAR;
+                    a.open_by_code(3);
+                });
+                pump(1000);
+                with(|a| {
+                    a.run(Act::AppsTab(1));
+                    assert_eq!(a.cfg.apps_tab, launcher::STAR);
+                    a.close_pop();
+                    a.open_by_code(3);
+                });
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(p.category.is_none());
+                    assert!(p.find(&|act| matches!(act, Act::AppsTab(launcher::STAR))).is_some());
+                    say(format!("issue166 ok, {} / {} / {}", t!("app.explorer"), t!("dock.bin"), t!("set.apps")));
+                });
+                pump(4000);
+                save("stars");
+            }
             // 打开控制中心；center:插件标识 再点一下它，center:插件标识/40 把滑块拖到 40%
             "center" => {
                 with(|a| if !matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Control, .. })) { a.command(":control", ""); });

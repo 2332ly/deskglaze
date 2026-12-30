@@ -1647,7 +1647,7 @@ impl App {
             return;
         }
         r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
-        r.pick(t!("set.apps.tab"), "apps_tab", &[t!("apps.tab.often"), t!("apps.tab.all"), t!("apps.tab.letter"), t!("apps.tab.kind"), t!("apps.tab.group")]);
+        r.dropdown(t!("set.apps.tab"), "apps_tab", &crate::launcher::TABS);
         r.pick(t!("set.apps.group_view"), "apps_group_view", &[t!("group.view.short.folder"), t!("group.view.short.list")]);
         if self.cfg.apps_group_view == 0 {
             r.slide(t!("set.icon.size"), "group_icon", px);
@@ -2737,6 +2737,7 @@ impl App {
         if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }
         let log = crate::plog::last(&x.id, 8);
         if !log.is_empty() { r.note(t!("set.plugins.log")); for l in &log { r.note(l); } }
+        if x.dir.as_os_str().is_empty() { return; }
         let mut buttons=vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new()))];
         let instance=x.dir.file_name().is_some_and(|n|n.to_string_lossy()!=x.id);
         if !instance { buttons.push((t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))); }
@@ -2857,11 +2858,15 @@ impl App {
             let v: Vec<_> = [(String::new(), t!("apps.tab.all").to_string(), s.list.len()), (store::BEST.into(), t!("set.store.best").to_string(), s.list.iter().filter(|e| e.best.is_some()).count()), (store::HAVE.into(), t!("set.store.installed").to_string(), s.list.iter().filter(|e| e.have != Have::No).count())].into_iter().chain(kinds).collect();
             r.chips(&v, pick, Act::StoreTab);
         }
+        let bundled = self.plugins.list.iter().find(|x| x.id == plugin::MAC_NAMES && x.dir.as_os_str().is_empty()
+            && (pick.is_empty() || pick == store::HAVE || pick == s.kind_of(&x.id, &x.tag))
+            && p.query.to_lowercase().split_whitespace().all(|q| format!("{} {} {}", x.name, x.desc, x.id).to_lowercase().contains(q)));
+        if let Some(x) = bundled { r.switch(&x.name, &x.desc, x.on, Act::Plug(x.id.clone())); }
         // 推荐的插件单独放在最上面；搜索、选分类时和别的一样
         let top = s.list.iter().find(|e| pick.is_empty() && p.query.trim().is_empty() && e.id == s.top);
         let mut found: Vec<&store::Entry> = s.list.iter().filter(|e| s.fits(e, pick, &p.query) && !top.is_some_and(|t| t.id == e.id)).collect();
         store::sort(&mut found, hot);
-        if found.is_empty() && top.is_none() && !s.list.is_empty() {
+        if bundled.is_none() && found.is_empty() && top.is_none() && !s.list.is_empty() {
             let t = if !p.query.trim().is_empty() { t!("set.store.nomatch") } else if pick == store::HAVE { t!("set.store.noinstalled") } else { t!("set.store.nokind") };
             g.text(t, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
             r.y += 90.0;
@@ -3041,6 +3046,7 @@ impl App {
     pub fn plug_reload(&mut self, force: bool) {
         let c = self.cfg.clone();
         self.plugins.load(&c, force);
+        crate::lang::terms(self.plugins.terms(&c.plugins, crate::lang::code()));
         // 主题、控制中心里的插件可能增减了
         if self.cfg.dressed() || self.plugins.list.iter().any(|p| p.on && (p.shape.is_some() || !p.looks.is_empty())) { self.apply(&c); }
         if self.arts_sync() { self.arts_draw(); }

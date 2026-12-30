@@ -137,6 +137,7 @@ macro_rules! opts {
 opts! {
     flag {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
+        sound_folded = false, mixer_open = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
@@ -158,7 +159,7 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -270,6 +271,8 @@ pub struct Config {
     pub pins: Vec<Pin>,
     /// 应用面板里不显示的应用、改过的分类
     pub hidden: Vec<String>,
+    pub stars: Vec<String>,
+    pub placement: std::collections::BTreeMap<String, crate::placement::Rule>,
     pub kinds: Vec<(String, u8)>,
     /// 应用面板里自己建的分组
     pub groups: Vec<Group>,
@@ -365,7 +368,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -460,6 +463,8 @@ impl Config {
                     if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
                 }
                 "hide" => c.hidden.push(v.into()),
+                "placement" => if let Some((key, rule)) = crate::placement::Rule::parse(v) { c.placement.insert(key.into(), rule); },
+                "star" if !v.is_empty() && !c.stars.iter().any(|x| x == v) => c.stars.push(v.into()),
                 "group" => { c.group_new(v); }
                 "group_fold" => { c.group_new(v); c.group_fold(v, true); }
                 "group_item" => if let Some((g, t)) = v.split_once('|') { c.group_put(g, t.trim()); },
@@ -516,6 +521,8 @@ impl Config {
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
         for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
+        for (key, rule) in &self.placement { s += &format!("placement={}|{key}\n", rule.encode()); }
+        for t in &self.stars { s += &format!("star={t}\n"); }
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for g in &self.groups {

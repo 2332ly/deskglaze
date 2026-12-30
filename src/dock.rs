@@ -717,6 +717,10 @@ impl App {
     }
 
     /// 固定项 + 运行中的窗口 → Dock 条目
+    pub fn dock_pixels(&self) -> i32 {
+        let c = &self.cfg;
+        (c.icon * if c.magnify { c.mag_scale } else { 1.0 } * self.max_scale()).ceil().clamp(64.0, 256.0) as i32
+    }
     pub fn sync_dock(&mut self) {
         self.home(|a| a.listers = a.find_listers());
         if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
@@ -824,6 +828,13 @@ impl App {
         // 单独设过图标的；其次是图标文件夹和图标插件里的
         for i in v.iter_mut().chain(&mut others).filter(|i| i.k == K::App && i.icon.is_empty()) {
             if let Some(f) = self.art(&[&i.key, &i.target], || i.names()).map(String::from) { i.icon = f; }
+        }
+        // Explorer 的系统名称随语言包切换，保留用户自己改过的名称。
+        for i in v.iter_mut().chain(&mut others) {
+            if i.k == K::App && i.key.to_ascii_lowercase().ends_with("\\explorer.exe")
+                && matches!(i.name.as_str(), "文件资源管理器" | "File Explorer" | "访达") {
+                i.name = t!("app.explorer").into();
+            }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep && !i.divider()) { v.remove(0); } v.push(a); }
         // 只有任务栏时没有地方展开，照旧一个个列出
@@ -1035,7 +1046,7 @@ impl App {
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
         let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
-        let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
+        let icon_px = self.dock_pixels();
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App if i.target == crate::drop::BIN && i.icon.is_empty() => {
                 let t = if self.dock.bin_full { "bin:1" } else { "bin:0" };
@@ -1631,7 +1642,7 @@ impl App {
         own.and_then(|f| self.icons.get(&format!("file:{n}:{f}"), f, 0, n)).or_else(|| self.bar.tray.borrow().get(&i.rev).cloned().flatten())
     }
     /// 内置图标：有自定义图片就用它，其次是图标插件的
-    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).or_else(|| crate::iconset::builtin(&self.arts, k)).and_then(|f| self.icons.custom(f)) }
+    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).or_else(|| crate::iconset::builtin(&self.arts, k)).and_then(|f| self.icons.custom_px(f, self.dock_pixels())) }
 
     /// 滚轮在同一应用的窗口间切换
     pub fn dock_wheel(&mut self, d: i32) {

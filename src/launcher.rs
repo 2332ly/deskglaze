@@ -22,7 +22,8 @@ pub const VIEWS: [&str; 7] = ["view.grid", "view.list", "view.full", "view.start
 pub const POSITIONS: [&str; 10] = ["pos.default", "pos.lt", "pos.ct", "pos.rt", "pos.lm", "pos.center", "pos.rm", "pos.lb", "pos.cb", "pos.rb"];
 const TINT: [u32; 9] = [0x7A5AF8, 0x30B94D, 0x0A84FF, 0x32ADE6, 0x5E5CE6, 0xFF375F, 0xFF9F0A, 0x8E8E93, 0x64748B];
 const SIGN: [u32; 9] = [0xE99A, 0xE8BD, 0xE8A5, 0xE774, 0xE943, 0xE8B2, 0xE7FC, 0xE90F, 0xECAA];
-const TABS: [&str; 5] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind", "apps.tab.group"];
+pub const STAR: u8 = 5;
+pub const TABS: [&str; 6] = ["apps.tab.often", "apps.tab.all", "apps.tab.letter", "apps.tab.kind", "apps.tab.group", "apps.tab.star"];
 const SORT_SHORT: [&str; 4] = ["apps.sort.short.name", "apps.sort.short.name_desc", "apps.sort.short.freq", "apps.sort.short.recent"];
 
 /// 排序方式：名称正序/倒序、使用频率、最近使用
@@ -347,6 +348,13 @@ impl Item {
         let (py, exe, full) = (x.next().unwrap_or(""), x.next().unwrap_or(""), x.next().unwrap_or(""));
         Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: py.into(), full: full.into(), exe: exe.into() }
     }
+    /// 保持 Shell 目标和图标匹配名不变，仅在展示和搜索时使用语言包。
+    pub fn label(&self) -> &str {
+        if self.target.eq_ignore_ascii_case("shell:AppsFolder\\Microsoft.Windows.Explorer")
+            || self.exe == "explorer" && matches!(self.name.as_str(), "文件资源管理器" | "File Explorer") {
+            t!("app.explorer")
+        } else if self.target == crate::drop::BIN { t!("dock.bin") } else { &self.name }
+    }
     fn letter(&self) -> char { self.py.chars().next().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()).unwrap_or('#') }
 }
 
@@ -550,6 +558,8 @@ fn used() -> Used {
 
 /// 搜索：名称、全拼、拼音首字母。正好是整个名称的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
+    let label = i.label();
+    if label != i.name && label.to_lowercase().contains(q) { return Some(if label == q { 0 } else { 1 }); }
     let n = i.name.to_lowercase();
     let p = crate::pinyin::hit(&i.name, &i.full, q);
     if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) } else { None }
@@ -691,6 +701,13 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
         v.sort();
         return if v.is_empty() { vec![] } else { vec![(String::new(), v.into_iter().map(|x| x.2).collect())] };
     }
+    if tab == STAR {
+        let visible = |items: &[String]| items.iter().filter(|t| !c.hidden.contains(t))
+            .filter_map(|t| all.iter().position(|a| a.target == *t)).collect::<Vec<_>>();
+        let mut rows = vec![(t!("apps.tab.star").into(), visible(&c.stars))];
+        rows.extend(c.groups.iter().map(|g| (g.name.clone(), visible(&g.items))).filter(|(_, v)| !v.is_empty()));
+        return rows;
+    }
     // 空的分组也列出来，才好往里放东西
     if tab == 4 { return c.groups.iter().map(|g| (g.name.clone(), g.items.iter().filter_map(|t| all.iter().position(|i| i.target == *t)).collect())).collect(); }
     let mut list: Vec<usize> = (0..all.len()).filter(|&k| ok(&all[k])).collect();
@@ -729,8 +746,8 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool, /** 读的时候文件的 (修改时间, 大小) */ stamp: Stamp }
 type Stamp = Option<(std::time::SystemTime, u64)>;
 const MAGIC: &[u8; 4] = b"DGA6";
-/// 缓存文件最多多大（一千七百来个图标），超过的不读，重新建一份
-const CACHE_MAX: usize = 64 << 20;
+/// 不同缩放共用同一磁盘预算，超过上限重新建一份。
+pub const CACHE_MAX: usize = 64 << 20;
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
@@ -743,10 +760,10 @@ impl Cur<'_> {
 }
 
 impl Cache {
-    fn parse(blob: Vec<u8>, tile: bool) -> Option<(Vec<Item>, Cache)> {
+    fn parse(blob: Vec<u8>, style: u8) -> Option<(Vec<Item>, Cache)> {
         let mut c = Cur(&blob, 5);
-        // 图标底板样式变了，整份作废
-        if blob.get(..4)? != MAGIC || *blob.get(4)? != tile as u8 { return None; }
+        // 底板样式或取图尺寸变了，整份作废。
+        if blob.get(..4)? != MAGIC || *blob.get(4)? != style { return None; }
         let mut v = vec![];
         for _ in 0..c.num()? { let (n, t, s) = (c.text()?, c.text()?, c.text()?); v.push(Item::unpack(n, t, &s)); }
         let mut map = HashMap::new();
@@ -757,13 +774,13 @@ impl Cache {
         }
         Some((v, Cache { blob, map, old: false, stamp: None }))
     }
-    pub fn load(tile: bool) -> Option<(Vec<Item>, Cache)> {
-        Self::load_at(&cache_file(), tile, CACHE_MAX)
+    pub fn load(style: u8) -> Option<(Vec<Item>, Cache)> {
+        Self::load_at(&cache_file(), style, CACHE_MAX)
     }
-    fn load_at(f: &std::path::Path, tile: bool, max: usize) -> Option<(Vec<Item>, Cache)> {
+    fn load_at(f: &std::path::Path, style: u8, max: usize) -> Option<(Vec<Item>, Cache)> {
         // 先记时间再读：中途被换掉的话，下次对不上只是重读一遍
         let stamp = Self::stamp_at(f);
-        let mut r = Self::parse(crate::update::read_in(f, max).ok()?, tile)?;
+        let mut r = Self::parse(crate::update::read_in(f, max).ok()?, style)?;
         (r.1.old, r.1.stamp) = (Self::aged(stamp), stamp);
         Some(r)
     }
@@ -771,11 +788,11 @@ impl Cache {
     /// 每隔几天在后台重取一遍，跟上应用更新后的新图标
     fn aged(s: Stamp) -> bool { s.and_then(|s| s.0.elapsed().ok()).is_some_and(|d| d.as_secs() > 3 * 86400) }
     /// 磁盘上的还够新，不用在后台重取。只看文件信息和开头几个字节
-    pub fn fresh(tile: bool) -> bool { Self::fresh_at(&cache_file(), tile, CACHE_MAX) }
-    fn fresh_at(f: &std::path::Path, tile: bool, max: usize) -> bool {
+    pub fn fresh(style: u8) -> bool { Self::fresh_at(&cache_file(), style, CACHE_MAX) }
+    fn fresh_at(f: &std::path::Path, style: u8, max: usize) -> bool {
         use std::io::Read;
         let (s, mut b) = (Self::stamp_at(f), [0; 5]);
-        s.is_some_and(|s| s.1 <= max as u64) && !Self::aged(s) && std::fs::File::open(f).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[..4] == MAGIC && b[4] == tile as u8
+        s.is_some_and(|s| s.1 <= max as u64) && !Self::aged(s) && std::fs::File::open(f).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[..4] == MAGIC && b[4] == style
     }
     /// 磁盘上的还是读进来的这一份
     pub fn same(&self) -> bool { self.same_at(&cache_file()) }
@@ -783,17 +800,17 @@ impl Cache {
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
     #[cfg(test)]
-    fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(tile, items, old, fresh, CACHE_MAX) }
+    fn pack(style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(style, items, old, fresh, CACHE_MAX) }
     #[cfg(test)]
-    fn pack_in(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
+    fn pack_in(style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
         let mut b = Vec::new();
-        Self::write_to(&mut b, tile, items, old, fresh, max).unwrap();
+        Self::write_to(&mut b, style, items, old, fresh, max).unwrap();
         b
     }
     /// 图标直接从新旧缓存写出，不在内存里再拼整份文件。超出上限的整项跳过。
-    fn write_to(mut out: impl std::io::Write, tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> std::io::Result<()> {
+    fn write_to(mut out: impl std::io::Write, style: u8, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> std::io::Result<()> {
         let mut o = MAGIC.to_vec();
-        o.push(tile as u8);
+        o.push(style);
         o.extend((items.len() as u32).to_le_bytes());
         for i in items { for s in i.pack() { put(&mut o, s.as_bytes()); } }
         let v: Vec<(&str, u32, &[u8])> = items.iter().filter_map(|i| match fresh.get(&i.target) {
@@ -813,12 +830,12 @@ impl Cache {
         out.flush()
     }
     /// 在后台线程写盘
-    pub fn save(tile: bool, items: Vec<Item>, old: Option<Cache>, fresh: Vec<(String, Option<Pixels>)>) {
+    pub fn save(style: u8, items: Vec<Item>, old: Option<Cache>, fresh: Vec<(String, Option<Pixels>)>) {
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             let _g = SAVING.lock();
             let tmp = dir().join("apps.tmp");
             let result = std::fs::File::create(&tmp).and_then(|f| {
-                Self::write_to(std::io::BufWriter::new(f), tile, &items, old.as_ref(), &fresh.into_iter().collect(), CACHE_MAX)
+                Self::write_to(std::io::BufWriter::new(f), style, &items, old.as_ref(), &fresh.into_iter().collect(), CACHE_MAX)
             });
             if result.is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
         });
@@ -856,23 +873,24 @@ pub struct AppsCatalog {
     listed: usize,
     groups: Vec<Group>,
     hidden: Vec<String>,
+    stars: Vec<String>,
     kinds: Vec<(String, u8)>,
     options: (bool, bool, u8, u8),
     start_menu: bool,
     revision: u64,
-    tabs: [OnceCell<Sections>; 5],
+    tabs: [OnceCell<Sections>; TABS.len()],
     query: String,
     found: OnceCell<Sections>,
 }
 impl AppsCatalog {
     fn options(c: &Config) -> (bool, bool, u8, u8) { (c.apps_tools, c.apps_junk, c.apps_sort, c.lang) }
     fn new(all: Vec<Item>, listed: usize, cfg: &Config, start_menu: bool, revision: u64) -> Self {
-        Self { all, listed, groups: cfg.groups.clone(), hidden: cfg.hidden.clone(), kinds: cfg.kinds.clone(),
+        Self { all, listed, groups: cfg.groups.clone(), stars: cfg.stars.clone(), hidden: cfg.hidden.clone(), kinds: cfg.kinds.clone(),
             options: Self::options(cfg), start_menu, revision, tabs: Default::default(), query: String::new(), found: OnceCell::new() }
     }
     fn current(&self, cfg: &Config, start_menu: bool, revision: u64, list: &[Item]) -> bool {
         self.revision == revision && self.start_menu == start_menu && self.options == Self::options(cfg)
-            && self.hidden == cfg.hidden && self.kinds == cfg.kinds && self.groups == cfg.groups
+            && self.stars == cfg.stars && self.hidden == cfg.hidden && self.kinds == cfg.kinds && self.groups == cfg.groups
             && &self.all[..self.listed] == list
     }
     fn search(&mut self, q: &str) {
@@ -891,6 +909,7 @@ impl App {
         let list = APPS.lock().unwrap().clone();
         self.with_extras(list)
     }
+    /// 星标也可以独立保留分组中的文件。
     fn with_extras(&self, mut v: Vec<Item>) -> Vec<Item> {
         let mut e = self.extra.borrow_mut();
         if e.0 != self.cfg.groups {
@@ -900,6 +919,9 @@ impl App {
             *e = (self.cfg.groups.clone(), f.into_iter().map(|t| Item::file(t)).collect());
         }
         v.extend(e.1.iter().cloned());
+        for t in self.cfg.stars.iter().filter(|t| !t.starts_with(PREFIX)) {
+            if !v.iter().any(|a| a.target == *t) { v.push(Item::file(t)); }
+        }
         if self.start_menu() { for i in crate::startpins::extras() { if !v.iter().any(|x| x.target == i.target) { v.push(i); } } }
         v
     }
@@ -938,7 +960,7 @@ impl App {
         for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.sel, p.tab, p.page) = (0.0, 0, 0, None); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
     }
     /// 当前要显示的分组
-    fn shelves(&self, all: &[Item], q: &str) -> Vec<(String, Vec<usize>)> { sections(all, q, self.cfg.apps_tab, &self.cfg, &self.used.data, now()) }
+    fn shelves(&self, all: &[Item], q: &str) -> Vec<(String, Vec<usize>)> { sections(all, q, self.pop.as_ref().and_then(|p| p.category).unwrap_or(self.cfg.apps_tab), &self.cfg, &self.used.data, now()) }
     /// 回车启动的那一个
     pub fn apps_first(&self, q: &str) -> Option<String> {
         let all = self.apps_all();
@@ -960,9 +982,13 @@ impl App {
         }
     }
 
+    pub fn launcher_pixels(&self) -> i32 {
+        crate::app::app_pixels(self.cfg.apps_icon.max(self.cfg.group_icon), self.max_scale(), self.cfg.apps_fx)
+    }
+
     /// 应用图标：自定义的优先，还没读好时先用原来的
     fn app_icon(&self, g: &Gfx, a: &Item, q: R, alpha: f32) {
-        let own = self.art(&[&a.target], || vec![a.name.clone(), a.exe.clone(), crate::iconset::prog(&a.target)]).and_then(|f| self.icons.custom(f));
+        let own = self.art(&[&a.target], || vec![a.name.clone(), a.exe.clone(), crate::iconset::prog(&a.target)]).and_then(|f| self.icons.custom_px(f, self.launcher_pixels()));
         if let Some(b) = own { return g.image(&b, q, alpha); }
         match self.icons.app(g, &a.target) {
             AppIcon::Ready(b) => g.image(&b, q, alpha),
@@ -1025,20 +1051,21 @@ impl App {
         let alpha = if dim { 0.30 } else { 1.0 };
         self.app_icon(g, a, q, alpha);
         let fg = if dim { g.fg2() } else { g.fg() };
+        let label = a.label();
         let tip_fit = if rows {
             let tw = r.w - ic - 28.0;
-            g.text(&a.name, R::new(r.x + ic + 20.0, r.y, tw, r.h), 12.5, false, Al::L, fg);
+            g.text(label, R::new(r.x + ic + 20.0, r.y, tw, r.h), 12.5, false, Al::L, fg);
             Some((12.5f32, tw))
         } else if r.h > ic + 30.0 {
             let tw = r.w - 12.0;
-            g.text(&a.name, R::new(r.x + 6.0, r.y + ic + 16.0, tw, 20.0), 11.5, false, Al::C, fg);
+            g.text(label, R::new(r.x + 6.0, r.y + ic + 16.0, tw, 20.0), 11.5, false, Al::C, fg);
             Some((11.5f32, tw))
         } else {
             None
         };
         // 仅在真正悬停的那 1 个格子上测量文字宽度，避免每帧为几十个格子创建 DirectWrite 布局
-        if hovered && !dim && self.sub.is_none() && tip_fit.is_none_or(|(fs, tw)| g.width(&a.name, fs, false) > tw + 0.5) {
-            geo.tip = Some((r, a.name.clone(), format!("app:{}:{}:{}", a.target, r.x as i32, r.y as i32)));
+        if hovered && !dim && self.sub.is_none() && tip_fit.is_none_or(|(fs, tw)| g.width(label, fs, false) > tw + 0.5) {
+            geo.tip = Some((r, label.into(), format!("app:{}:{}:{}", a.target, r.x as i32, r.y as i32)));
         }
         let t = r.y.max(top);
         hits.push((R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t), Act::App(a.target.clone())));
@@ -1049,7 +1076,7 @@ impl App {
             4 => true,
             3 => p.tab == 0,
             6 => false,
-            _ => self.cfg.apps_tab == 4,
+            _ => p.category.unwrap_or(self.cfg.apps_tab) == 4,
         }
     }
     /// 顶部搜索框此刻是否接管分组起名（仅非分组视图里右键应用「放入分组 → 新建分组」时回退）
@@ -1935,7 +1962,7 @@ impl App {
                     let kb = p.sel == nav_idx + 1;
                     let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
                     if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
-                    match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
+                    match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, self.launcher_pixels()) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
                     let tw = cw - 8.0;
                     g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
                     if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
@@ -2138,6 +2165,7 @@ impl App {
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
         let mut c = self.cfg.o;
         c.apps_view = self.view();
+        c.apps_tab = p.category.unwrap_or(c.apps_tab);
         let slim = c.apps_view == 5;
         if slim { (c.apps_w, c.apps_h) = (340.0, 620.0); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -2151,7 +2179,7 @@ impl App {
         let y0 = M + if full { (h * 0.06).max(self.ceiling(false)) } else { 16.0 };
 
         // 搜索框与分类；窄面板分两行
-        let tw = 320.0f32.min(iw);
+        let tw = 372.0f32.min(iw);
         let wide = iw >= 600.0;
         let s = if full { R::new(M + w / 2.0 - 190.0, y0, 340.0, 34.0) } else { R::new(x0, y0, if wide { iw - tw - 58.0 } else { iw - 42.0 }, 34.0) };
         let t = if full { R::new(M + (w - tw) / 2.0, y0 + 48.0, tw, 30.0) } else if wide { R::new(x0 + iw - tw, y0 + 2.0, tw, 30.0) } else { R::new(x0 + (iw - tw) / 2.0, y0 + 44.0, tw, 30.0) };
@@ -2159,13 +2187,17 @@ impl App {
         self.app_switch(g, p, hits, geo, R::new(s.x + s.w + 8.0, y0, 34.0, 34.0));
 
         g.fill(t, 15.0, g.track());
-        if query(p).is_empty() && !g.dry.get() { g.knob(R::new(p.go.at("#tab", t.x + c.apps_tab as f32 * tw / 5.0), t.y, tw / 5.0, 30.0).inset(2.0)); }
-        for (i, n) in TABS.map(tr).into_iter().enumerate() {
-            let r = R::new(t.x + i as f32 * tw / 5.0, t.y, tw / 5.0, 30.0);
-            let on = query(p).is_empty() && c.apps_tab == i as u8;
+        let step = tw / TABS.len() as f32;
+        let tabs = [STAR, 0, 1, 2, 3, 4];
+        let active = tabs.iter().position(|i| *i == c.apps_tab).unwrap_or(2);
+        if query(p).is_empty() && !g.dry.get() { g.knob(R::new(p.go.at("#tab", t.x + active as f32 * step), t.y, step, 30.0).inset(2.0)); }
+        for (slot, i) in tabs.into_iter().enumerate() {
+            let n = tr(TABS[i as usize]);
+            let r = R::new(t.x + slot as f32 * step, t.y, step, 30.0);
+            let on = query(p).is_empty() && c.apps_tab == i;
             if !on && r.has(mx, my) { g.fill(r.inset(2.0), 13.0, g.hover()); }
             g.text(n, r, 12.5, on, Al::C, if on { g.on_knob() } else { g.fg() });
-            hits.push((r, Act::AppsTab(i as u8)));
+            hits.push((r, Act::AppsTab(i)));
         }
 
         let top = if wide && !full { s.y + 46.0 } else { t.y + 42.0 };
@@ -2212,6 +2244,11 @@ impl App {
         } else {
             for (k, (title, ids)) in v.iter().enumerate() {
                 jump.push((title.clone(), y + p.scroll - top));
+                let starred = c.apps_tab == STAR && k == 0 && query(p).is_empty();
+                let overflow = starred && ids.len() > 2 * cols;
+                let ids = if overflow && !p.stars_expanded { &ids[..2 * cols] } else { &ids[..] };
+                // 空分组名仅供星标排序，和用户分组隔离。
+                let group = if starred { "" } else { title.as_str() };
                 let fold = own && self.cfg.groups.get(k).is_some_and(|g| g.fold);
                 let hr = R::new(x0, y, gw, 30.0);
                 let all_head = c.apps_tab == 1 && query(p).is_empty() && k == 0;
@@ -2226,10 +2263,21 @@ impl App {
                         let tw = g.width(title, 13.0, true).min(max_tw);
                         g.text(title, R::new(x0 + 6.0, y, tw + 2.0, 30.0), 13.0, true, Al::L, g.fg());
                         let tx = x0 + 16.0 + tw;
-                        let lw = x0 + gw - 6.0 - tx;
+                        let mut lw = x0 + gw - 6.0 - tx;
+                        if overflow {
+                            let button = R::new(x0 + gw - 88.0, y + 2.0, 84.0, 26.0);
+                            p.hover(g, button, 8.0, button.has(mx, my));
+                            g.text(if p.stars_expanded { t!("apps.star.less") } else { t!("apps.star.more") }, button, 12.0, false, Al::C, g.accent);
+                            if y >= top { hits.push((button, Act::StarExpand)); }
+                            lw -= 90.0;
+                        }
                         if lw > 8.0 { g.fill(R::new(tx, y + 15.0, lw, 0.8), 0.0, g.line()); }
                     }
                     y += 30.0;
+                }
+                if starred && ids.is_empty() {
+                    g.text(t!("apps.star.hint"), R::new(x0 + 6.0, y, gw - 12.0, 34.0), 12.0, false, Al::L, g.fg2());
+                    y += 34.0;
                 }
                 let by = y;
                 // 折叠、展开分组：高度慢慢变，下面的跟着挪
@@ -2245,11 +2293,11 @@ impl App {
                         if !g.dry.get() {
                             let yt = r.y + p.scroll - top;
                             geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + ch, act: Act::App(a.target.clone()) });
-                            if own {
-                                geo.cells.push(GroupCellGeo { group: title.clone(), idx: i, target: a.target.clone(), rect: r, rows, ic });
+                            if own || starred {
+                                geo.cells.push(GroupCellGeo { group: group.into(), idx: i, target: a.target.clone(), rect: r, rows, ic });
                             }
                         }
-                        let dim = own && drag_item == Some((title.as_str(), a.target.as_str()));
+                        let dim = (own || starred) && drag_item == Some((group, a.target.as_str()));
                         // 搜索时默认高亮第一个，方向键选中时高亮选中项
                         let kb = p.sel == nav_idx + 1 || (p.sel == 0 && k == 0 && i == 0 && !query(p).is_empty());
                         self.app_cell(g, hits, geo, a, r, rows, ic, has && r.has(mx, my), kb, dim, (top, top + vh));
@@ -2257,8 +2305,8 @@ impl App {
                     y += ids.len().div_ceil(cols) as f32 * ch;
                 }
                 if part { g.clip(None); y = by + tall; }
-                if own && !g.dry.get() {
-                    geo.groups.push(GroupSecGeo { group_idx: k, name: title.clone(), header: hr, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
+                if (own || starred) && !g.dry.get() {
+                    geo.groups.push(GroupSecGeo { group_idx: k, name: group.into(), header: if starred { R { w: 0.0, ..hr } } else { hr }, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
                 }
                 if !title.is_empty() || all_head { y += 6.0; }
             }
@@ -2478,41 +2526,53 @@ mod tests {
     fn cache() {
         let v = vec![it("微信", "wx", "", ""), it("无图标", "none", "", ""), it("新装", "new", "", "")];
         let fresh = HashMap::from([(v[0].target.clone(), Some((2u32, vec![7u8; 16]))), (v[1].target.clone(), None)]);
-        let b = Cache::pack(true, &v, None, &fresh);
+        let b = Cache::pack(13, &v, None, &fresh);
         // 像素没有写完时，临时文件不能替换原缓存。
         let mut short = vec![0; b.len() - 1];
-        assert_eq!(Cache::write_to(&mut short[..], true, &v, None, &fresh, CACHE_MAX).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(Cache::write_to(&mut short[..], 13, &v, None, &fresh, CACHE_MAX).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
         assert_eq!(short, &b[..b.len() - 1]);
-        let (w, c) = Cache::parse(b.clone(), true).unwrap();
+        let (w, c) = Cache::parse(b.clone(), 13).unwrap();
         assert_eq!(w, v);
         assert_eq!(c.get(&v[0].target), Some((2, &[7u8; 16][..])));
         // 没取到图标的不缓存，下次重试
         assert!(c.get(&v[1].target).is_none() && c.get(&v[2].target).is_none());
         // 卸载的应用从缓存中去掉，其余沿用旧图标
-        let (_, d) = Cache::parse(Cache::pack(true, &v[..1], Some(&c), &HashMap::new()), true).unwrap();
+        let (_, d) = Cache::parse(Cache::pack(13, &v[..1], Some(&c), &HashMap::new()), 13).unwrap();
         assert!(d.get(&v[0].target).is_some());
-        let (_, d) = Cache::parse(Cache::pack(true, &v[1..], Some(&c), &HashMap::new()), true).unwrap();
+        let (_, d) = Cache::parse(Cache::pack(13, &v[1..], Some(&c), &HashMap::new()), 13).unwrap();
         assert!(d.get(&v[0].target).is_none());
         // 样式不符或文件残缺都当作没有缓存
-        assert!(Cache::parse(b.clone(), false).is_none());
-        assert!(Cache::parse(b[..b.len() - 1].to_vec(), true).is_none());
-        assert!(Cache::parse(vec![], true).is_none());
+        assert!(Cache::parse(b.clone(), 23).is_none());
+        assert!(Cache::parse(b.clone(), 12).is_none());
+        assert!(Cache::parse(b[..b.len() - 1].to_vec(), 13).is_none());
+        assert!(Cache::parse(vec![], 13).is_none());
         // 限了大小：放得下几个写几个，写出来的一定读得回来
-        let one = Cache::pack(true, &v[..1], None, &fresh);
-        for max in [one.len(), b.len() - 1, b.len()] { let z = Cache::pack_in(true, &v, None, &fresh, max); assert!(Cache::parse(z.clone(), true).unwrap().0 == v && (z.len() <= max || max == one.len()), "{max}"); }
+        let one = Cache::pack(13, &v[..1], None, &fresh);
+        for max in [one.len(), b.len() - 1, b.len()] { let z = Cache::pack_in(13, &v, None, &fresh, max); assert!(Cache::parse(z.clone(), 13).unwrap().0 == v && (z.len() <= max || max == one.len()), "{max}"); }
         // 磁盘上的：太大的不读；换过内容或样式就不是同一份
         let f = std::env::temp_dir().join(format!("deskglaze-cache-{}", std::process::id()));
         std::fs::write(&f, &b).unwrap();
-        assert!(Cache::load_at(&f, true, b.len() - 1).is_none() && !Cache::fresh_at(&f, true, b.len() - 1));
-        assert!(Cache::fresh_at(&f, true, b.len()) && !Cache::fresh_at(&f, false, b.len()));
-        let d = Cache::load_at(&f, true, b.len()).unwrap().1;
+        assert!(Cache::load_at(&f, 13, b.len() - 1).is_none() && !Cache::fresh_at(&f, 13, b.len() - 1));
+        assert!(Cache::fresh_at(&f, 13, b.len()) && !Cache::fresh_at(&f, 12, b.len()));
+        let d = Cache::load_at(&f, 13, b.len()).unwrap().1;
         assert!(d.same_at(&f) && !d.old && !c.same_at(&f));
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(4 * 86400)).unwrap();
-        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()) && Cache::load_at(&f, true, b.len()).unwrap().1.old);
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, 13, b.len()) && Cache::load_at(&f, 13, b.len()).unwrap().1.old);
         std::fs::remove_file(&f).unwrap();
-        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()));
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, 13, b.len()));
     }
 
+    #[test]
+    fn starred_and_grouped() {
+        let mut c = Config::parse("apps_tab=5\nstar=b\nstar=a\nstar=b\ngroup_item=G|a\n");
+        let a = [Item::file("a"), Item::file("b")];
+        let rows = sections(&a, "", STAR, &c, &Used::default(), 0);
+        assert_eq!(rows[0].1, [1, 0]);
+        assert_eq!(rows[1].1, [0]);
+        assert_eq!(Config::parse(&c.text()).stars, c.stars);
+        c.hidden.push("b".into());
+        assert_eq!(sections(&a, "", STAR, &c, &Used::default(), 0)[0].1, [0]);
+    }
     #[test]
     fn scale() {
         assert_eq!(shrink((4, vec![200; 64]), 2), (2, vec![200; 16]));
