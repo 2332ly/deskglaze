@@ -25,7 +25,7 @@ static PEOPLE: Mutex<People> = Mutex::new(People { list: vec![], pics: vec![], l
 fn dir() -> PathBuf { crate::config::dir().join("people") }
 fn pic(id: u64) -> PathBuf { dir().join(format!("{id}.img")) }
 /// GitHub 用户名只有字母、数字和连字符；会拼进网址，别的一律不要
-fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 39 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') }
+pub(crate) fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 39 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') }
 fn parse(b: &[u8]) -> Option<Vec<Person>> {
     #[derive(Deserialize)]
     struct Raw { login: String, id: u64, #[serde(rename = "type")] kind: String }
@@ -34,7 +34,7 @@ fn parse(b: &[u8]) -> Option<Vec<Person>> {
     // 机器人账号不算
     Some(v.into_iter().filter(|r| r.kind == "User" && plain(&r.login) && !r.login.eq_ignore_ascii_case(AUTHOR)).map(|r| Person { name: r.login, id: r.id }).collect())
 }
-fn is_pic(b: &[u8]) -> bool { b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG") || b.starts_with(b"GIF8") || b.starts_with(b"RIFF") }
+pub(crate) fn is_pic(b: &[u8]) -> bool { b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG") || b.starts_with(b"GIF8") || b.starts_with(b"RIFF") }
 
 impl People {
     /// 头一次用到时，先摆上存下的名单

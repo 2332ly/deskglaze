@@ -58,6 +58,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 #[derive(Clone, Debug)]
 pub enum Act {
     Guide(crate::settings::onboarding::Action),
+    Donors(crate::settings::DonorAction),
     StartAdmin,
     ResetOption(&'static str),
     DockWake(String, isize, u32),
@@ -446,6 +447,7 @@ pub struct Popup {
     pub back: At,
     /// 第几小节；搜索词、找到的、是否正在看搜索结果；开始调大小时的位置和大小
     pub sec: usize,
+    pub donors: crate::settings::DonorView,
     pub find: String,
     pub found: Vec<crate::settings::Found>,
     pub finding: bool,
@@ -509,7 +511,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -3262,6 +3264,7 @@ impl App {
         match &a {
             Act::Vol | Act::AppVol(_) | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
             Act::Guide(_) | Act::ResetOption(_) => return self.setting(a),
+            Act::Donors(_) => return self.setting(a),
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里

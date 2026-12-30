@@ -106,6 +106,12 @@ impl Entry {
     pub fn page(&self) -> String { let r = self.repo(); if r == REPO { format!("https://github.com/{r}/tree/main/plugins/{}", self.id) } else { format!("https://github.com/{r}") } }
 }
 impl Shop {
+    /// 侧栏只读已有清单，计入未启用但已安装的插件，使用与更新按钮相同的版本判定。
+    pub fn available_updates(&self, installed: &[crate::plugin::Plugin]) -> usize {
+        if self.look || installed.is_empty() { return 0; }
+        self.list.iter().filter(|e| matches!(e.have, Have::Differs | Have::Edited)
+            && installed.iter().any(|p| p.id == e.id && e.newer(&p.version))).count()
+    }
     /// 分类显示的名称：清单里的译名，其次是程序自带的，都没有就照原样
     pub fn label(&self, key: &str) -> String { self.label_in(crate::lang::code(), key) }
     fn label_in(&self, code: &str, key: &str) -> String {
@@ -811,6 +817,21 @@ mod tests {
         let v = |s: &str, id: &str| { let (v, new) = tally(s, id); (v.join(" "), new) };
         assert_eq!((v("", "aa"), v("aa\n?bb", "aa"), v("aa\n?bb\n", "bb"), v("aa", "")), (("?aa".into(), true), ("aa ?bb".into(), false), ("aa ?bb".into(), false), ("aa".into(), false)));
         assert_eq!(v("a/b\n\n?..", "x\"y"), (String::new(), false));
+    }
+    #[test]
+    fn sidebar_updates_only_count_installed_compatible_versions() {
+        let s = format!("ref=v1\n[ab]\nversion=1.2.0\nfile=plugin.ini|{}|1\n", "a".repeat(64));
+        let mut e = parse(&s).unwrap().list.remove(0);
+        e.have = Have::Differs;
+        let mut shop = Shop { list: Arc::new(vec![e]), ..Default::default() };
+        let plugins = [crate::plugin::Plugin::test_parse("ab", "version=1.1.0")];
+        assert_eq!(shop.available_updates(&[]), 0);
+        assert_eq!(shop.available_updates(&plugins), 1);
+        shop.look = true;
+        assert_eq!(shop.available_updates(&plugins), 0);
+        shop.look = false;
+        Arc::make_mut(&mut shop.list)[0].old = true;
+        assert_eq!(shop.available_updates(&plugins), 0);
     }
     #[test]
     fn newer_and_page() {
