@@ -24,7 +24,6 @@ pub const T_CLOCK: usize = 2;
 pub const T_IME: usize = 3;
 pub const T_HOVER: usize = 4;
 pub const T_LEAVE: usize = 5;
-const T_PLUGIN_METER:usize=99;
 pub const T_TOAST: usize = 6;
 pub const T_DISPLAY: usize = 7;
 pub const T_TRIM: usize = 8;
@@ -53,6 +52,7 @@ pub const T_SHOP: usize = 21;
 /// 图标还在读时让微光动起来
 pub const T_LOAD: usize = 77;
 pub const T_PANEL: usize = 22;
+const T_PLUGIN_METER: usize = 23;
 pub const T_DESK: usize = 24;
 pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
