@@ -1867,6 +1867,44 @@ pub fn run() {
                 say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
             }),
             "close" => with(|a| a.close_pop()),
+            "bluetooth" => {
+                use bluetooth::{Do, Panel};
+                use popup::{Act, At, Kind};
+                with(|a| a.close_pop());
+                if v == "live" {
+                    // 走实际卡片分发，检查图标与卡片的命中区域；不点击开关和设备。
+                    with(|a| a.open_control(At::BelowRight(360.0)));
+                    pump(600);
+                    with(|a| {
+                        let Some(p) = &mut a.pop else { return };
+                        let target = |p: &mut popup::Popup, test: fn(&Act) -> bool| {
+                            let r = p.hits.iter().find(|(_, act)| test(act))?.0;
+                            p.mouse = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                            p.hit().map(|i| p.hits[i].1.clone())
+                        };
+                        let dot = target(p, |a| matches!(a, Act::Bt));
+                        let card = target(p, |a| matches!(a, Act::Bluetooth(Do::Open)));
+                        say(format!("蓝牙图标开关 {} 卡片列表 {}", matches!(dot, Some(Act::Bt)), matches!(card, Some(Act::Bluetooth(Do::Open)))));
+                        if let Some(act @ Act::Bluetooth(Do::Open)) = card { a.run(act); }
+                    });
+                } else {
+                    with(|a| a.toggle(Kind::Bluetooth(Panel::sample(v)), At::BelowRight(360.0)));
+                }
+                pump(if v == "live" { 2200 } else { 480 });
+                if v == "many" { with(|a| a.pop_wheel(-240)); pump(300); }
+                with(|a| {
+                    if let Some(p) = &a.pop {
+                        let count = p.hits.iter().filter(|(_, act)| matches!(act, Act::Bluetooth(Do::Audio(..)))).count();
+                        say(format!("蓝牙 {v} 可操作 {count} 滚动 {}/{}", p.scroll, p.max));
+                        p.surf.save(&out.join(format!("bluetooth-{v}.bmp")));
+                    }
+                    if let Some((_, act)) = a.pop.as_ref().and_then(|p| p.hits.iter().find(|(_, act)| matches!(act, Act::Bluetooth(Do::Back)))) {
+                        a.run(act.clone());
+                    }
+                    say(format!("蓝牙返回控制中心 {}", matches!(a.pop.as_ref().map(|p| &p.kind), Some(Kind::Control))));
+                    a.close_pop();
+                });
+            }
             // 无线局域网面板：live 读真实的列表（只读）并核对关闭后线程退出，其余是假数据；逗号后可再跟要输入的密码
             "wifi" => {
                 let (k, key) = v.split_once(',').unwrap_or((v, ""));
