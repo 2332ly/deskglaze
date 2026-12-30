@@ -434,6 +434,7 @@ pub struct Popup {
     /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
     pub pull: Option<crate::fan::Pull>,
     thumbs: Vec<crate::preview::Live>,
+    pub(crate) preview_bitmaps: crate::wincard::ShotBitmaps,
     pub fade: crate::fade::Fade,
     /// 面板里的过渡：滚动、换页、滑动、高亮。设置窗口有自己的一份（App::glide）
     pub go: crate::glide::Glide,
@@ -536,7 +537,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -930,6 +931,12 @@ impl App {
         }
         if self.closed_at.take().is_some_and(|(i, t)| i == k.id() && t.elapsed() < Duration::from_millis(120)) { return; }
         self.open(k, at);
+    }
+
+    pub(crate) fn clear_preview_bitmaps(&self) {
+        for p in self.pop.iter().chain(&self.sub) {
+            p.preview_bitmaps.borrow_mut().clear();
+        }
     }
 
     /// 所有屏幕里是否还有预览弹窗开着：媒体监听需求以它为准，跨屏切换或横幅失败都不会误停
@@ -2003,6 +2010,9 @@ impl App {
                     let (tw, th) = preview_slot(aspect);
                     cards.push((w, iconic, aspect, tw, th));
                 }
+                if !g.dry.get() {
+                    p.preview_bitmaps.borrow_mut().retain(|h, _| cards.iter().any(|c| c.1 && c.0.hwnd == *h));
+                }
                 let row_th = if cards.is_empty() { 112.0 } else { cards.iter().map(|c| c.4).fold(PREV_TH_MIN, f32::max) };
                 let row_media: Vec<Option<bool>> = cards.iter().map(|c| crate::media::for_win(&c.0.exe, &c.0.aumid)).collect();
                 let has_media = row_media.iter().any(Option::is_some);
@@ -2060,7 +2070,7 @@ impl App {
                         });
                         if iconic {
                             let img = slot.unwrap_or(t);
-                            if let Some(b) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten() {
+                            if let Some(b) = crate::wincard::shot_bitmap(&p.preview_bitmaps, g, w.hwnd) {
                                 g.image_round(&b, img, rad_img);
                                 g.stroke(img.inset(0.4), rad_img, edge, 0.8);
                             } else {

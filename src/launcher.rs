@@ -1,5 +1,5 @@
 //! 应用面板：筛选、分类、搜索、使用统计、图标缓存与绘制。
-//! 名称、分类和图标存在 apps.cache，打开时直接读取，不必等子进程重新向 Shell 索取。
+//! 名称、分类和图标存在 apps.cache。冷开时只取列表，像素交给后台读取。
 use crate::app::*;
 use crate::config::*;
 use crate::gfx::*;
@@ -791,6 +791,8 @@ type Stamp = Option<(std::time::SystemTime, u64)>;
 const MAGIC: &[u8; 4] = b"DGA6";
 /// 不同缩放共用同一磁盘预算，超过上限重新建一份。
 pub const CACHE_MAX: usize = 64 << 20;
+/// 未留存列表时只同步读前面的名称和分类。超出预算的列表由后台完整读取。
+const LIST_MAX: usize = 512 << 10;
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
@@ -803,12 +805,40 @@ impl Cur<'_> {
 }
 
 impl Cache {
-    fn parse(blob: Vec<u8>, style: u8) -> Option<(Vec<Item>, Cache)> {
-        let mut c = Cur(&blob, 5);
-        // 底板样式或取图尺寸变了，整份作废。
-        if blob.get(..4)? != MAGIC || *blob.get(4)? != style { return None; }
+    fn read_items(input: impl std::io::Read, style: u8, limit: usize) -> Option<Vec<Item>> {
+        use std::io::Read;
+        let mut r = input.take(limit as u64);
+        let mut header = [0; 9];
+        r.read_exact(&mut header).ok()?;
+        if &header[..4] != MAGIC || header[4] != style { return None; }
+        let mut text = || {
+            let mut bytes = [0; 4];
+            r.read_exact(&mut bytes).ok()?;
+            let n = u32::from_le_bytes(bytes);
+            if n as u64 > r.limit() { return None; }
+            let mut b = vec![0; n as usize];
+            r.read_exact(&mut b).ok()?;
+            String::from_utf8(b).ok()
+        };
         let mut v = vec![];
-        for _ in 0..c.num()? { let (n, t, s) = (c.text()?, c.text()?, c.text()?); v.push(Item::unpack(n, t, &s)); }
+        for _ in 0..u32::from_le_bytes(header[5..].try_into().ok()?) {
+            v.push(Item::unpack(text()?, text()?, &text()?));
+        }
+        Some(v)
+    }
+    pub fn list(style: u8) -> Option<Vec<Item>> { Self::list_at(&cache_file(), style) }
+    fn list_at(f: &std::path::Path, style: u8) -> Option<Vec<Item>> {
+        use std::io::{BufReader, Read};
+        let file = std::fs::File::open(f).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len > CACHE_MAX as u64 { return None; }
+        let limit = LIST_MAX.min(len as usize);
+        Self::read_items(BufReader::new(file.take(limit as u64)), style, limit)
+    }
+    fn parse(blob: Vec<u8>, style: u8) -> Option<(Vec<Item>, Cache)> {
+        let mut input = &blob[..];
+        let v = Self::read_items(&mut input, style, blob.len())?;
+        let mut c = Cur(&blob, blob.len() - input.len());
         let mut map = HashMap::new();
         for _ in 0..c.num()? {
             let (k, n) = (c.text()?, c.num()?);
@@ -839,7 +869,7 @@ impl Cache {
     }
     /// 磁盘上的还是读进来的这一份
     pub fn same(&self) -> bool { self.same_at(&cache_file()) }
-    fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
+    fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && !Self::aged(self.stamp) && self.stamp == Self::stamp_at(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
     #[cfg(test)]
@@ -2617,8 +2647,66 @@ mod tests {
         assert!(d.same_at(&f) && !d.old && !c.same_at(&f));
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(4 * 86400)).unwrap();
         assert!(!d.same_at(&f) && !Cache::fresh_at(&f, 13, b.len()) && Cache::load_at(&f, 13, b.len()).unwrap().1.old);
+        let aged = Cache::load_at(&f, 13, b.len()).unwrap().1;
+        assert!(!aged.same_at(&f), "已过期的内存副本不能跳过图标刷新");
         std::fs::remove_file(&f).unwrap();
         assert!(!d.same_at(&f) && !Cache::fresh_at(&f, 13, b.len()));
+    }
+
+    #[test]
+    fn apps_cache_list_reads_only_bounded_metadata() {
+        let items = vec![it("浏览器", "browser", "", ""), it("终端", "terminal", "", "")];
+        let pixels = HashMap::from([(items[0].target.clone(), Some((128, vec![3; 128 * 128 * 4])))]);
+        let blob = Cache::pack(17, &items, None, &pixels);
+        let mut input = &blob[..];
+        assert_eq!(Cache::read_items(&mut input, 17, LIST_MAX).unwrap(), items);
+        assert!(input.len() > 128 * 128 * 4);
+        let used = blob.len() - input.len();
+        assert_eq!(Cache::read_items(&blob[..used], 17, used).unwrap(), items);
+        assert!(Cache::read_items(&blob[..], 17, used - 1).is_none());
+        assert!(Cache::read_items(&blob[..], 16, LIST_MAX).is_none());
+        assert!(Cache::parse(blob[..used].to_vec(), 17).is_none());
+        let mut broken = blob;
+        broken[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Cache::read_items(&broken[..], 17, LIST_MAX).is_none());
+    }
+
+    #[test]
+    #[ignore = "用临时文件比较应用面板首帧的缓存读取路径，单独运行以减小干扰"]
+    fn apps_cache_first_frame_benchmark() {
+        fn percentiles(mut samples: Vec<Duration>) -> (f64, f64) {
+            samples.sort_unstable();
+            let ms = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+            (ms(50), ms(95))
+        }
+        let path = std::env::temp_dir().join(format!("deskglaze-apps-bench-{}", std::process::id()));
+        for (count, size) in [(178, 96usize), (500, 128), (500, 176)] {
+            let style = (size / 16 * 2 + 1) as u8;
+            let items: Vec<_> = (0..count).map(|i| it(&format!("应用 {i}"), &format!("Example.App{i}"), "", "")).collect();
+            let fresh = items.iter().map(|item| (item.target.clone(), Some((size as u32, vec![7; 4 * size * size])))).collect();
+            Cache::write_to(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), style, &items, None, &fresh, CACHE_MAX).unwrap();
+            drop(fresh);
+            let len = std::fs::metadata(&path).unwrap().len();
+            let (mut full, mut preview) = (Vec::new(), Vec::new());
+            // 交替顺序。比较缓存文件可用时的同步读取与解析，不含 D2D 绘制。
+            for i in 0..41 {
+                for all in [i % 2 == 0, i % 2 != 0] {
+                    let start = Instant::now();
+                    let (names, cache) = if all {
+                        let (names, cache) = Cache::load_at(&path, style, CACHE_MAX).unwrap();
+                        (names, Some(cache))
+                    } else { (Cache::list_at(&path, style).unwrap(), None) };
+                    let elapsed = start.elapsed();
+                    assert_eq!(names, items);
+                    if let Some(c) = cache { assert_eq!(c.map.len(), count); }
+                    if i > 0 { (if all { &mut full } else { &mut preview }).push(elapsed); }
+                }
+            }
+            let (a, b) = percentiles(full);
+            let (c, d) = percentiles(preview);
+            eprintln!("apps.cache {count}x{size} {len} bytes, n=40, P50/P95 ms: full {a:.3}/{b:.3}, list {c:.3}/{d:.3}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

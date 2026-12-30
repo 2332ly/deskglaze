@@ -202,6 +202,47 @@ fn dock_and_switcher_request_dwm_even_with_cached_frames() {
 }
 
 #[test]
+#[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
+fn dock_preview_profile() {
+    let (mut a, controls) = init_bench();
+    let key = String::from(r"C:\Test\example.exe");
+    let windows = [(); 6].map(|_| window(true));
+    let seed = |h: HWND, value| tasks::seed_preview(h.0 as isize, 448, 252, vec![value; 448 * 252 * 4]);
+    for (i, &h) in windows.iter().enumerate() {
+        a.wins.push(Win {
+            hwnd: h.0 as isize, title: format!("Window {i}"), mon: a.mon, key: key.clone(),
+            exe: key.clone(), ..Default::default()
+        });
+        seed(h, 255);
+    }
+    a.icons.map.borrow_mut().insert(key.clone(), a.g.bitmap(64, &[240; 64 * 64 * 4]));
+    let mut p = Popup::new(Kind::Preview(key), a.switcher_surface().unwrap(), At::Center);
+    p.surf.shown.set(true);
+    p.fade.snap();
+    a.pop = Some(p);
+    // 同一组窗口和像素，强制清空位图模拟每次重传，再测正常重绘。
+    measure("dock_upload", 6, 160, |_| { a.clear_preview_bitmaps(); a.draw_pop(); });
+    let bitmaps = |a: &App| {
+        let cache = a.pop.as_ref().unwrap().preview_bitmaps.borrow();
+        assert_eq!(cache.len(), windows.len());
+        windows.map(|h| cache[&(h.0 as isize)].as_ref().unwrap().1.clone())
+    };
+    let initial = bitmaps(&a);
+    measure("dock_reuse", 6, 160, |_| a.draw_pop());
+    assert_eq!(initial, bitmaps(&a));
+    seed(windows[0], 200);
+    a.draw_pop();
+    let changed = bitmaps(&a);
+    assert_ne!(initial[0], changed[0]);
+    assert_eq!(initial[1..], changed[1..]);
+    tasks::clear_shots();
+    a.draw_pop();
+    assert!(a.pop.as_ref().unwrap().preview_bitmaps.borrow().is_empty());
+    drop(a);
+    for h in windows.into_iter().chain(controls) { unsafe { let _ = DestroyWindow(h); } }
+}
+
+#[test]
 #[ignore = "uses a Windows desktop and Direct2D, run in a separate test process"]
 fn switcher_profile() {
     let (mut a, [ctl, top, bot]) = init_bench();

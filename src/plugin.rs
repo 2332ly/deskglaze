@@ -1480,9 +1480,16 @@ impl Host {
     pub fn window(&mut self, title: &str, exe: &str) { self.tell("window", Some("window"), &crate::live::object([("title", title), ("exe", exe)])); }
     /// 有没有插件要用图层、要知道窗口在哪
     pub fn layered(&self) -> bool { self.list.iter().any(|p| p.on && !p.js.is_empty() && p.may("layer")) }
-    /// 有没有插件要每一块的位置、要名字
-    pub fn wants_parts(&self) -> (bool, bool) { let has = |n: usize| self.list.iter().any(|p| p.on && p.may("layer") && p.detail() == n); (has(1), has(2)) }
-    pub fn wants_layout(&self) -> bool { self.list.iter().any(|p| p.on && p.may("layer") && p.may("layout")) }
+    /// 只为运行中的脚本准备它们实际订阅的布局版本和窗口位置。
+    pub fn layer_needs(&self) -> ([bool; 3], bool) {
+        let mut details = [false; 3];
+        let mut windows = false;
+        for p in self.list.iter().filter(|p| p.on && p.may("layer") && self.live.has(&p.id)) {
+            details[p.detail()] = true;
+            windows |= p.may("layout");
+        }
+        (details, windows)
+    }
     /// 布局变了告诉用图层的插件；窗口的位置只告诉有 layout 权限的，areas 是每块屏的，只告诉写了 api=8 的
     pub fn space(&mut self, now: &[String; 3], wins: &str, areas: &[crate::layer::Area]) {
         for p in self.list.iter_mut().filter(|p| p.on && p.may("layer")) {
@@ -1501,7 +1508,10 @@ impl Host {
         for p in self.list.iter().filter(|p| p.may("layer") && self.live.has(&p.id)) { self.live.event(&p.id, name, data); }
     }
     /// 面板关上了
-    pub fn hide(&mut self, id: &str) { self.live.event(id, "hide", "{}"); }
+    pub fn hide(&mut self, id: &str) {
+        crate::raster::close_panel(id);
+        self.live.event(id, "hide", "{}");
+    }
     pub fn refresh(&mut self, id: &str) {
         if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.slot_bad && (!p.is_slot() || p.slot_run())) { p.fails = 0; p.next = Some(Instant::now()); }
     }

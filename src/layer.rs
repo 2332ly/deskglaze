@@ -28,8 +28,29 @@ const SHEETS: f32 = 4.0;
 const SHEETS_ALL: f32 = 8.0;
 /// 藏起来这么久（秒）就把画面占的内存还回去，要画什么还记着
 const REST: u64 = 30;
-/// 多久看一次周围的布局（毫秒）
+/// 拖动、动画等连续变化合并到同一轮；静止时仅补查可能漏掉的系统通知。
 const LOOK: u32 = 120;
+const VERIFY: u32 = 1500;
+
+#[derive(Default)]
+pub(crate) struct LayoutWatch {
+    enabled: bool,
+    pending: bool,
+    windows: bool,
+    sampled: Option<Instant>,
+    bounds: Vec<(usize, isize, RECT)>,
+}
+impl LayoutWatch {
+    /// 已经安排的快照不延后，否则持续拖动时会一直等到松手。
+    fn request(&mut self, window_only: bool) -> bool {
+        if !self.enabled || window_only && !self.windows { return false; }
+        if window_only { self.sampled = None; }
+        !std::mem::replace(&mut self.pending, true)
+    }
+    fn needs_bounds(&self, now: Instant) -> bool {
+        self.windows && self.sampled.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(VERIFY.into()))
+    }
+}
 /// 左键已经松开、却一直没收到松开消息，等这么久再补（毫秒）
 const LOST: u128 = 220;
 
@@ -422,19 +443,35 @@ impl App {
         self.plugins.tell_renderers("@redraw", "{}");
     }
     pub fn layer_sync(&mut self) {
-        if self.plugins.layered() { self.timer(T_LAYER, LOOK); self.layer_tick(); }
+        self.layer_watch = LayoutWatch { enabled: self.plugins.layered(), ..Default::default() };
+        if self.layer_watch.enabled { self.timer(T_LAYER, VERIFY); self.layer_tick(); }
         else { self.untimer(T_LAYER); self.layers.clear(); }
+    }
+    pub(crate) fn layer_changed(&mut self, window_only: bool) {
+        if self.layer_watch.request(window_only) { self.timer(T_LAYER, LOOK); }
     }
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
-        self.publish_displays();
+        if !self.layer_watch.enabled { return; }
+        if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
+        let ([basic, parts, names], layout) = self.plugins.layer_needs();
+        self.layer_watch.windows = layout;
+        if !layout {
+            self.layer_watch.sampled = None;
+            self.layer_watch.bounds.clear();
+        }
+        if !basic && !parts && !names { return; }
+        self.publish_displays();
         // 老插件收到的和以前一样；要名字的另写一份
-        let (parts, names) = self.plugins.wants_parts();
-        let now = [self.space(0), if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
-        let layout = self.plugins.wants_layout();
-        let ranks = if layout { win_z_ranks() } else { Default::default() };
-        let wins = if layout { self.space_wins(&ranks) } else { String::new() };
+        let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
+        // 只动 Dock 或顶栏时复用窗口边界；所有屏幕共用同一次 Z 序和 DWM 查询。
+        let at = Instant::now();
+        if self.layer_watch.needs_bounds(at) {
+            self.layer_watch.bounds = self.window_bounds();
+            self.layer_watch.sampled = Some(at);
+        }
+        let wins = if layout { self.space_wins() } else { String::new() };
         // 要看所有屏的插件：主位在前，其余从左到右
         let mut areas = vec![];
         if parts || names {
@@ -443,7 +480,7 @@ impl App {
             for i in 0..self.rest.len() {
                 areas.push(self.at_view(Some(i), |a| Area {
                     head: head(a), now: [if parts { a.space(1) } else { String::new() }, if names { a.space(2) } else { String::new() }],
-                    wins: if layout { a.space_wins(&ranks) } else { String::new() },
+                    wins: if layout { a.space_wins() } else { String::new() },
                 }));
             }
         }
@@ -517,24 +554,30 @@ impl App {
         }
         o
     }
-    /// 看得见的窗口的位置，没有标题和程序名。去掉系统留的隐形边框；按真实屏幕从前到后（Z 序）排列，并过滤被前方单窗或多窗完全盖住的后台窗
-    fn space_wins(&self, z_rank: &std::collections::HashMap<isize, usize>) -> String {
-        let (s, q) = (self.scale, self.screen);
+    /// 去掉系统留的隐形边框，按真实的 Z 序排列，不携带标题或程序名。
+    fn window_bounds(&self) -> Vec<(usize, isize, RECT)> {
+        let z_rank = win_z_ranks();
         let mut ordered: Vec<(usize, isize, RECT)> = self.wins.iter().filter_map(|w| {
             let (h, mut r) = (crate::tasks::hw(w.hwnd), RECT::default());
             unsafe {
                 if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::tasks::cloaked(h) != 0 { return None; }
                 if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size_of::<RECT>() as u32).is_err() { GetWindowRect(h, &mut r).ok()?; }
             }
-            if r.right <= q.left || r.left >= q.right || r.bottom <= q.top || r.top >= q.bottom || r.right <= r.left || r.bottom <= r.top { return None; }
+            if r.right <= r.left || r.bottom <= r.top { return None; }
             Some((z_rank.get(&w.hwnd).copied().unwrap_or(usize::MAX), w.hwnd, r))
         }).collect();
         ordered.sort_by_key(|(rank, hwnd, _)| (*rank, *hwnd));
-
+        ordered
+    }
+    /// 分屏裁剪并过滤被前方单窗或多窗完全盖住的后台窗。
+    fn space_wins(&self) -> String {
+        let (s, q) = (self.scale, self.screen);
+        let ordered = &self.layer_watch.bounds;
         let mut front_rects: Vec<RECT> = Vec::with_capacity(ordered.len());
         let mut out: Vec<String> = Vec::with_capacity(ordered.len().min(64));
-        for (_, hwnd, r) in ordered {
+        for &(_, hwnd, r) in ordered {
             if out.len() >= 64 { break; }
+            if r.right <= q.left || r.left >= q.right || r.bottom <= q.top || r.top >= q.bottom { continue; }
             let seen = RECT { left: r.left.max(q.left), top: r.top.max(q.top), right: r.right.min(q.right), bottom: r.bottom.min(q.bottom) };
             if rect_covered_by_front(seen, &front_rects) { continue; }
             front_rects.push(r);
@@ -1148,6 +1191,25 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_events_coalesce_and_window_bounds_expire() {
+        let mut watch = LayoutWatch::default();
+        assert!(!watch.request(false));
+        watch.enabled = true;
+        assert!(!watch.request(true)); // 只订阅 Dock 和顶栏，不必响应窗口移动。
+        let now = Instant::now();
+        watch.windows = true;
+        watch.sampled = Some(now);
+        assert!(watch.request(false));
+        assert!(!watch.needs_bounds(now + Duration::from_millis(LOOK.into())));
+        assert!(watch.needs_bounds(now + Duration::from_millis(VERIFY.into())));
+        // 本轮已经约好，窗口移动仍需让旧边界失效。
+        assert!(!watch.request(true));
+        assert!(watch.needs_bounds(now));
+        assert!(!watch.request(true));
+        assert!(std::mem::take(&mut watch.pending));
+        assert!(watch.request(true));
+    }
     #[test]
     fn drag_follows_latest_cursor_without_replaying_old_positions() {
         let mut f = Follow::default();

@@ -214,7 +214,7 @@ fn first_request(rx: &Receiver<String>, delay: Duration) -> Result<Option<String
 
 impl Helper {
     /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
-    pub fn start(tile: bool, warm: bool, cached: bool, size: i32, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, warm: bool, cached: impl FnOnce() -> bool + Send + 'static, size: i32, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
@@ -222,7 +222,8 @@ impl Helper {
         let warming = background.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            let first = if cached && !warm {
+            // 复用管道线程先取磁盘图标，保证缓存一定先于 Shell 列表返回。
+            let first = if cached() && !warm {
                 let Ok(first) = first_request(&rx, Duration::from_millis(190)) else { return on_end() };
                 first
             } else { None };

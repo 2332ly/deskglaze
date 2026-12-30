@@ -1,4 +1,4 @@
-"""Run on Windows with the release executable. Both fixtures stay off screen."""
+"""Run on Windows with the release executable. All fixtures stay off screen."""
 import ctypes
 import json
 import os
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 def layout():
@@ -82,6 +83,23 @@ def test(exe):
                                     env=dict(os.environ, APPDATA=folder),
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+        # A panel-only worker can stop polling once it has released its last canvas.
+        (root / "panel.js").write_text("// No desktop layers.\n", encoding="utf-8")
+        with start() as panel:
+            try:
+                assert json.loads(read(panel))["t"] == "ready"
+                send(panel, t="load", file="panel.js", dir=folder, data=folder, level=11, api=11,
+                     lang="en", perms=[], rev=1, bridge=True, layout=layout(), sets={})
+                paint(panel, 1)
+                check_pixels(panel)
+                time.sleep(11)  # Cross both five-second cleanup intervals.
+                paint(panel, 2)
+                check_pixels(panel)
+                print("Idle panel worker resumed and redrew the canvas.", panel.pid)
+            finally:
+                if panel.poll() is None:
+                    panel.kill()
 
         with start() as a, start() as b:
             try:
