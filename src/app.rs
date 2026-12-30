@@ -100,6 +100,8 @@ pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
 /// 藏着备用的 Alt+Tab 窗口放久了就不留了
 pub const T_SWITCH_OLD: usize = 96;
+/// 常规切换器的交换链比 T_TRIM 晚释放。等合成器用完最后一帧再清理 GPU。
+const T_SWITCH_GPU: usize = 99;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
 // 旧版管理员助手仍在 Win 松开前发送 TAP。
@@ -1150,6 +1152,14 @@ impl App {
     fn ime_show(&mut self, (s, pic, name): (String, String, String)) {
         if s != self.st.ime || pic != self.st.ime_pic || name != self.st.ime_name { (self.st.ime, self.st.ime_pic, self.st.ime_name) = (s, pic, name); self.draw_bars(); }
     }
+    fn release_switcher_cache(&mut self) {
+        self.untimer(T_SWITCH_OLD);
+        // 等窗口和交换链都销毁后再清理。大面板第 3 秒释放，第 5 秒的常规清理可以合并本次请求。
+        if self.switcher_cache.take().is_some_and(|p| p.surf.direct()) {
+            self.timer(T_SWITCH_GPU, 2250);
+        }
+    }
+
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
 
@@ -1488,7 +1498,7 @@ impl App {
             self.timer(T_RESERVE, 1200);
         }
         if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab {
-            if !n.alt_tab { self.switcher_cancel_any(0); self.switcher_cache = None; }
+            if !n.alt_tab { self.switcher_cancel_any(0); self.release_switcher_cache(); }
             self.hotkeys();
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
@@ -1518,7 +1528,7 @@ impl App {
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
-            self.switcher_cache = None;
+            self.release_switcher_cache();
             if let Ok(i) = crate::island::Island::new(self.scale) { if self.island.is_some() { self.island = Some(i); self.island_update(); } }
             (self.eq, self.eq2) = (None, None);
             // 毛玻璃开关需要重建窗口，设置面板也一起重开
@@ -2633,22 +2643,28 @@ impl App {
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); if self.look_under() { self.arrange(); } self.each(|a| a.check_reserve()); }
-            Ev::Timer(T_TRIM) => {
-                // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
-                self.untimer(T_TRIM);
-                // 归还时要停顿二十来毫秒，之后还得重新读回来：画面正动着就再等等
-                if sys::moved_ago() < 1500 { return self.timer(T_TRIM, 2000); }
-                // 面板、设置窗口还开着就等它关了再说，否则刚还回去马上又要用
-                if self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()) { return self.timer(T_TRIM, 5000); }
+            Ev::Timer(id @ (T_TRIM | T_SWITCH_GPU)) => {
+                self.untimer(id);
+                // 已经又用过切换器，等新缓存到期。设备由所有屏幕共用，绘制和切换期间不清理。
+                if id == T_SWITCH_GPU && self.switcher_cache.is_some() { return; }
+                if sys::moved_ago() < 1500 || self.switcher.pending_show { return self.timer(id, 2000); }
+                if self.pop.is_some() || self.sub.is_some() || self.prefs.is_some()
+                    || self.rest.iter().any(|v| v.pop.is_some() || v.sub.is_some()) {
+                    return self.timer(id, 5000);
+                }
                 self.g.relax();
-                trim();
+                // 只有常规清理才压缩堆和工作集，避免窗口缓存过期时再次换出页面。
+                if id == T_TRIM {
+                    self.untimer(T_SWITCH_GPU);
+                    trim();
+                }
             }
             Ev::Timer(T_SLIM) => {
                 // 画面正动着就再等等
                 if sys::moved_ago() < 1500 { return self.timer(T_SLIM, 2000); }
                 if self.g.slim() { self.timer(T_SLIM, SLIM_MS); } else { self.untimer(T_SLIM); }
             }
-            Ev::Timer(T_SWITCH_OLD) => { self.untimer(T_SWITCH_OLD); self.switcher_cache = None; }
+            Ev::Timer(T_SWITCH_OLD) => self.release_switcher_cache(),
             Ev::Timer(T_STATUS) => {
                 self.untimer(T_STATUS);
                 self.status_due = false;
@@ -2842,7 +2858,7 @@ impl App {
         let (s, k) = (i.rect, i.scale);
         self.switcher_cancel_any(0);
         self.each(|a| a.close_pop());
-        self.switcher_cache = None;
+        self.release_switcher_cache();
         self.toast = None;
         let stale = self.stale(&all);
         if k != self.scale {

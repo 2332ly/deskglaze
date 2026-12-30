@@ -56,8 +56,66 @@ fn histogram() -> BTreeMap<String, usize> {
     counts
 }
 
+/// Optional diagnostics on our test process only. No memory contents or addresses are logged.
+pub(crate) fn memory(stage: &str) {
+    if std::env::var_os("DG_SWITCHER_MEMORY").is_none() {
+        return;
+    }
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut m as *mut _ as _,
+            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .unwrap();
+        // Resolve HeapSummary only on systems where it exists. Inspect the stable default heap only.
+        let mut heap = HEAP_SUMMARY {
+            cb: size_of::<HEAP_SUMMARY>() as u32,
+            ..Default::default()
+        };
+        let kernel = GetModuleHandleW(w!("kernel32.dll")).unwrap();
+        if let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(kernel, windows::core::s!("HeapSummary")) {
+            let summary: unsafe extern "system" fn(HANDLE, u32, *mut HEAP_SUMMARY) -> windows_core::BOOL =
+                std::mem::transmute(proc);
+            let _ = summary(GetProcessHeap().unwrap(), 0, &mut heap);
+        }
+        let (mut private, mut mapped, mut image, mut regions) = (0, 0, 0, 0);
+        let mut large = Vec::with_capacity(64);
+        let mut cur = 0usize;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        while VirtualQuery(Some(cur as _), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+            if info.State == MEM_COMMIT {
+                let kb = info.RegionSize / 1024;
+                match info.Type {
+                    MEM_PRIVATE => {
+                        private += kb;
+                        regions += 1;
+                        if kb >= 512 {
+                            large.push(kb);
+                        }
+                    }
+                    MEM_IMAGE => image += kb,
+                    MEM_MAPPED => mapped += kb,
+                    _ => {}
+                }
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+        large.sort_unstable();
+        println!("MEM {stage} private={} vm_private={private} mapped={mapped} image={image} regions={regions} heap_used={} heap_commit={} large={large:?}",
+            m.PrivateUsage/1024,heap.cbAllocated/1024,heap.cbCommitted/1024);
+    }
+}
+
 pub(crate) fn snapshot(stage: &str, g: Option<&Gfx>) {
     std::thread::sleep(std::time::Duration::from_millis(150));
+    memory(stage);
     let gpu = g.and_then(Gfx::test_gpu_bytes).map(|(l, n)| (l + n) / 1024);
     unsafe {
         let mut m = PROCESS_MEMORY_COUNTERS_EX::default();

@@ -105,7 +105,7 @@ fn switcher_fixture_process() {
 unsafe extern "system" fn control(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_ALTTAB
         || m == WM_HOTKEY
-        || (m == WM_TIMER && matches!(w.0, T_SWITCH | T_SWITCH_SHOW | T_SWITCH_OLD | T_TRIM | T_SLIM))
+        || (m == WM_TIMER && matches!(w.0, T_SWITCH | T_SWITCH_SHOW | T_SWITCH_OLD | T_SWITCH_GPU | T_TRIM | T_SLIM))
     {
         return crate::ctl_proc(h, m, w, l);
     }
@@ -301,6 +301,9 @@ impl Desktop {
 }
 
 fn sample(start: Instant, n: usize, stage: &str) {
+    if !matches!(stage, "visible" | "active") {
+        crate::gfx::switcher_handles::memory(stage);
+    }
     unsafe {
         let p = GetCurrentProcess();
         let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -514,12 +517,16 @@ fn switcher_keyboard_soak() {
     let mut errors = 0;
     let mut next = 10;
     let mut pause = 1;
+    let detail = std::env::var_os("DG_SWITCHER_MEMORY").is_some();
     sample(start, 0, "before");
     while start.elapsed().as_secs() < seconds || n % 10 != 0 {
         if !cycle(&mut d, &mut order, n, start) {
             errors += 1;
         }
         n += 1;
+        if detail && matches!(n, 3 | 4 | 5 | 9 | 10) {
+            sample(start, n, MODES[n - 1]);
+        }
         if start.elapsed().as_secs() >= next {
             sample(start, n, "active");
             next += 10;
@@ -544,8 +551,20 @@ fn switcher_keyboard_soak() {
         a.cfg.alt_tab = false;
         a.sync_alt_tab_hotkeys();
     });
-    pump(13000);
+    if detail {
+        pump(5500);
+        sample(start, n, "after-5s");
+        pump(5000);
+        sample(start, n, "after-10s");
+        pump(2500);
+    } else {
+        pump(13000);
+    }
     sample(start, n, "released");
     assert!(app(|a| a.switcher_cache.is_none()));
     assert_eq!(errors, 0);
+    if detail {
+        drop(d);
+        crate::gfx::switcher_handles::memory("app-dropped");
+    }
 }

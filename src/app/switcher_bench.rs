@@ -358,7 +358,7 @@ fn switcher_handles() {
             snapshot("first", Some(&a.g));
         }
         match case.as_str() {
-            "arrows" | "warm" | "layered-first" | "layered" | "idle" => {
+            "arrows" | "warm" | "layered-first" | "layered" | "idle" | "timers" | "timers-control" => {
                 a.switcher_key(0x27);
                 assert_eq!(a.switcher.sel, 2);
             }
@@ -377,6 +377,61 @@ fn switcher_handles() {
     let stopped = Instant::now();
     let wait_until = |seconds| std::thread::sleep(Duration::from_secs(seconds).saturating_sub(stopped.elapsed()));
     snapshot("repeat", Some(&a.g));
+    if case == "timers" || case == "timers-control" {
+        // close() uses stash_switcher (real expiry timer) but skips the generic panel-close timer.
+        a.timer(T_TRIM, 5000);
+        let mut seen = vec![];
+        while stopped.elapsed() < Duration::from_millis(13500) {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let id = msg.wParam.0;
+                    if msg.hwnd == a.ctl && msg.message == WM_TIMER && matches!(id, T_TRIM | T_SWITCH_OLD | T_SWITCH_GPU) {
+                        let t = Instant::now();
+                        if case == "timers-control" && id == T_SWITCH_OLD {
+                            // Original expiry handler for paired comparisons in the same binary.
+                            a.untimer(T_SWITCH_OLD);
+                            a.switcher_cache = None;
+                        } else {
+                            a.handle(Ev::Timer(id));
+                        }
+                        println!(
+                            "TIMER {id} at={} us={}",
+                            stopped.elapsed().as_millis(),
+                            t.elapsed().as_micros()
+                        );
+                        seen.push(id);
+                        snapshot(
+                            match id {
+                                T_TRIM => "trim-cached",
+                                T_SWITCH_OLD => "expired",
+                                _ => "post-trim",
+                            },
+                            Some(&a.g),
+                        );
+                    } else {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                MsgWaitForMultipleObjects(None, false, 20, QS_ALLINPUT);
+            }
+        }
+        assert!(a.switcher_cache.is_none());
+        let mut want = vec![T_TRIM, T_SWITCH_OLD];
+        if case == "timers" {
+            want.push(T_SWITCH_GPU);
+        }
+        assert_eq!(seen, want);
+        snapshot("idle", Some(&a.g));
+        let t = Instant::now();
+        open(&mut a);
+        println!("REOPEN us={}", t.elapsed().as_micros());
+        frame(&a, "reopen");
+        a.switcher_key(0x27);
+        assert_eq!(a.switcher.sel, 2);
+        frame(&a, "reopen-right");
+        close(&mut a);
+    }
     // Isolate the normal small-panel order without a foreground window or timer dispatch.
     if case == "idle" {
         wait_until(5);
@@ -416,6 +471,57 @@ fn switcher_handles() {
         }
     }
     snapshot("app-dropped", None);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and hardware GPU, uses real timers on a hidden window"]
+fn switcher_cleanup_timers() {
+    let (mut a, controls) = init_bench();
+    let ctl = a.ctl;
+    let scheduled = |id| unsafe { KillTimer(Some(ctl), id).is_ok() };
+    let make = |a: &App, direct| {
+        let s = if direct {
+            a.switcher_surface().unwrap()
+        } else {
+            Surface::new(&a.g, crate::SURF_CLASS, true, a.scale).unwrap()
+        };
+        assert_eq!(s.direct(), direct);
+        Popup::new(Kind::Switcher, s, At::Center)
+    };
+
+    // No cache or a layered fallback must not cause a second graphics trim.
+    a.handle(Ev::Timer(T_SWITCH_OLD));
+    assert!(!scheduled(T_SWITCH_GPU));
+    a.stash_switcher(make(&a, false));
+    assert!(a.switcher_cache.is_some());
+    a.handle(Ev::Timer(T_SWITCH_OLD));
+    assert!(a.switcher_cache.is_none() && !scheduled(T_SWITCH_GPU));
+
+    a.stash_switcher(make(&a, true));
+    a.handle(Ev::Timer(T_SWITCH_OLD));
+    assert!(a.switcher_cache.is_none() && scheduled(T_SWITCH_GPU));
+    a.switcher.pending_show = true;
+    a.handle(Ev::Timer(T_SWITCH_GPU));
+    assert!(scheduled(T_SWITCH_GPU));
+    a.switcher.pending_show = false;
+    a.pop = Some(make(&a, true));
+    a.handle(Ev::Timer(T_SWITCH_GPU));
+    assert!(scheduled(T_SWITCH_GPU));
+
+    // Reopening and closing supersedes an old request. The new expiry must still run.
+    let p = a.pop.take().unwrap();
+    a.stash_switcher(p);
+    a.handle(Ev::Timer(T_SWITCH_GPU));
+    assert!(a.switcher_cache.is_some() && !scheduled(T_SWITCH_GPU));
+    a.handle(Ev::Timer(T_SWITCH_OLD));
+    a.handle(Ev::Timer(T_TRIM));
+    assert!(!scheduled(T_SWITCH_GPU) && !scheduled(T_TRIM));
+    drop(a);
+    unsafe {
+        for h in controls {
+            let _ = DestroyWindow(h);
+        }
+    }
 }
 
 /// Real compositor check, only samples the center of the two test tiles.
