@@ -744,6 +744,7 @@ pub struct App {
     at_corner: (u8, u8),
     pub plugins: crate::plugin::Host,
     hot: usize,
+    clips_hotkey_enabled: bool,
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
     /// 这次打开的应用面板用哪种样式，None 是设置里选的；快捷键「:apps:样式」用。next 是即将打开的那次
@@ -1222,7 +1223,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             prefs_motion: None,
-            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, clips_hotkey_enabled: false, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, haul: None, offer: Default::default(), layers: vec![], layer_watch: Default::default(), start_at: Instant::now(),
@@ -1318,9 +1319,11 @@ impl App {
         for i in 1..=self.hot { unsafe { let _ = UnregisterHotKey(Some(self.ctl), i as i32); } }
         self.hot_bad.clear();
         self.hot = self.cfg.hotkeys.len();
+        self.clips_hotkey_enabled = self.isle_clips_available();
         let mut win = false;
         let mut doubles: Vec<(u8, usize, bool, u64)> = vec![];
         for (i, h) in self.cfg.hotkeys.iter().enumerate() {
+            if h.target == crate::island::CLIPS_KEY && !self.clips_hotkey_enabled { continue; }
             if let Some(m) = crate::winkey::parse_double(&h.keys) {
                 if doubles.iter().any(|d| d.0 == m) {
                     log(&format!("快捷键冲突: {}", h.keys));
@@ -1347,6 +1350,7 @@ impl App {
         let mut numbers = if self.cfg.dock_numbers && !shot { 0x3ff } else { 0 };
         // 显式绑定的 Win+数字始终优先。
         for h in &self.cfg.hotkeys {
+            if h.target == crate::island::CLIPS_KEY && !self.clips_hotkey_enabled { continue; }
             if let Some((m, vk)) = sys::parse_hotkey(&h.keys) {
                 if m == MOD_WIN.0 {
                     if let Some(k) = crate::winkey::number_slot(vk) { numbers &= !(1 << k); }
@@ -1409,6 +1413,7 @@ impl App {
             }
             return;
         }
+        if h.target == crate::island::CLIPS_KEY { return self.home(|a| a.toggle_isle_clips()); }
         self.command(&h.target, &h.args);
     }
     /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
@@ -1491,6 +1496,7 @@ impl App {
         self.plug_tick();
         self.session_watch();
         self.island_sync();
+        if self.clips_hotkey_enabled != self.isle_clips_available() && !self.cfg.hotkey_of(crate::island::CLIPS_KEY).is_empty() { self.hotkeys(); }
         self.anim();
         self.layer_sync();
     }

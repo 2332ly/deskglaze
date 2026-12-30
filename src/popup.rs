@@ -814,6 +814,11 @@ impl App {
     pub fn dock_menu(&self, i: usize) -> Vec<Mi> {
         let it = &self.dock.items[i];
         let mut m = self.item_menu(it);
+        if it.k == K::Plug {
+            if !m.is_empty() { m.push(sep()); }
+            m.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
+            if self.cfg.image(&it.key).is_some() { m.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
+        }
         if self.cfg.dock_on() && it.pinned && matches!(it.k, K::App | K::Group) &&
             self.dock.items.get(i + 1).is_some_and(|n| n.pinned && matches!(n.k, K::App | K::Group)) {
             m.extend([sep(), mi(t!("menu.divider.add"), Act::Divider(it.key.clone()))]);
@@ -3567,7 +3572,8 @@ impl App {
                     (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
                     (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
                 );
-                let more: &[(&str, &str)] = if target.starts_with(":apps:") { &[("win", "win"), ("ctrl+`", "ctrl+`")] } else { &[] };
+                let more: &[(&str, &str)] = if target.starts_with(":apps:") { &[("win", "win"), ("ctrl+`", "ctrl+`")] }
+                    else if target == crate::island::CLIPS_KEY { &[("Ctrl+Shift+V", "ctrl+shift+v"), ("Ctrl+Alt+V", "ctrl+alt+v")] } else { &[] };
                 let mut v: Vec<Mi> = crate::settings::PLUG_KEYS.iter().chain(more).map(|(label, key)| mi(&crate::settings::hotkey_label(label), Act::HotkeySet(target.clone(), (*key).into())).check(cur.eq_ignore_ascii_case(key))).collect();
                 if !cur.is_empty() && !crate::settings::PLUG_KEYS.iter().chain(more).any(|(_, k)| cur.eq_ignore_ascii_case(k)) {
                     v.push(sep());
@@ -3578,11 +3584,17 @@ impl App {
             Act::PlugFieldDrop(k) => {
                 if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { return; }
                 let Some(page) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
-                if !self.plugin_text_visible(&page, k) {
-                    self.sanitize_prefs_plugin_edit();
-                    return self.draw_pop();
-                }
-                let Some(opts) = self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.field_opts.get(k)).cloned().filter(|v| !v.is_empty()) else { return };
+                let Some(x) = self.plugins.list.iter().find(|x| x.id == page) else { return };
+                let field = x.fields.iter().find(|f| f.key == *k && x.field_shown(f, |pk| self.cfg.val(&page, pk)));
+                let opts = match field.map(|f| &f.ctl) {
+                    Some(crate::plugin::Ctl::Choice(c)) => c.clone(),
+                    Some(crate::plugin::Ctl::Text) if self.plugin_text_visible(&page, k) => x.field_opts.get(k).cloned().unwrap_or_default(),
+                    _ => {
+                        self.sanitize_prefs_plugin_edit();
+                        return self.draw_pop();
+                    }
+                };
+                if opts.is_empty() { return; }
                 let cur = self.prefs_mut().and_then(|p| p.draft.clone().filter(|_| p.focus.as_deref() == Some(k.as_str())))
                     .or_else(|| self.cfg.val(&page, k).map(str::to_string))
                     .or_else(|| self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.fields.iter().find(|f| f.key == *k)).map(|f| f.def.clone()))

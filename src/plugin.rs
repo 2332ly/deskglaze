@@ -226,7 +226,7 @@ pub(crate) fn field(s: &str) -> Option<Field> {
             (Ctl::Slider { lo, hi, step, unit: v.get(4..).unwrap_or(&[]).join(" ") }, format!("{}", def.clamp(lo, hi)))
         }
         "choice" => {
-            let v: Vec<(String, String)> = a.split(';').map(|c| { let (n, v) = c.split_once(':').unwrap_or((c, c)); (n.trim().into(), v.trim().into()) }).filter(|c: &(String, String)| !c.0.is_empty()).take(8).collect();
+            let v: Vec<(String, String)> = a.split(';').map(|c| { let (n, v) = c.split_once(':').unwrap_or((c, c)); (n.trim().into(), v.trim().into()) }).filter(|c: &(String, String)| !c.0.is_empty()).take(9).collect();
             let d = v.first()?.1.clone();
             (Ctl::Choice(v), d)
         }
@@ -428,6 +428,8 @@ pub struct Plugin {
     /// 顶栏上把两个空格隔开的两段叠成两行小字
     pub stack: bool,
     pub cover: bool,
+    pub cover_wheel: bool,
+    pub cover_player: bool,
     online: bool,
     pub run: String,
     /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
@@ -630,6 +632,8 @@ impl Plugin {
                 "anim" => p.anim = v == "bars" || v == "1",
                 "stack" => p.stack = v == "1",
                 "cover" => p.cover = v == "1",
+                "cover_wheel" => p.cover_wheel = v == "1",
+                "cover_player" => p.cover_player = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
@@ -661,7 +665,7 @@ impl Plugin {
         // 读完权限再限制脚本回写，所有语言的声明都要看。默认值和主人在设置里填的值照常展开。
         let run = p.may("run");
         for (_, v) in lines().filter(|(k, _)| match k.split('.').next() {
-            Some("permissions" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "anim" | "place" | "text") => true,
+            Some("permissions" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "cover_wheel" | "cover_player" | "anim" | "place" | "text") => true,
             Some("menu" | "ui") => !run,
             _ => false,
         }) {
@@ -2034,6 +2038,18 @@ mod tests {
         assert_eq!(h.isle_line(), [ISLE_MUSIC, "a", "b"]);
         h.sets = vec![(ISLE_PREFS.into(), ISLE_ORDER.into(), "b,没有,:music,b".into())];
         assert_eq!(h.isle_line(), ["b", ISLE_MUSIC, "a"]);
+    }
+    #[test]
+    fn dock_cover_actions_are_opt_in() {
+        let src = "place=dock\ncover=1\ncover_wheel={@wheel}\ncover_player={@player}\nset=wheel | 切歌 | switch 0\nset=player | 播放器 | switch 1";
+        let parse = |s:&str, values:&[_]| Plugin::parse("album", PathBuf::new(), s.into(), values);
+        let old = parse("place=dock\ncover=1", &[]);
+        assert!(!old.cover_wheel && !old.cover_player);
+        let p = parse(src, &[]);
+        assert!(p.cover && p.cover_player && !p.cover_wheel);
+        let changed = parse(src, &[("album".into(), "wheel".into(), "1".into()), ("album".into(), "player".into(), "0".into())]);
+        assert!(changed.cover_wheel && !changed.cover_player);
+        assert!(changed.fields.iter().all(|f| !f.writable));
     }
     #[test]
     fn manifest() {

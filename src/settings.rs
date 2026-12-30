@@ -138,6 +138,8 @@ pub fn hotkey_label(k: &str) -> String {
         "win" => tr("set.hotkey.win").into(),
         "ctrl+`" => "Ctrl+`".into(),
         "double+win" => "Double Win".into(),
+        "ctrl+shift+v" => "Ctrl+Shift+V".into(),
+        "ctrl+alt+v" => "Ctrl+Alt+V".into(),
         _ => k.into(),
     }
 }
@@ -694,16 +696,19 @@ impl Rows<'_> {
     /// 选项很多时用下拉菜单选择
     fn dropdown(&mut self, t: &str, k: &'static str, opts: &'static [&'static str]) {
         let Some(v) = self.o.pick(k).map(|p| *p.0 as usize) else { return };
-        self.row();
-        let (g, n) = (self.g, opts.len());
-        self.label(t);
+        self.choice_row(t, tr(opts[v.min(opts.len() - 1)]), v != 0, Act::Drop(k, opts));
         self.more(&opts.iter().map(|s| tr(s)).collect::<Vec<_>>().join(" "));
+    }
+    fn choice_row(&mut self, t: &str, value: &str, active: bool, action: Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
         let b = R::new(self.e() - 170.0, self.y + 6.0, 170.0, 26.0);
         g.fill(b, 13.0, g.track());
         if self.over(b) { g.fill(b, 13.0, g.hover()); }
-        g.text(tr(opts[v.min(n - 1)]), R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, v != 0, Al::L, g.fg());
+        g.text(value, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, active, Al::L, g.fg());
         g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
-        self.hit(b, Act::Drop(k, opts));
+        self.hit(b, action);
         self.y += 38.0;
     }
     /// 颜色圆点；None 是「自动」
@@ -1596,6 +1601,14 @@ impl App {
         for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
             r.icon(&it.name, &it.key, self.icon_own(it), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
         }
+        for it in self.dock.items.iter().filter(|i| i.k == crate::dock::K::Plug) {
+            let Some(p) = self.plugins.list.iter().find(|p| p.id == it.target) else { continue };
+            let file = self.cfg.image(&it.key);
+            r.icon(&it.name, &it.key, file.is_some(), |g, q| {
+                let custom = file.and_then(|f| self.icons.custom_px(f, 96));
+                crate::dock::widget(g, q, p, None, custom.as_ref());
+            });
+        }
         r.note(t!("set.icons.note"));
     }
 
@@ -2466,16 +2479,7 @@ impl App {
     fn hotkey_row(&self, r: &mut Rows, t: &str, target: &str) {
         let cur = self.cfg.hotkey_of(target);
         let text = hotkey_label(cur);
-        r.row();
-        let g = r.g;
-        r.label(t);
-        let b = R::new(r.e() - 170.0, r.y + 6.0, 170.0, 26.0);
-        g.fill(b, 13.0, g.track());
-        if r.over(b) { g.fill(b, 13.0, g.hover()); }
-        g.text(&text, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, !cur.is_empty(), Al::L, g.fg());
-        g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
-        r.hit(b, Act::HotkeyDrop(target.into()));
-        r.y += 38.0;
+        r.choice_row(t, &text, !cur.is_empty(), Act::HotkeyDrop(target.into()));
         if !cur.is_empty() && self.hot_bad.iter().any(|k| k.eq_ignore_ascii_case(cur)) {
             r.note(&t!("set.hotkey.bad", cur));
         }
@@ -2615,6 +2619,8 @@ impl App {
         r.head(t!("set.hotkeys"));
         // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
+        self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
+        if !self.isle_clips_available() { r.note(t!("set.hotkey.clips.need")); }
         r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
@@ -2628,7 +2634,7 @@ impl App {
         for (i, v) in crate::launcher::VIEWS.iter().enumerate() { self.hotkey_row(r, tr(v), &format!(":apps:{i}")); }
         r.note(t!("set.hotkey.views.note"));
         let views = |t: &str| t.strip_prefix(":apps:").and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| i < crate::launcher::VIEWS.len());
-        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && !views(&h.target) && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
+        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && h.target != crate::island::CLIPS_KEY && !views(&h.target) && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
         if !others.is_empty() {
             r.head(t!("set.hotkey.custom"));
             for h in others {
@@ -3142,6 +3148,11 @@ impl App {
                     let position = (n as f64 - *lo as f64) / (*hi as f64 - *lo as f64);
                     r.slide_at(&f.name, position as f32, &format!("{n} {unit}"), Act::PlugSlide(k));
                 }
+                Ctl::Choice(c) if c.len() > 8 => {
+                    let label = c.iter().find(|x| x.1 == v).map_or(v, |x| x.0.as_str());
+                    r.choice_row(&f.name, label, v != f.def, Act::PlugFieldDrop(k));
+                    r.more(&c.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" "));
+                }
                 Ctl::Choice(c) => { r.seg(&f.name, r.l(), &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())); }
                 Ctl::Color => {
                     let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
@@ -3217,6 +3228,7 @@ impl App {
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
+            if active { self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY); }
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
