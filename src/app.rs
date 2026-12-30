@@ -101,6 +101,8 @@ const SLIM_MS: u32 = 30_000;
 pub const T_SWITCH_OLD: usize = 96;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
+// 旧版管理员助手仍在 Win 松开前发送 TAP。
+const HOT_WIN_LEGACY: usize = 0x4003;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -1128,6 +1130,7 @@ impl App {
     }
 
     fn hotkeys(&mut self) {
+        unsafe { let _ = UnregisterHotKey(Some(self.ctl), HOT_WIN_LEGACY as i32); }
         for i in 1..=self.hot { unsafe { let _ = UnregisterHotKey(Some(self.ctl), i as i32); } }
         self.hot_bad.clear();
         self.hot = self.cfg.hotkeys.len();
@@ -1158,6 +1161,9 @@ impl App {
         let shot = cfg!(feature = "shot");
         if shot { doubles.clear(); }
         crate::winkey::configure(win && !shot, self.ctl.0 as isize, &doubles, false);
+        if win && !shot {
+            unsafe { let _ = RegisterHotKey(Some(self.ctl), HOT_WIN_LEGACY as i32, MOD_WIN | MOD_NOREPEAT, crate::winkey::TAP.0 as u32); }
+        }
         admin::keys(win);
         self.sync_alt_tab_hotkeys();
     }
@@ -1189,7 +1195,17 @@ impl App {
             }
             return;
         }
-        let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
+        let binding = if i == HOT_WIN_LEGACY {
+            self.cfg.hotkeys.iter().find(|h| h.keys.trim().eq_ignore_ascii_case("win"))
+        } else { i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)) };
+        let Some(h) = binding.cloned() else { return };
+        // A hotkey targets the open panel even if the mouse has moved to
+        // another monitor or the Dock icon has moved since opening it.
+        if h.target == ":apps" && h.keys.trim().eq_ignore_ascii_case("win") && self.on_pop(|a| {
+            if !matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { return false; }
+            a.close_pop();
+            true
+        }) { return; }
         if let Some((id,key))=h.target.strip_prefix(":command:").and_then(|t|t.split_once(':')) {
             if self.plugins.list.iter().any(|p|p.on && p.id==id && p.ext.commands().any(|x|x.0==key)) {
                 self.plugins.act(self.ctl,id,key,"");
@@ -3191,9 +3207,21 @@ impl App {
         if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.cfg.genie_close || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h))).is_err() { tasks::close(h); }
     }
     pub fn win_show(&mut self, h: isize) {
-        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.cfg.genie_min && self.genie_ok() {
-            unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
-            if fx::send(fx::Cmd::Restore(h, self.spot_here(h))).is_ok() { return; }
+        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() {
+            // Explorer may still be applying a display/DPI change. Verify the
+            // target monitor's reservation before Windows calculates maximized bounds.
+            let mon = crate::view::mon_of(h);
+            let v = self.view_on(mon);
+            self.at_view(v, |a| {
+                if a.mon == mon && a.cfg.bar_on() && !a.cfg.low() && !a.cfg.bar_autohide {
+                    a.check_reserve();
+                    tasks::watch_restore(h, mon, a.edges()[1]);
+                }
+            });
+            if self.cfg.genie_min && self.genie_ok() {
+                unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+                if fx::send(fx::Cmd::Restore(h, self.spot_here(h))).is_ok() { return; }
+            }
         }
         tasks::activate(h);
     }

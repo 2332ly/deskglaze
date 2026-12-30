@@ -26,6 +26,7 @@ mod fade;
 mod feedback;
 mod end;
 mod input;
+mod ime_menu;
 mod fan;
 mod flyout;
 mod fx;
@@ -63,6 +64,7 @@ mod seam;
 mod shape;
 mod seek;
 mod popup;
+mod preview;
 mod qrc;
 mod settings;
 #[cfg(feature = "shot")]

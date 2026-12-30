@@ -489,6 +489,14 @@ pub fn media_cmd(c: u8) {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
 
+impl Tip {
+    // Windows 简体中文的默认键盘配置。五笔等其他方案可共用同一服务。
+    pub fn ms_pinyin(self) -> bool {
+        self.clsid == GUID::from_u128(0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e)
+            && self.profile == GUID::from_u128(0xfa550b04_5ad7_411f_a5ac_ca038ec515d7)
+    }
+}
+
 fn active_tip() -> Option<Tip> {
     unsafe {
         let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -499,20 +507,39 @@ fn active_tip() -> Option<Tip> {
     }
 }
 
-fn ime_button(items: &ITfLangBarItemMgr, tip: Tip) -> Option<ITfLangBarItemButton> {
-    use windows::Win32::UI::TextServices::{GUID_LBI_INPUTMODE, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON};
+fn ime_button(items: &ITfLangBarItemMgr, tip: Tip) -> Option<(ITfLangBarItemButton, u32)> {
+    use windows::Win32::UI::TextServices::{GUID_LBI_INPUTMODE, ITfLangBarItem, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_BTN_TOGGLE, TF_LBI_STYLE_SHOWNINTRAY};
     unsafe {
-        let item = items.GetItem(&GUID_LBI_INPUTMODE).ok()?;
-        let mut info = TF_LANGBARITEMINFO::default();
-        item.GetInfo(&mut info).ok()?;
-        if info.clsidService != tip.clsid || info.dwStyle & TF_LBI_STYLE_BTN_BUTTON == 0 { return None; }
-        item.cast().ok()
+        let read = |item: ITfLangBarItem| {
+            let mut info = TF_LANGBARITEMINFO::default();
+            item.GetInfo(&mut info).ok()?;
+            if info.clsidService != tip.clsid { return None; }
+            Some((item.cast::<ITfLangBarItemButton>().ok()?, info.dwStyle))
+        };
+        let mode = items.GetItem(&GUID_LBI_INPUTMODE).ok().and_then(read);
+        if mode.as_ref().is_some_and(|(_, style)| style & (TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) != 0) {
+            return mode;
+        }
+        // Some providers register their tray button under a private GUID.
+        // Match the active service, preferring its menu to an ordinary button.
+        let list = items.EnumItems().ok()?;
+        let mut tray = None;
+        for _ in 0..64 {
+            let (mut item, mut count) = ([None], 0);
+            if list.Next(&mut item, &mut count).is_err() || count == 0 { break; }
+            let Some((button, style)) = item[0].take().and_then(read) else { continue };
+            if style & TF_LBI_STYLE_BTN_MENU != 0 { return Some((button, style)); }
+            if style & TF_LBI_STYLE_SHOWNINTRAY != 0 && style & (TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) != 0 {
+                tray.get_or_insert((button, style));
+            }
+        }
+        tray
     }
 }
 
 /// 部分前台程序不允许跨线程取语言栏（E_FAIL）。用本线程的 TSF 服务时必须核对方案，
 /// 避免按窗口使用不同输入法时打开别的输入法。回调结束后再停用本线程的服务。
-fn with_ime_button(tid: u32, tip: Tip, click: impl FnOnce(&ITfLangBarItemButton) -> Option<()>) -> Option<()> {
+fn with_ime_button(tid: u32, tip: Tip, mut click: impl FnMut(&ITfLangBarItemButton, u32) -> Option<()>) -> Option<()> {
     use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, CLSID_TF_ThreadMgr, ITfThreadMgr};
     unsafe {
         let remote = (|| {
@@ -521,13 +548,16 @@ fn with_ime_button(tid: u32, tip: Tip, click: impl FnOnce(&ITfLangBarItemButton)
             mgr.GetThreadLangBarItemMgr(tid, &mut items, &mut actual).ok()?;
             ime_button(&items?, tip)
         })();
-        if let Some(button) = remote { return click(&button); }
+        if let Some((button, style)) = remote {
+            if click(&button, style).is_some() { return Some(()); }
+        }
         let tm: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
         tm.Activate().ok()?;
         let result = (|| {
             if active_tip()? != tip { return None; }
             let items = tm.cast::<ITfLangBarItemMgr>().ok()?;
-            click(&ime_button(&items, tip)?)
+            let (button, style) = ime_button(&items, tip)?;
+            click(&button, style)
         })();
         let _ = tm.Deactivate();
         result
@@ -536,7 +566,7 @@ fn with_ime_button(tid: u32, tip: Tip, click: impl FnOnce(&ITfLangBarItemButton)
 
 /// 第三方输入法可能同步弹出菜单，避免阻塞界面。
 pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: RECT) {
-    use windows::Win32::UI::TextServices::TF_LBI_CLK_RIGHT;
+    use windows::Win32::UI::TextServices::{TF_LBI_CLK_RIGHT, TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_TOGGLE};
     let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
     let Some(tip) = tip.filter(|t| t.clsid != GUID::zeroed()) else { return fallback() };
     if std::thread::Builder::new().spawn(move || unsafe {
@@ -546,7 +576,12 @@ pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: REC
         if tid == 0 || CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
         const WETYPE: GUID = GUID::from_u128(0x86598fb9_66a2_463e_b9c2_aeb906d477ad);
         let mut place_menu = false;
-        let shown = with_ime_button(tid, tip, |button| {
+        let shown = with_ime_button(tid, tip, |button, style| {
+            // WeType owns its own popup. For menu providers such as Weasel,
+            // OnClick can return S_OK without a focused TSF context or any UI.
+            if style & TF_LBI_STYLE_BTN_MENU != 0 && tip.clsid != WETYPE
+                && crate::ime_menu::show(button, pt).is_some() { return Some(()); }
+            if style & (TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_TOGGLE) == 0 { return None; }
             place_menu = tip.clsid == WETYPE && crate::flyout::wetype_menu().is_none();
             button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
         });
@@ -718,7 +753,7 @@ pub fn ime(fg: HWND) -> String {
 
 /// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键；单独的「win」见 winkey.rs
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
-    if s.trim().eq_ignore_ascii_case("win") { return Some((MOD_WIN.0, crate::winkey::TAP.0 as u32)); }
+    if s.trim().eq_ignore_ascii_case("win") { return Some((0, crate::winkey::TAP.0 as u32)); }
     let (mut m, mut k) = (0, None);
     for p in s.to_lowercase().split('+').map(str::trim) {
         match p {
@@ -849,13 +884,21 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
         assert_eq!(parse_hotkey("alt+space"), Some((1, 0x20)));
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
-        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
+        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((0, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
     }
 }
 
 #[cfg(test)]
 mod tip_tests {
+    #[test]
+    fn only_pinyin_hides_the_provider_icon_by_default() {
+        let t = Tip { lang: 0x804, clsid: GUID::from_u128(0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e),
+            profile: GUID::from_u128(0xfa550b04_5ad7_411f_a5ac_ca038ec515d7), hkl: 0 };
+        assert!(t.ms_pinyin());
+        assert!(!Tip { profile: GUID::zeroed(), ..t }.ms_pinyin());
+        assert!(!Tip { clsid: GUID::zeroed(), ..t }.ms_pinyin());
+    }
     use super::*;
     #[test]
     #[ignore = "需要当前桌面已启用支持模式按钮的 TSF 输入法，只查询按钮，不触发点击"]
@@ -864,7 +907,7 @@ mod tip_tests {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
             let tip = active_tip().expect("active input profile");
             let tid = GetWindowThreadProcessId(focus_of(GetForegroundWindow()), None);
-            let found = with_ime_button(tid, tip, |_| Some(()));
+            let found = with_ime_button(tid, tip, |_, _| Some(()));
             CoUninitialize();
             assert!(found.is_some(), "no matching mode button for {tip:?}");
         }
