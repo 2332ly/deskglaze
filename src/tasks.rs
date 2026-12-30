@@ -56,7 +56,18 @@ pub fn host(exe: &str) -> Option<&'static str> {
 /// 从参数（不含 exe 本身）认出是哪个程序；直接打开解释器的返回 None
 pub fn prog(exe: &str, args: &[String]) -> Option<Prog> {
     let h = host(exe)?;
-    let full = |s: &str| s.as_bytes().get(1..3) == Some(b":\\") || s.as_bytes().get(1..3) == Some(b":/");
+    let Entry { id, absolute_file, safe } = program_entry(h, args)?;
+    let ok = safe && absolute_file && !args.iter().any(|a| a.contains(['|', '"', '\n', '\r']) || a.ends_with('\\'));
+    Some(Prog {
+        key: format!("{h}|{}", id.replace('/', "\\").to_lowercase()),
+        args: if ok { args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ") } else { String::new() },
+    })
+}
+
+struct Entry<'a> { id: &'a str, absolute_file: bool, safe: bool }
+
+// 归组和默认工作目录共用入口判断。入口后面可以有手填参数，但不能自动保存进程的这些参数。
+fn program_entry<'a>(h: &str, args: &'a [String]) -> Option<Entry<'a>> {
     let (mut i, mut safe) = (0, true);
     while let Some(a) = args.get(i) {
         let next = args.get(i + 1);
@@ -75,11 +86,8 @@ pub fn prog(exe: &str, args: &[String]) -> Option<Prog> {
             _ => (a, h == "python"),
         };
         let end = if a == id { i + 1 } else { i + 2 };
-        let ok = safe && file && full(id) && end == args.len() && !args.iter().any(|a| a.contains(['|', '"', '\n', '\r']) || a.ends_with('\\'));
-        return Some(Prog {
-            key: format!("{h}|{}", id.replace('/', "\\").to_lowercase()),
-            args: if ok { args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ") } else { String::new() },
-        });
+        let absolute_file = file && matches!(id.as_bytes().get(1..3), Some(b":\\" | b":/"));
+        return Some(Entry { id, absolute_file, safe: safe && end == args.len() });
     }
     None
 }
@@ -1270,7 +1278,13 @@ pub(crate) fn shell_execute(file: &str, args: &str, dir: &str, verb: &str) -> wi
 fn launch_dir(target: &str, args: &str) -> String {
     // Java / Python 程序常按当前文件夹找资源，用 jar 或脚本所在的，和双击打开时一样
     if !target.contains(":\\") { return String::new(); }
-    let script = host(target).and_then(|_| split_args(args).pop()).filter(|f| f.contains(":\\"));
+    let script = host(target).and_then(|h| {
+        let mut parts = split_args(args);
+        match program_entry(h, &parts) {
+            Some(e) if e.absolute_file => Some(e.id.to_owned()),
+            _ => parts.pop().filter(|f| f.contains(":\\")),
+        }
+    });
     std::path::Path::new(script.as_deref().unwrap_or(target)).parent().and_then(|d| d.to_str()).unwrap_or_default().into()
 }
 
@@ -2025,6 +2039,17 @@ mod tests {
             if com.is_ok() { CoUninitialize(); }
             assert_eq!(first.unwrap(), (exe.into(), format!("{base} --plugin test"), r"C:\Windows".into(), false));
             assert_eq!(second.unwrap(), (exe.into(), base.into(), r"D:\项目".into(), false));
+        }
+    }
+
+    #[test]
+    fn launch_directory_follows_the_script_before_extra_arguments() {
+        for (exe, args, dir) in [
+            (r"C:\Java\javaw.exe", r#"-Xmx2G -jar "D:\My App\app.jar" --profile dev"#, r"D:\My App"),
+            (r"C:\Python\pythonw.exe", r#"-X utf8 "D:\中文 目录\run.py" --input "E:\data\a.csv""#, r"D:\中文 目录"),
+        ] {
+            assert_eq!(launch_dir(exe, args), dir);
+            assert!(prog(exe, &split_args(args)).unwrap().args.is_empty());
         }
     }
 
