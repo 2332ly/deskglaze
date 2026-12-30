@@ -3236,6 +3236,7 @@ impl App {
             if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
             if active { r.note(t!("set.isle.active")); }
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            r.switch(t!("set.isle.fullscreen"), t!("set.isle.fullscreen.sub"), self.cfg.isle_fullscreen, Act::Toggle("isle_fullscreen"));
             r.switch(t!("set.isle.shots"), t!("set.isle.shots.sub"), self.cfg.isle_shots, Act::Toggle("isle_shots"));
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);

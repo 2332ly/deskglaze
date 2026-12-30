@@ -967,6 +967,7 @@ impl App {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
             return;
         }
+        let appearing = !self.dock.surf.shown.get();
         let mut c = self.cfg.o;
         c.icon = self.dock.icon;
         let s = self.scale;
@@ -1301,6 +1302,7 @@ impl App {
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
         self.sync_dock_sensor();
+        if appearing && self.dock.surf.shown.get() { self.raise_view_chrome(&self.dock.surf); }
     }
     /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管
     pub fn dock_badges(&mut self) {

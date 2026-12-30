@@ -23,7 +23,7 @@
 ## Getting started
 
 1. On **Windows 11 or Windows 10 22H2**, download the installer ending in `-setup.exe` for either x64 or ARM64. For a portable copy, extract the entire `-x64.zip` or `-arm64.zip` archive and run `deskglaze.exe`.
-2. The Windows taskbar stays visible on first launch. Quick start preselects **Start when I sign in** and **Allow control of administrator windows**. You can clear either before confirming.
+2. The Windows taskbar stays visible on first launch. Quick start preselects **Start when I sign in**, **Allow control of administrator windows**, and **Show notifications in the Dock style**. You can clear any of them before confirming.
 3. Right-click an empty area of the Dock or top bar to open **DeskGlaze settings**. Press `Ctrl+F` to find an option. To exit, choose **Quit and restore the taskbar** from the same menu.
 
 If the taskbar stays hidden, double-click `恢复系统任务栏.cmd` in the program folder or run `.\deskglaze.exe --restore` there in PowerShell.
