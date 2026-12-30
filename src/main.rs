@@ -183,6 +183,7 @@ pub const NOTE_CLIP_COPIED: usize = 86;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
+pub const WM_WINV: u32 = WM_APP + 22;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -202,6 +203,8 @@ pub enum Ev {
     AltTabStep(isize, u64, bool),
     AltTabUp(u64),
     AltTabCancel(u64),
+    WinVOpen(usize),
+    WinVKey(usize),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -362,6 +365,11 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 winkey::finish_alttab_event();
             }
         }
+        WM_WINV => match wp.0 {
+            winkey::WINV_MSG_OPEN => emit(Ev::WinVOpen(lp.0 as usize)),
+            winkey::WINV_MSG_KEY => emit(Ev::WinVKey(lp.0 as usize)),
+            _ => {}
+        },
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),

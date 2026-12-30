@@ -1174,19 +1174,28 @@ pub fn cancel_pending_paste() {
     PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn copy_text(s: &str) -> bool { copy_text_seq(s).is_some() }
+fn record_self_clip_seq(seq: u32, record_self: bool) {
+    if record_self {
+        LAST_SELF_CLIP_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
-pub fn copy_text_seq(s: &str) -> Option<u32> {
+pub fn copy_text(s: &str) -> bool { copy_text_impl(s, false).is_some() }
+
+/// 仅 Win+V 选条回写需要记录 LAST_SELF_CLIP_SEQ 避免自动粘贴重复入历史；普通复制继续正常入历史
+pub fn copy_text_seq(s: &str) -> Option<u32> { copy_text_impl(s, true) }
+
+fn copy_text_impl(s: &str, record_self: bool) -> Option<u32> {
     cancel_pending_paste();
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), record_self) }
 }
 
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
-    put_clip_seq(kind, data).is_some()
+    put_clip_seq(kind, data, false).is_some()
 }
 
-unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
+unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
     let p = GlobalLock(m) as *mut u8;
@@ -1210,7 +1219,7 @@ unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
     let seq = if ok {
         let s = GetClipboardSequenceNumber();
-        LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+        record_self_clip_seq(s, record_self);
         Some(s)
     } else {
         let _ = GlobalFree(Some(m));
@@ -1272,6 +1281,9 @@ unsafe fn wait_and_paste(target: isize, target_pid: u32, expected_seq: u32, my_g
     let mut waited = 0u32;
     while conflict_mods.into_iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
         if PASTE_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+        if expected_seq != 0 && windows::Win32::System::DataExchange::GetClipboardSequenceNumber() != expected_seq {
+            return;
+        }
         if waited >= 450 {
             notify_copied();
             return;
@@ -1289,11 +1301,18 @@ unsafe fn wait_and_paste(target: isize, target_pid: u32, expected_seq: u32, my_g
         || !IsWindowVisible(fg).as_bool()
         || IsIconic(fg).as_bool()
     {
+        notify_copied();
         return;
     }
     let fg_pid = crate::taskbar::pid_of(fg);
-    if fg_pid != target_pid || fg_pid == std::process::id() { return; }
-    if matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return; }
+    if fg_pid != target_pid || fg_pid == std::process::id() {
+        notify_copied();
+        return;
+    }
+    if matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        notify_copied();
+        return;
+    }
     let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: mark, ..Default::default() } },
@@ -2728,5 +2747,15 @@ mod prog_tests {
         let exe_s = exe.to_string_lossy().into_owned();
         assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
         assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
+    }
+
+    #[test]
+    fn self_clip_seq_recorded_only_for_winv_writeback() {
+        let prev = LAST_SELF_CLIP_SEQ.swap(0, std::sync::atomic::Ordering::SeqCst);
+        record_self_clip_seq(0x1234_5678, false);
+        assert!(!is_self_clip_seq(0x1234_5678));
+        record_self_clip_seq(0x1234_5679, true);
+        assert!(is_self_clip_seq(0x1234_5679));
+        LAST_SELF_CLIP_SEQ.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 }

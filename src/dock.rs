@@ -1529,6 +1529,7 @@ impl App {
     }
 
     pub fn dock_down(&mut self, b: u8, x: i32, y: i32) {
+        self.home(|a| a.close_win_v_clips());
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
         self.untimer(T_HOVER);

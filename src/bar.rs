@@ -911,6 +911,7 @@ impl App {
     }
 
     pub fn bar_down(&mut self, b: u8, x: i32, y: i32, dbl: bool) {
+        self.home(|a| a.close_win_v_clips());
         let hit = self.bar_hit(x, y);
         if b == 0 && !dbl && self.cfg.tray_drag && !self.away() {
             if let Some(Hit::Tray(hw, u)) = hit {
@@ -1010,6 +1011,7 @@ impl App {
     }
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
+        self.home(|a| a.close_win_v_clips());
         let Some(h) = self.bar_hit(x, y) else {
             self.close_pop();
             if btn == 3 {

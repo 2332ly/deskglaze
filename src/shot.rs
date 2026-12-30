@@ -1898,7 +1898,7 @@ pub fn run() {
                         ].map(|s| island::Clip::new(s.into())).into();
                         a.isle_do(island::Do::ClipPin(0));
                         a.cfg.win_v = true;
-                        a.open_island_clips(true);
+                        a.open_win_v_clips_with_target(None);
                     });
                     pump(500);
                 } else {

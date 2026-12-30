@@ -955,6 +955,9 @@ impl App {
         if self.cfg.float_islands { self.bar.dirty = true; }
         self.pop_from.clear();
         self.pop_fx();
+        if !matches!(kind, Kind::Toast(_) | Kind::Preview(_)) {
+            self.home(|a| a.close_win_v_clips());
+        }
         if matches!(kind, Kind::Settings) { return self.open_prefs(); }
         if !matches!(kind, Kind::Toast(_)) { self.close_others(); }
         // 从一个面板直接换到另一个时，沿用前一个记下的
@@ -1139,6 +1142,7 @@ impl App {
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
+        let was_menu = matches!(p.kind, Kind::Menu(_));
         if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.panel_forget(); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
@@ -1169,6 +1173,9 @@ impl App {
             self.sync_dock();
         }
         if !self.bar.cursor_over() { self.bar.mouse = false; }
+        if was_menu {
+            self.home(|a| a.rearm_island_leave());
+        }
         self.bar.dirty = true;
         self.dock.dirty = true;
     }
@@ -2653,9 +2660,9 @@ impl App {
             if self.pop.as_ref().is_some_and(|p| p.surf.direct() && !full && ring(p, x, y)) { return self.close_pop(); }
         }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
-        if h == self.dock.sensor.hwnd.0 as isize { self.wake_dock_from_sensor(x, y); return; }
+        if h == self.dock.sensor.hwnd.0 as isize { self.home(|a| a.close_win_v_clips()); self.wake_dock_from_sensor(x, y); return; }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
-        if h == self.bar.sensor.hwnd.0 as isize { self.wake_bar_from_sensor(); return; }
+        if h == self.bar.sensor.hwnd.0 as isize { self.home(|a| a.close_win_v_clips()); self.wake_bar_from_sensor(); return; }
         if self.is_isle(h) { return self.island_down(b, x, y); }
         let mut tray_start = None;
         let mut item_drag = None;
