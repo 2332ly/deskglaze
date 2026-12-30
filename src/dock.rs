@@ -1303,6 +1303,9 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
+        if now!=was && self.plugins.watching("dock.itemHovered"){
+            if let Some(i)=now{self.plugins.signal("dock.itemHovered",&format!(r#"{{"id":{}}}"#,tag_of(&self.dock.items[i].key)));}
+        }
         let cur_key = now.map(|i| self.dock.items[i].key.as_str());
         let unmuted = self.dock.hover_mute.as_ref().is_some_and(|(key, pt)| {
             let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
@@ -1728,6 +1731,7 @@ impl App {
 
     pub fn dock_click(&mut self, i: usize) {
         let it = self.dock.items[i].clone();
+        if self.plugins.watching("dock.itemClicked"){self.plugins.signal("dock.itemClicked",&format!(r#"{{"id":{}}}"#,tag_of(&it.key)));}
         match it.k {
             K::Apps | K::Plug | K::Tray if self.pressed == it.key => {}
             K::Tray => { let at = self.above(i); self.toggle(Kind::Tray, at); self.pop_from = it.key; }
@@ -1975,6 +1979,7 @@ impl App {
         self.dock.dirty = true;
         let it = i.map(|i| self.dock.items[i].clone());
         match it {
+            Some(it) if it.k==K::Plug && self.plugins.file_drop(&it.target,"dock",&files)=>{},
             Some(it) if it.k == K::Bin || it.target == crate::drop::BIN => tasks::recycle(&files, self.ctl),
             Some(it) if it.k == K::App && !files.iter().all(|f| is_app(f)) && !it.target.starts_with("shell:") => {
                 for f in &files {

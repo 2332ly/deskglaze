@@ -102,6 +102,20 @@ impl IslandProvider {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize,serde::Deserialize)]
+pub struct Usage {
+    #[serde(rename="MiB")]
+    pub heap:f64,
+    pub cpu:Option<f64>,
+    pub network:u64,
+    pub timers:usize,
+    pub tasks:usize,
+    pub queued:usize,
+    pub streams:usize,
+    pub sounds:usize,
+    pub slow:u8,
+    pub micros:u64,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Extensions {
     pub island: Option<Box<IslandProvider>>,
@@ -109,7 +123,10 @@ pub struct Extensions {
     pub commands: Vec<(String,String)>,
     dynamic: Vec<(String,String)>,
     pub isolated: bool,
-    pub stats: String,
+    pub stats: Option<Box<Usage>>,
+    pub muted:bool,
+    pub quiet:bool,
+    pub(super) platform:Option<Box<super::platform::Instance>>,
     budget: Option<(std::time::Instant, usize)>,
     pub dock: Option<String>,
     pub hide_bar:bool,
@@ -172,12 +189,14 @@ impl Extensions {
     }
     pub fn frame(&self) -> Option<&Arc<Frame>> { self.island.as_ref()?.frame.as_ref() }
     pub fn clear_live(&mut self) {
-        self.dynamic.clear(); self.stats.clear();
+        self.platform=None;
+        self.dynamic.clear(); self.stats=None;
         self.clear_frame();
         self.dock_line = None;
         self.dock_sub.clear();
     }
     pub fn keep(&mut self, old: &mut Self) {
+        self.platform=old.platform.take();
         self.dynamic=std::mem::take(&mut old.dynamic); self.stats=std::mem::take(&mut old.stats);
         if let (Some(next), Some(prev)) = (&mut self.island, &mut old.island) {
             next.frame = prev.frame.take();

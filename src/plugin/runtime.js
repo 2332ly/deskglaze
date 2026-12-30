@@ -1,4 +1,4 @@
-(function (n, info) {
+(function (n, info, extend) {
 'use strict';
 const { parse, stringify } = JSON, S = String;
 const i = parse(info), on = new Map(), timers = new Map(), calls = new Map();
@@ -52,7 +52,7 @@ function rpc(method,arg) {
     } catch(e) { clearTimeout(timeout); reject(e); }
   });
 }
-const sendBus = (kind,to,name,data,token)=>rpc("bus",{kind,to,name,data,token});
+const sendBus = (kind,to,name,data,token,version)=>rpc("bus",{kind,to,name,data,token,version});
 async function receiveBus(b) {
   if(b.kind==="event") {
     for(const fn of on.get("bus:"+b.name)??[]) try {fn(b.data,b.from);} catch(e){n.fail(e);}
@@ -60,7 +60,7 @@ async function receiveBus(b) {
     const service=services.get(b.name);
     let result;
     try {
-      if(!service || !service.allow.includes(b.from)) throw Error("service unavailable");
+      if(!service || !service.allow.includes(b.from) || (b.version!=null&&b.version!==service.version)) throw Error("service unavailable");
       result={value:await service.fn(b.data,b.from)};
     } catch(e) {result={error:S(e)};}
     await sendBus("reply",b.from,b.name,result,b.token);
@@ -70,7 +70,7 @@ async function receiveBus(b) {
     task.finish(b.data?.error,b.data?.value);
   }
 }
-function invoke(to,name,data) {
+function invoke(to,name,data,version) {
   return new Promise((ok,no)=>{
     if(pending.size>=16) throw Error("too many calls");
     const token=i.rev+"."+ ++seq;
@@ -80,7 +80,7 @@ function invoke(to,name,data) {
     };
     const t=setTimeout(()=>finish("service timeout"),5000);
     pending.set(token,{to,name,finish});
-    sendBus("call",to,name,data,token).then(n=>{if(!n) finish("service offline");},e=>finish(S(e)));
+    sendBus("call",to,name,data,token,version).then(n=>{if(!n) finish("service offline");},e=>finish(S(e)));
   });
 }
 
@@ -208,9 +208,9 @@ const desk = {
   wallpaper: {color:()=>rpc("wallpaper"),set:file=>native("wallSet",file)},
   notification: {list:()=>rpc("notifications"),show:v=>desk.notify(v)},
   events: {emit:(name,data)=>sendBus("event","*",name,data), on:(name,fn)=>desk.on("bus:"+name,fn)},
-  plugins: { call:invoke, expose(name,allow,fn) {
+  plugins: { call:invoke, expose(name,allow,fn,version=1) {
     if(!Array.isArray(allow) || typeof fn!=="function") throw TypeError("service requires caller ids and function");
-    services.set(name,{allow:[...allow],fn}); return ()=>services.delete(name);
+    const entry={allow:[...allow],fn,version}; services.set(name,entry); return ()=>services.get(name)===entry&&services.delete(name);
   }},
   id: i.id, instance: i.id.split('~')[1] ?? '',
   commands: {
@@ -298,9 +298,19 @@ Object.assign(globalThis, {
   fetch: (url, o = {}) => call(id => {
     const h = [];
     for (const [k, v] of Object.entries(o.headers ?? {})) h.push(S(k), S(v));
-    n.fetch(id, S(url), S(o.method ?? 'GET').toUpperCase(), h, o.body == null ? null : typeof o.body === 'string' ? o.body : stringify(o.body));
-  }).then(r => ({ ok: r.code >= 200 && r.code < 300, status: r.code, text: async () => r.body, json: async () => parse(r.body) })),
+    const args=[id,S(url),S(o.method??'GET').toUpperCase(),h];
+    if (extend && (o.body instanceof ArrayBuffer || ArrayBuffer.isView(o.body))) {
+      const v=toBytes(o.body);
+      n.fetch(...args,null,v.byteLength===v.buffer.byteLength?v.buffer:v.slice().buffer);
+    } else n.fetch(...args,o.body == null ? null : typeof o.body === 'string' ? o.body : stringify(o.body));
+  }).then(r => {
+    const status=r.code&32767, binary=r.code!==status;
+    const read=()=>binary?n.decode(r.body):r.body;
+    return {ok:status>=200&&status<300,status,text:async()=>read(),json:async()=>parse(read()),
+      ...(extend && {arrayBuffer:async()=>n.bytes(r.body,binary)})};
+  }),
 });
+if(extend) extend({desk,n,i,call,rpc,native,on,services,invoke,sendBus,toBytes});
 return {
   event(name, json) {
     const d = parse(json);

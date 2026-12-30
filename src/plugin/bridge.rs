@@ -20,6 +20,9 @@ impl App {
     }
     fn plugin_request(&mut self,id:&str,req:&V)->Result<V,&'static str> {
         let p=self.plugins.list.iter().find(|p|p.on && p.id==id && !p.too_new()).ok_or("inactive")?;
+        if p.api>=11 && matches!(req["method"].as_str(),Some("calendar"|"watch"|"notice"|"service"|"discover")){
+            return self.platform_request(id,req);
+        }
         let require=|perm:&str|if p.may(perm){Ok(())}else{Err("permission denied")};
         let arg=&req["arg"];
         let string=||arg.as_str().ok_or("expected string");
@@ -100,7 +103,11 @@ impl App {
                 let name=arg["name"].as_str().filter(|s|key(s)).ok_or("invalid name")?;
                 let kind=arg["kind"].as_str().filter(|s|matches!(*s,"event"|"call"|"reply")).ok_or("invalid kind")?;
                 let to=arg["to"].as_str().unwrap_or("");
-                let data=json!({"from":id,"name":name,"kind":kind,"data":arg["data"],"token":arg["token"]}).to_string();
+                if kind=="call" && !arg["version"].is_null() {
+                    let version=arg["version"].as_u64().ok_or("service version")?;
+                    if !self.plugins.offers(to,id,name,version){return Err("service changed");}
+                }
+                let data=json!({"from":id,"name":name,"kind":kind,"data":arg["data"],"token":arg["token"],"version":arg["version"]}).to_string();
                 let mut count=0;
                 for q in self.plugins.list.iter().filter(|q|q.on && q.may("bus") && q.id!=id && (q.id==to || kind=="event" && to=="*")) {
                     if self.plugins.live.has(&q.id) {

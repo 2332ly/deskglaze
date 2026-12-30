@@ -712,6 +712,11 @@ pub fn image_icon(path: &str, size: i32) -> Option<Pixels> {
     image_bytes(&std::fs::read(path).ok()?, size)
 }
 pub fn image_bytes(b: &[u8], size: i32) -> Option<Pixels> {
+    let (w,h,v)=resize_image(b,size as u32,size as u32)?;
+    Some(crate::gfx::square(w as i32,h as i32,v))
+}
+
+pub(crate) fn resize_image(b:&[u8],max_w:u32,max_h:u32)->Option<(u32,u32,Vec<u8>)>{
     use windows::Win32::Graphics::Imaging::*;
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -720,16 +725,15 @@ pub fn image_bytes(b: &[u8], size: i32) -> Option<Pixels> {
         let (mut w, mut h) = (0u32, 0u32);
         s.GetSize(&mut w, &mut h).ok()?;
         if w == 0 || h == 0 || w > 8192 || h > 8192 { return None; }
-        let n = size as u32;
-        let k = (n as f32 / w.max(h) as f32).min(1.0);
-        let (tw, th) = (((w as f32 * k) as u32).clamp(1, n), ((h as f32 * k) as u32).clamp(1, n));
+        let k=(max_w.max(1) as f32/w as f32).min(max_h.max(1) as f32/h as f32).min(1.0);
+        let (tw,th)=(((w as f32*k) as u32).max(1),((h as f32*k) as u32).max(1));
         let z = f.CreateBitmapScaler().ok()?;
         z.Initialize(&s, tw, th, WICBitmapInterpolationModeFant).ok()?;
         let c = f.CreateFormatConverter().ok()?;
         c.Initialize(&z, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut v = vec![0u8; (tw * th * 4) as usize];
         c.CopyPixels(std::ptr::null(), tw * 4, &mut v).ok()?;
-        Some(crate::gfx::square(tw as i32, th as i32, v))
+        Some((tw,th,v))
     }
 }
 

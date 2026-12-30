@@ -276,7 +276,9 @@ fn layer(m: &JsonObject) -> crate::layer::Put {
         let n = v.GetNumber().ok()?;
         n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
     };
-    crate::layer::Put { name, material, alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
+    crate::layer::Put { name, material, opacity:n("opacity"),scale:n("scale"),rotate:n("rotate"),
+        files:get(&o,"acceptDrop").map(|v|v.GetArray().ok().is_some_and(|a|(0..a.Size().unwrap_or(0).min(8)).any(|i|a.GetStringAt(i).is_ok_and(|v|v=="files")))),
+        alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -324,7 +326,7 @@ pub fn parse(s: &str) -> Option<Msg> {
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
             ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
-        "stats" => What::Stats(short("text",180)),
+        "stats" => What::Stats(short("text",512)),
         "rpc" => {
             let body=word(&o,"body");
             if body.len()>16384 {return None;}

@@ -106,8 +106,12 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 
 // ---------- 联网和命令 ----------
 
-struct FetchReq { url: String, method: String, headers: Vec<(String, String)>, body: Option<String> }
+mod platform;
+mod playback;
+mod streams;
+struct FetchReq { binary: Option<Vec<u8>>, url: String, method: String, headers: Vec<(String, String)>, body: Option<String> }
 enum Work {
+    Resource(platform::Resource),
     Directory { grant:crate::plugin::folder::Grant, op:String, name:String },
     Native { method:String, arg:String },
     File { name:String, value:Option<String> },
@@ -493,15 +497,21 @@ fn request(url: &str, method: &str, headers: &[String], body: Option<&str>) -> R
         out.push((k.clone(), v.clone()));
     }
     if body.is_some() && !typed { out.push(("Content-Type".into(), "text/plain;charset=UTF-8".into())); }
-    Ok(FetchReq { url: url.into(), method: method.into(), headers: out, body: body.map(str::to_string) })
+    Ok(FetchReq { binary: None, url: url.into(), method: method.into(), headers: out, body: body.map(str::to_string) })
 }
-fn fetch(r: &FetchReq) -> Answer {
+fn fetch(r: &FetchReq,traffic:&platform::Traffic) -> Answer {
     let pairs: Vec<(&str, &str)> = r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let body = if r.method == "HEAD" { None } else { r.body.as_deref().map(str::as_bytes) };
+    let body = if r.method == "HEAD" { None } else { r.binary.as_deref().or_else(||r.body.as_deref().map(str::as_bytes)) };
     // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
     let rep = crate::net::send(&crate::net::Req { method: &r.method, url: &r.url, headers: &pairs, body: body.map(crate::net::Body::Bytes), max: NET as usize, connect_ms: 5000, secs: 15, redirects: 5 }, &|u| crate::net::is_https(u) && url_ok(u))
         .map_err(|e| if e == "返回内容过大" { tr("返回的内容超过 1 MB", "Response is larger than 1 MB") } else { e })?;
-    Ok((rep.status, if r.method == "HEAD" { String::new() } else { String::from_utf8_lossy(&rep.body).into_owned() }))
+    traffic.add(rep.body.len());
+    // Valid UTF-8 needs no second copy. Mark binary replies in the internal status bit.
+    if r.method == "HEAD" {return Ok((rep.status,String::new()));}
+    Ok(match String::from_utf8(rep.body) {
+        Ok(s)=>(rep.status,s),
+        Err(e)=>(rep.status|0x8000,b64_encode(e.as_bytes())),
+    })
 }
 
 // ---------- 内存 ----------
@@ -560,6 +570,8 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
+    platform: Option<Box<platform::State>>,
+    metrics: platform::Metrics,
     grant:Option<crate::plugin::folder::Grant>, last_pick:Option<Instant>,
     web: Option<std::process::Child>,
     slow: u8, elapsed: u64,
@@ -656,7 +668,10 @@ impl Plug {
         let ctx = Context::full(&rt).map_err(bad)?;
         let (event, fire, done) = ctx.with(|c| -> Result<_, String> {
             let make = || -> rquickjs::Result<_> {
-                let o: Object = c.eval_with_options::<Function, _>(PRELUDE, named("deskglaze", false))?.call((native(&c, &s)?, info))?;
+                let extension = if s.borrow().platform.is_some() {
+                    Some(c.eval_with_options::<Function,_>(include_str!("plugin/platform.js"),named("deskglaze-api11", false))?)
+                } else {None};
+                let o: Object = c.eval_with_options::<Function, _>(PRELUDE, named("deskglaze", false))?.call((native(&c, &s)?, info,extension))?;
                 let f = |k: &str| -> rquickjs::Result<_> { Ok(Persistent::save(&c, o.get::<_, Function>(k)?)) };
                 Ok((f("event")?, f("fire")?, f("done")?))
             };
@@ -671,6 +686,7 @@ impl Plug {
     /// 进一次脚本，再把引出的 Promise 跑完；都算在同一个时限里
     fn turn(&mut self, f: impl for<'js> FnOnce(&Ctx<'js>, &Plug) -> rquickjs::Result<()>) {
         let start=Instant::now();
+        let cpu=self.s.borrow().metrics.sampling().then(platform::cpu_time);
         self.end.set(start + TURN);
         self.hit.set(false);
         self.full.set(false);
@@ -690,6 +706,7 @@ impl Plug {
         self.strikes = if late { self.strikes + 1 } else { 0 };
         let mut s = self.s.borrow_mut();
         errs.extend(std::mem::take(&mut s.lost));
+        if let Some(cpu)=cpu {s.metrics.cpu+=platform::cpu_time().saturating_sub(cpu);}
         s.elapsed=start.elapsed().as_micros() as u64;
         s.slow=if s.elapsed>32000 {s.slow.saturating_add(1)} else {s.slow.saturating_sub(1)};
         if late { errs.push(tr("脚本运行超过 2 秒，已中断", "The script ran for more than 2 seconds and was stopped")); }
@@ -702,9 +719,17 @@ impl Plug {
     fn event(&mut self, name: &str, data: &str) {
         if name=="metrics" {
             let mut s=self.s.borrow_mut();
-            let msg=format!("JS  {:.1} MiB  ·  {:.2} ms  ·  {} timers  ·  {} jobs  ·  {} queued  ·  {} slow",
-                self.rt.memory_usage().memory_used_size as f64/1048576.,s.elapsed as f64/1000.,s.timers.len(),s.busy,s.jobs.len(),s.slow);
+            let msg=platform::stats(&mut s,self.rt.memory_usage().memory_used_size as u64);
             s.say("stats",&format!(",\"text\":{}",quote(&msg)));
+            return;
+        }
+        if name=="soundPolicy" {
+            if let Some(p)=self.s.borrow_mut().platform.as_mut(){p.sound.quiet(data=="true");}
+            return;
+        }
+        if name=="drop" {
+            let Some(data)=platform::dropped(&mut self.s.borrow_mut(),data) else {return};
+            self.turn(|c,p|p.event.clone().restore(c)?.call((name,data)));
             return;
         }
         if name == "window" && !self.s.borrow().may("window") { return; }
@@ -741,13 +766,15 @@ impl Plug {
             let (id, gen, dir, t) = (s.id.clone(), self.gen, s.dir.clone(), tx.clone());
             let call = j.call;
             let data = s.data.clone();
+            let traffic=s.metrics.net.clone();
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
+                    Work::Resource(r)=>r.run(&dir,&data),
                     Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
                     Work::Directory {grant,op,name}=>grant.run(&id,op,name).map(|body|(0,body)),
                     Work::Native {method,arg} => native_job(&dir,method,arg).map(|v|(0,v.to_string())),
                     Work::File {name,value} => plugin_file(&data,name,value.as_deref()).map(|body|(0,body)),
-                    Work::Fetch { req } => fetch(req),
+                    Work::Fetch { req } => fetch(req,&traffic),
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
                     }
@@ -805,6 +832,8 @@ fn ui_patch(old:&str,new:&str)->Option<String>{
 /// 给 PRELUDE 的底层接口；插件自己的代码拿不到这个对象
 fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(c.clone())?;
+    o.set("decode",Function::new(c.clone(),|s:String|String::from_utf8_lossy(&b64_decode(&s,FILE).unwrap_or_default()).into_owned())?)?;
+    if s.borrow().platform.is_some() { platform::bind(c,s,&o)?; }
     fn oops(c: &Ctx, t: &str) -> rquickjs::Error { Exception::throw_message(c, t) }
     let q = s.clone();
     o.set("put", Function::new(c.clone(), move |c: Ctx<'js>, k: usize, v: String| -> rquickjs::Result<()> {
@@ -1002,9 +1031,20 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q=s.clone();
     o.set("run", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cmd: String, secs: f64| -> rquickjs::Result<()> { add(&q, "run", call, || Ok(Work::Run { cmd, secs: secs.clamp(1.0, 60.0) as u32 })).map_err(|e| oops(&c, &e)) })?)?;
     let q = s.clone();
-    o.set("fetch", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, url: String, method: String, h: Array<'js>, body: Option<String>| -> rquickjs::Result<()> {
+    o.set("fetch", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, url: String, method: String, h: Array<'js>, body: Option<String>, bytes: rquickjs::function::Opt<rquickjs::ArrayBuffer<'js>>| -> rquickjs::Result<()> {
         let h: Vec<String> = h.iter::<String>().collect::<rquickjs::Result<_>>()?;
-        add(&q, "net", call, || Ok(Work::Fetch { req: request(&url, &method, &h, body.as_deref())? })).map_err(|e| oops(&c, &e))
+        let counter=q.borrow().metrics.net.clone();
+        add(&q, "net", call, || {
+            let mut req=request(&url,&method,&h,body.as_deref())?;
+            if let Some(data)=bytes.0 {
+                // SAFETY: copied before returning control to JS or queuing the worker.
+                let b=unsafe{data.as_bytes()}.ok_or("detached buffer")?;
+                if b.len()>BODY {return Err("body exceeds 256 KiB".into())}
+                req.binary=Some(b.to_vec());
+            }
+            counter.add(req.binary.as_ref().map_or_else(||body.as_ref().map_or(0,String::len),Vec::len));
+            Ok(Work::Fetch{req})
+        }).map_err(|e| oops(&c, &e))
     })?)?;
     let q = s.clone();
     o.set("copyData", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cfg: Object<'js>| -> rquickjs::Result<()> {
@@ -1102,9 +1142,12 @@ fn native_job(dir:&Path,method:&str,arg:&str) -> Result<serde_json::Value,String
 
 // Plugin-owned files, kept separate from storage and host metadata.
 fn plugin_file(root: &Path, name:&str, value:Option<&str>) -> Result<String,String> {
+    plugin_bytes(root,name,value.map(str::as_bytes)).and_then(|v|String::from_utf8(v).map_err(|_|"not UTF-8".into()))
+}
+fn plugin_bytes(root:&Path,name:&str,value:Option<&[u8]>)->Result<Vec<u8>,String>{
     use std::os::windows::fs::MetadataExt;
     use std::io::Read;
-    if !plain(name) || root.as_os_str().is_empty() {return Err("invalid path".into());}
+    if !plain(name) || root.as_os_str().is_empty(){return Err("invalid path".into())}
     let dir=root.join("files");
     std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
     let file=dir.join(name);
@@ -1114,10 +1157,10 @@ fn plugin_file(root: &Path, name:&str, value:Option<&str>) -> Result<String,Stri
     if let Some(body)=value {
         if body.len()>FILE {return Err("size".into());}
         std::fs::write(file,body).map_err(|e|e.to_string())?;
-        Ok(String::new())
+        Ok(vec![])
     } else {
-        let mut data=String::new();
-        std::fs::File::open(file).map_err(|e|e.to_string())?.take(FILE as u64+1).read_to_string(&mut data).map_err(|e|e.to_string())?;
+        let mut data=vec![];
+        std::fs::File::open(file).map_err(|e|e.to_string())?.take(FILE as u64+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>FILE {return Err("size".into());}
         Ok(data)
     }
@@ -1126,7 +1169,12 @@ fn add(s: &Share, perm: &str, call: u32, f: impl FnOnce() -> Result<Work, String
     let mut s = s.borrow_mut();
     if !perm.is_empty() && !s.may(perm) { return Err(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + perm); }
     if s.jobs.len() >= WAIT { return Err(tr("排队的请求太多", "Too many pending requests")); }
-    s.jobs.push_back(Job { call, work: f()? });
+    let work=f()?;
+    if matches!(work, Work::Resource(platform::Resource::Write(..))) &&
+        s.jobs.iter().filter(|j| matches!(j.work, Work::Resource(platform::Resource::Write(..)))).count() >= 4 {
+        return Err("binary write queue full".into());
+    }
+    s.jobs.push_back(Job { call, work });
     Ok(())
 }
 
@@ -1135,7 +1183,7 @@ const PRELUDE: &str = include_str!("plugin/runtime.js");
 
 // ---------- 循环 ----------
 
-enum Msg { /** 主程序来了一行，内容在 Host::feed 里 */ Line, Done(String, u32, u32, Answer), End }
+enum Msg { /** 主程序来了一行，内容在 Host::feed 里 */ Line, Platform(String,u32,platform::Update), Done(String, u32, u32, Answer), End }
 // 输入和后台任务可能比 Host 活得久，最后一个发送端退出后才能关掉唤醒事件。
 struct Wake(isize);
 impl Drop for Wake {
@@ -1185,18 +1233,19 @@ impl Host {
                 let o: Object = c.json_parse(l)?.get()?;
                 let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
                 let v: Value = o.get("data")?;
-                let data = if v.is_object() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
-                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default()))
+                let data = if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
+                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default()))
             })();
             if r.is_err() { c.catch(); }
             r
         });
-        let Ok((t, id, name, data, dir, file, perms, rev)) = got else { return };
+        let Ok((t, id, name, data, dir, file, perms, rev,level,quiet)) = got else { return };
         match t.as_str() {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
-                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                let platform=(level>=11).then(||Box::new(platform::State::new(&id,self.gen,self.tx.clone(),quiet)));
+                let s = Shared { platform,id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
@@ -1212,6 +1261,7 @@ impl Host {
         match m {
             Msg::Line => if let Some(l) = self.feed.next() { self.line(&l) },
             // 重新载入过的不要旧结果
+            Msg::Platform(id,gen,u)=>if let Some(p)=self.at(&id).filter(|p|p.gen==gen){platform::update(p,u)},
             Msg::Done(id, gen, call, r) => if let Some(p) = self.at(&id).filter(|p| p.gen == gen) { p.answer(call, r) },
             Msg::End => return false,
         }
@@ -1391,6 +1441,99 @@ mod tests {
         assert_eq!(frame.body_height,Some(56.));
         assert_eq!(frame.body.len(),3);
         assert_eq!(frame.controls[0].bind,"timer.300");
+    }
+    #[test]
+    fn api11_permissions_and_quiet_policy() {
+        let mut t=T::new("api11-denied");
+        let v=t.v11(r#"const failures=[];
+            for(const go of [()=>desk.files.readBytes("a"),()=>desk.sound.play("bad.wav"),
+              ()=>desk.net.sse("http://127.0.0.1"),()=>desk.audio.sessions(),()=>desk.devices.brightness()]){
+                try{await go()}catch(e){failures.push(String(e))}
+            }
+            desk.sub(failures.join(" "));"#,&[]);
+        for perm in ["files","sound","net","audio","devices"]{assert!(v.contains(perm),"{v}")}
+        let v=t.v11(r#"desk.on("act",async()=>desk.sub("quiet:"+(await desk.sound.play("missing.wav")).id))"#,&["sound"]);
+        assert!(v.is_empty(),"{v}");
+        t.send(r#"{"t":"event","id":"v11","name":"soundPolicy","data":true}"#);
+        let v=t.act("v11","play");
+        let v=if v.is_empty(){t.wait()}else{v};
+        assert!(v.contains("quiet:0"),"{v}");
+    }
+    #[test]
+    fn api11_storage_animation_and_schedule() {
+        let mut t=T::new("api11-clock");
+        let result=t.v11(r#"
+            desk.i18n.register({zh:{label:"测试{n}"}});
+            const table=desk.db.table("records");
+            table.put({id:1,v:4});table.put({id:1,v:9});
+            desk.layer("test",{x:10,y:30,w:50,h:50});
+            desk.layer.animate("test",{x:99,scale:1.1,rotate:45},{duration:20}).then(()=>desk.sub(desk.i18n.t("label",{n:table.query({v:9}).length})));
+            desk.schedule.at("a",Date.now()+60000,()=>{});
+            desk.schedule.weekly("b",[0,3],"12:00",()=>{});
+        "#,&["layer"]);
+        assert!(!result.contains("error"),"{result}");
+        let out=t.until("测试1");
+        assert!(out.contains("99"),"{out}");
+        let out=t.v11(r#"desk.sub([desk.schedule.restore("a",()=>{}),desk.schedule.restore("b",()=>{}),desk.db.table("records").get(1).v].join(","));"#,&[]);
+        assert!(out.contains("true,true,9"),"{out}");
+    }
+    #[test]
+    fn api11_resource_roundtrip_and_grant() {
+        let mut t=T::new("api11-bytes");
+        std::fs::write(t.dir.join("image.png"),include_bytes!("../examples/plugins/js-island/logo.png")).unwrap();
+        let v=t.v11(r#"
+            const a=Uint8Array.of(99,0,255,31,7);
+            await desk.files.writeBytes("a.bin",a.subarray(1,4));
+            const b=new Uint8Array(await desk.files.readBytes("a.bin"));
+            const img=await desk.image.load("image.png",32,24);
+            desk.on("drop",async e=>desk.sub("dropped:"+new Uint8Array(await desk.files.readDropped(e.files[0].id)).join(",")));
+            desk.sub("bytes:"+b.join(",")+":"+(img.width<=32&&img.height<=24&&img.pixels.byteLength===img.width*img.height*4));
+        "#,&["files"]);
+        assert!(v.is_empty(),"{v}");
+        let out=t.until("bytes:0,255,31:true");assert!(!out.contains("error"),"{out}");
+        let path=t.dir.join("data/files/a.bin");
+        let event=serde_json::json!({"t":"event","id":"v11","name":"drop","data":{"files":[path]}});
+        t.send(&event.to_string());
+        t.until("dropped:0,255,31");
+    }
+    #[test]
+    fn api11_streaming_and_binary_fetch() {
+        use std::io::Read;
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        std::thread::spawn(move||{
+            for msg in [b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\x00\xffA".as_slice(),
+                       b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: test123\n\n"] {
+                let (mut s,_)=listener.accept().unwrap();
+                let mut buf=[0u8;1024];let _=s.read(&mut buf);
+                s.write_all(msg).unwrap();
+            }
+        });
+        let mut t=T::new("api11-http");
+        let start=t.v11(&format!(r#"
+            const url="http://127.0.0.1:{port}/";
+            const bytes=new Uint8Array(await (await fetch(url)).arrayBuffer());
+            desk.net.sse(url,{{message:m=>desk.sub(bytes.join(",")+":"+m),close:e=>{{if(e)desk.sub(e)}}}});
+        "#),&["net"]);
+        assert!(start.is_empty(),"{start}");
+        t.until("0,255,65:test123");
+    }
+    impl T {
+        fn v11(&mut self,src:&str,perms:&[&str])->String{
+            std::fs::write(self.dir.join("v11.js"),src).unwrap();
+            self.send(&serde_json::json!({"t":"load","id":"v11","dir":self.dir,"file":"v11.js","data":self.dir.join("data"),"lang":"zh","perms":perms,"level":11,"api":11}).to_string())
+        }
+        fn until(&mut self,needle:&str)->String{
+            let start=Instant::now();
+            let mut out=String::new();
+            while !out.contains(needle)&&start.elapsed()<Duration::from_secs(6){
+                self.h.step(&self.rx,Duration::from_millis(100));
+                out.push_str(&self.out());
+                if out.contains("\"t\":\"error\""){break}
+            }
+            assert!(out.contains(needle),"{needle}: {out}");
+            out
+        }
     }
     #[test]
     fn workbench_commands_and_host_response() {

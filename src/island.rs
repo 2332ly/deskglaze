@@ -747,6 +747,11 @@ impl App {
     }
 
     /// 原生窗口跟随可用的提供者；切换提供者时保留活动和交互状态。
+    pub(crate) fn sync_clip_watch(&self) {
+        thread_local! { static CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        let clip = self.feat("clip") || self.feat("hist") || self.plugins.watching("clipboard.changed");
+        if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
+    }
     pub fn island_sync(&mut self) {
         if self.away() { return self.home(|a| a.island_sync()); }
         let selected = self.plugins.isle().map(|p| p.id.as_str());
@@ -782,10 +787,8 @@ impl App {
         }
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 复制链接时提示：只在打开时监听剪贴板
-        thread_local! { static CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-        let clip = want && (self.feat("clip") || self.feat("hist"));
+        self.sync_clip_watch();
         if !self.feat("hist") { self.isle.clips.clear(); }
-        if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
         self.isle_progress();
@@ -1074,6 +1077,7 @@ impl App {
     pub fn isle_dnd(&mut self) { if self.feat("dnd") { let on = self.cfg.dnd; self.say(0xE7ED, 0xBF5AF2, if on { t!("island.dnd.on") } else { t!("island.dnd.off") }, ""); } }
     /// 复制了网址：点一下打开
     pub fn isle_clip(&mut self) {
+        if !self.feat("clip")&&!self.feat("hist"){return}
         // 密码管理器等声明「不要记录」的内容，历史和链接提示都不碰
         let Some(t) = tasks::clip_note() else { return };
         if self.feat("hist") {

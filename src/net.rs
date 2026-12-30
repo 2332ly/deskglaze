@@ -90,22 +90,22 @@ fn stage_cap(cap_ms: u32, left: u32) -> i32 { cap_ms.min(left).max(1) as i32 }
 
 /// 请求句柄由调用线程和工作线程共享；原子换 0 保证超时取消和正常收尾只会关一次，不会出现双重关闭或用到已释放的旧句柄值
 #[derive(Default)]
-struct SharedHandle(std::sync::atomic::AtomicUsize);
+pub(crate) struct SharedHandle(pub std::sync::atomic::AtomicUsize);
 impl SharedHandle {
-    fn get(&self) -> *mut core::ffi::c_void { self.0.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void }
-    fn close(&self) {
+    pub fn get(&self) -> *mut core::ffi::c_void { self.0.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void }
+    pub fn close(&self) {
         let h = self.0.swap(0, std::sync::atomic::Ordering::SeqCst);
         if h != 0 { unsafe { let _ = WinHttpCloseHandle(h as *mut core::ffi::c_void); } }
     }
 }
 impl Drop for SharedHandle { fn drop(&mut self) { self.close(); } }
 
-struct Handle(*mut core::ffi::c_void);
+pub(crate) struct Handle(pub *mut core::ffi::c_void);
 impl Drop for Handle {
     fn drop(&mut self) { unsafe { let _ = WinHttpCloseHandle(self.0); } }
 }
 
-struct Parts { secure: bool, scheme: &'static str, host: String, host_disp: String, port: u16, path_only: String, target: String }
+pub(crate) struct Parts { pub secure: bool, scheme: &'static str, pub host: String, host_disp: String, pub port: u16, path_only: String, pub target: String }
 
 impl Parts {
     fn origin(&self) -> String {
@@ -114,7 +114,7 @@ impl Parts {
     }
 }
 
-fn crack(url: &str) -> Result<Parts, String> {
+pub(crate) fn crack(url: &str) -> Result<Parts, String> {
     let buf: Vec<u16> = url.encode_utf16().collect();
     if buf.is_empty() || buf.contains(&0) { return Err("地址不合法".into()); }
     // WinHttpCrackUrl 在调用方不预分配字段缓冲区时只填端口和 scheme，字符串留空；这里各给足整条 URL 长度的空间

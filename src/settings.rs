@@ -2817,6 +2817,35 @@ impl App {
         r.y += h;
     }
 
+    fn plugin_usage(&self,r:&mut Rows,x:&plugin::Plugin,u:&plugin::Usage) {
+        let g=r.g;
+        let layers=self.layers.iter().filter(|l|l.plug==x.id).count();
+        let traffic=if u.network<1048576{format!("{:.1} KiB",u.network as f64/1024.)}else{format!("{:.2} MiB",u.network as f64/1048576.)};
+        let cells=[
+            ("JS CPU",u.cpu.map_or("—".into(),|n|format!("{n:.1}%"))),
+            (t!("set.plugin.heap"),format!("{:.2} MiB",u.heap)),
+            (t!("set.plugin.network"),traffic),
+            (t!("set.plugin.timers"),u.timers.to_string()),
+            (t!("set.plugin.jobs"),format!("{} / {}",u.tasks,u.queued)),
+            (t!("set.plugin.layers"),layers.to_string()),
+        ];
+        r.head_badge(t!("set.plugin.usage"),if x.ext.isolated{t!("set.plugin.isolated")}else{""});
+        let w=(r.e()-r.x())/3.;
+        for row in cells.chunks_exact(3){
+            r.row();
+            for (i,(title,value)) in row.iter().enumerate(){
+                let x=r.x()+w*i as f32;
+                g.text(title,R::new(x,r.y+8.,w-6.,16.),11.,false,Al::L,g.fg2());
+                g.text(value,R::new(x,r.y+25.,w-6.,24.),16.,true,Al::L,g.fg());
+            }
+            r.y+=58.;
+        }
+        r.end();
+        r.note(&t!("set.plugin.resources",format!("{:.2}",u.micros as f64/1000.),u.slow,u.streams,u.sounds));
+        let services=x.services().map(|(k,v)|format!("{k} v{v}")).collect::<Vec<_>>();
+        if !services.is_empty(){r.info(t!("set.plugin.services"),&services.join("  ·  "),None);r.end();}
+    }
+
     /// 单个插件的设置：内容由它的 plugin.ini 中 set= 行声明
     fn page_plug(&self, r: &mut Rows, x: &plugin::Plugin, p: &Popup) {
         let g = r.g;
@@ -2922,7 +2951,11 @@ impl App {
             self.hotkey_row(r, title, &format!(":command:{}:{id}",x.id));
             r.end();
         }
-        if !x.ext.stats.is_empty() {r.note(&x.ext.stats);}
+        if x.may("sound"){
+            r.switch(t!("set.plugin.sound"),t!("set.plugin.sound.sub"),!x.ext.muted,Act::PlugSet(":sound".into(),if x.ext.muted{"1"}else{"0"}.into()));
+            r.end();
+        }
+        if let Some(u)=x.ext.stats.as_deref() {self.plugin_usage(r,x,u);}
         for warning in &x.ext.diagnostics {r.note(warning);}
         for m in &x.replaces {
             if let Some(winner) = self.plugins.replacement(&self.cfg,m).map(|i| &self.plugins.list[i]).filter(|p|x.on && p.id!=x.id) {
@@ -4320,6 +4353,7 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
     if page.is_empty() || page.starts_with(':') { return None; }
     let x = plugins.iter().find(|x| x.id == page)?;
     if k == plugin::NIC && x.nic.is_some() { return Some((page.into(), v.into())); }
+    if k==":sound" && x.may("sound") && matches!(v,"0"|"1"){return Some((page.into(),v.into()));}
     if matches!(k, ":bar" | ":dock") && x.ext.dock.is_some() && x.place == plugin::Place::Bar {
         return Some((page.into(), v.into()));
     }
