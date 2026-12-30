@@ -3,7 +3,9 @@
 //! 没有内容时窗口隐藏，没有动画时不重绘；不开对应功能就不检测。
 mod behavior;
 mod chrome;
+mod headset;
 mod motion;
+mod notices;
 mod surface;
 use crate::app::*;
 use crate::gfx::*;
@@ -59,7 +61,7 @@ pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Pa
     /** 列表往前、往后翻一页 */ Leaf(bool), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
     /** 换一种写法复制，或者打开 */ ClipDo(usize), ClipPin(usize), ClipDel(usize), /** 重试刚才没复制成功的 */ Again,
     /** 用新的倒计时换掉正在走的 */ Swap, /** 不动正在走的倒计时 */ Nah, /** 自定义时长加减 */ Mins(bool),
-    /** 音量条 */ Vol, /** 换输出设备 */ Out(usize), /** 切到正在用摄像头（真）或麦克风的应用 */ Who(bool), MicMute,
+    /** 音量条 */ Vol, /** 换输出设备 */ Out(usize), Headset, Dismiss, Inbox, /** 切到正在用摄像头（真）或麦克风的应用 */ Who(bool), MicMute,
     /** 固定为主活动，再点一次取消 */ Lead(A), /** 拖着文件时的落点：假是暂存，真是复制路径 */ Put(bool), /** 切到结束了的任务的窗口 */ Past(usize) }
 
 /// 短暂提示
@@ -120,6 +122,9 @@ pub struct Isle {
     low: bool,
     caps: Option<bool>,
     out: String,
+    headsets: Option<bluetooth::headsets::Monitor>,
+    headset: Option<bluetooth::headsets::Headset>,
+    headset_ready: bool,
     beat: u8,
     /// Idle labels requested by the provider.
     rest: Vec<String>,
@@ -152,6 +157,7 @@ pub struct Island {
     pub flash: Option<(Flash, Instant)>,
     /// 展开时的提示：显示在当前页下面，不切页。和 flash 不会同时有
     tip: Option<(Flash, Instant)>,
+    inbox: notices::Inbox,
     /// 正显示的提示很要紧（倒计时到了），别的先等着
     key: bool,
     /// 排队的提示：(提示, 什么时候来的, 要不要紧)
@@ -203,7 +209,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -519,7 +525,7 @@ impl App {
         o.extend(v.iter().copied().filter(|a| matches!(a, A::Music(_))));
         o.extend(v.iter().copied().filter(|a| !matches!(a, A::Music(_) | A::Tools | A::Shelf) && !matches!(a, A::Job(k) if *k > 0)));
         if self.isle.jobs.is_empty() && !self.isle.past.is_empty() { o.push(A::Past); }
-        if self.audio.is_some() { o.push(A::Sound); }
+        if self.audio.is_some() || self.isle.headset.is_some() { o.push(A::Sound); }
         o.push(A::Shelf);
         if self.feat("hist") { o.push(A::Clips); }
         o.push(A::Notes);
@@ -598,7 +604,11 @@ impl App {
         let i = self.island.as_ref()?;
         let h = self.isle_h();
         match &i.flash {
-            Some((Flash::Msg(_, _, t, s, _), _)) => return Some((64.0 + ((self.g.width(t, 12.5, true) / 8.0).ceil() * 8.0).max(self.g.width(s, 11.5, false)).clamp(90.0, 300.0), if s.is_empty() { h } else { h.max(46.0) })),
+            Some((Flash::Msg(_, _, t, s, _), _)) => {
+                let decor = i.inbox.decor();
+                let text = ((self.g.width(t,12.5,true)/8.).ceil()*8.).max(self.g.width(s,11.5,false)).clamp(90.,300.);
+                return Some((64. + text + decor.width(), if s.is_empty() { h } else { h.max(46.) + decor.extra() }));
+            }
             Some(_) => return Some((232.0, h)),
             None => {}
         }
@@ -758,6 +768,7 @@ impl App {
         let want = selected.is_some();
         if self.isle.provider.as_deref() != selected {
             self.isle.provider = selected.map(str::to_owned);
+            self.reset_notices();
             // Preserve publisher activities, timers and the user's file shelf. A new
             // provider never inherits a previous provider's input or clipboard history.
             self.isle.clips.clear();
@@ -788,6 +799,8 @@ impl App {
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 复制链接时提示：只在打开时监听剪贴板
         self.sync_clip_watch();
+        self.sync_headsets();
+        self.sync_notices();
         if !self.feat("hist") { self.isle.clips.clear(); }
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
@@ -806,6 +819,7 @@ impl App {
     pub(crate) fn island_full_changed(&mut self) {
         if self.island.is_none() { return; }
         if self.full {
+            self.reset_notices();
             self.update_input();
             self.island_draw();
         } else {
@@ -927,7 +941,7 @@ impl App {
         if self.island_gap() != was { self.draw_bar(); }
     }
     /// 现在调音量，岛会不会显示；条件和 island_flash 里的一致，只在主位上调用
-    pub fn isle_volume(&self) -> bool { !self.full && self.feat("volume") && self.island.as_ref().is_some_and(|i| !i.open && !(i.key && i.busy())) }
+    pub fn isle_volume(&self) -> bool { !self.full && self.feat("volume") && self.island.as_ref().is_some_and(|i| !i.open && !i.inbox.active() && !(i.key && i.busy())) }
     pub fn island_flash(&mut self, f: Flash) { self.isle_tell(f, false); }
     /// 收起时变成提示的样子；展开时在页面下面加一行，不切页、不收起。key：要紧，别的提示等它显示完
     fn isle_tell(&mut self, f: Flash, key: bool) {
@@ -939,7 +953,7 @@ impl App {
         if i.open && matches!(f, Flash::Volume(..)) { return if !i.slide { self.island_draw() }; }
         if self.full || !on { return; }
         // 正拖着进度、音量、文件时不能改布局；要紧的没显示完，别的也等着。音量、电量过后再看没有意义，不排队
-        if i.drag.is_some() || i.slide || i.over.is_some() || i.key && !key && i.busy() {
+        if i.drag.is_some() || i.slide || i.over.is_some() || (i.key || i.inbox.active()) && !key && i.busy() {
             if let Flash::Msg(_, _, t, ..) = &f {
                 i.wait.retain(|w| !matches!(&w.0, Flash::Msg(_, _, x, ..) if x == t));
                 i.wait.push((f, Instant::now(), key));
@@ -947,6 +961,7 @@ impl App {
             }
             return;
         }
+        if key { i.inbox.suspend(); }
         i.key = key;
         if i.open { i.tip = Some((f, Instant::now())); } else { i.flash = Some((f, Instant::now())); }
         self.timer(T_FLASH, (secs * 1000.0) as u32);
@@ -955,7 +970,7 @@ impl App {
     }
     /// 提示显示够了
     pub fn isle_flash_end(&mut self) {
-        if let Some(i) = &mut self.island { (i.flash, i.tip, i.key) = (None, None, false); }
+        if let Some(i) = &mut self.island { i.inbox.finish(); (i.flash, i.tip, i.key) = (None, None, false); }
         self.isle_next();
         // 岛上还排着通知就接着显示
         self.next_toast();
@@ -968,7 +983,8 @@ impl App {
         let full = self.full;
         let Some(i) = &mut self.island else { return };
         i.wait.retain(|w| !full && (w.2 || w.1.elapsed().as_secs() < STALE));
-        if i.busy() || i.wait.is_empty() { return; }
+        if i.busy() { return; }
+        if i.wait.is_empty() { return self.present_notice(); }
         let (f, _, key) = i.wait.remove(i.wait.iter().position(|w| w.2).unwrap_or(0));
         self.isle_tell(f, key);
     }
@@ -1012,6 +1028,7 @@ impl App {
     /// 每秒一次的轻量检查
     pub fn isle_second(&mut self) {
         if self.island.is_none() || self.full { return; }
+        self.headset_tick();
         let context = self.island_context();
         if context != self.isle.context {
             self.isle.context = context;
@@ -1068,13 +1085,21 @@ impl App {
     }
     /// 换了输出设备：插上耳机、连上蓝牙音箱等
     pub fn isle_output(&mut self) {
+        self.refresh_headsets();
         self.isle.outs = self.audio.as_ref().map(|a| a.outputs()).unwrap_or_default();
         let n = self.isle.outs.iter().find(|o| o.2).map(|o| o.1.clone()).unwrap_or_default();
         let old = std::mem::replace(&mut self.isle.out, n.clone());
-        if !old.is_empty() && !n.is_empty() && old != n && self.feat("device") { self.say(0xE7F6, 0x64D2FF, &n, t!("island.output")); }
+        if !old.is_empty() && !n.is_empty() && old != n && self.feat("device") {
+            if let Some(h) = self.isle.headset.as_ref().filter(|h| n.contains(&h.name)) {
+                self.island_flash(headset::alert(h));
+            } else { self.say(0xE7F6, 0x64D2FF, &n, t!("island.output")); }
+        }
         if self.island.as_ref().is_some_and(|i| i.open) && self.stage().0 == A::Sound { self.island_update(); }
     }
-    pub fn isle_dnd(&mut self) { if self.feat("dnd") { let on = self.cfg.dnd; self.say(0xE7ED, 0xBF5AF2, if on { t!("island.dnd.on") } else { t!("island.dnd.off") }, ""); } }
+    pub fn isle_dnd(&mut self) {
+        if self.cfg.dnd { self.reset_notices(); self.island_update(); }
+        if self.feat("dnd") { let on = self.cfg.dnd; self.say(0xE7ED, 0xBF5AF2, if on { t!("island.dnd.on") } else { t!("island.dnd.off") }, ""); }
+    }
     /// 复制了网址：点一下打开
     pub fn isle_clip(&mut self) {
         if !self.feat("clip")&&!self.feat("hist"){return}
@@ -1152,6 +1177,7 @@ impl App {
         if first {
             // 要紧的提示先收着，过后接着显示
             let old = i.flash.take().or(i.tip.take());
+            i.inbox.suspend();
             if let Some((f, t)) = old.filter(|_| std::mem::take(&mut i.key)) { i.wait.push((f, t, true)); }
             i.tip = None;
             i.over = Some((n, i.open));
@@ -1199,15 +1225,28 @@ impl App {
     /// 来了新通知，或者有的被清掉了
     pub fn isle_notes_changed(&mut self) {
         if self.away() { return self.home(|a| a.isle_notes_changed()); }
+        self.prune_notices();
         if self.isle_reads() { self.island_update(); }
     }
     pub fn feat_note(&self) -> bool { self.feat("note") }
     /// 通知并入灵动岛；返回是否已处理
     pub fn isle_note(&mut self, n: &notify::Note) -> bool {
         if self.island.is_none() || !self.feat("note") { return false; }
+        if self.island_queue() { self.enqueue_notice(n); return true; }
         let body = n.body.lines().next().unwrap_or("").to_string();
         self.island_flash(Flash::Msg(self.note_icon(n), 0x0A84FF, t!("island.note", n.app, n.title), if body.is_empty() { t!("island.note.open").into() } else { body }, Some(n.act())));
         true
+    }
+
+    fn open_island_page(&mut self, page: A) {
+        let Some(i) = &mut self.island else { return };
+        i.open = true;
+        self.isle.page = Some(page);
+        self.isle.leaf = 0;
+        self.isle_show();
+        self.island_update();
+        self.anim();
+        self.timer(T_ISLE, 600);
     }
 
     pub fn isle_do(&mut self, d: Do) {
@@ -1224,7 +1263,11 @@ impl App {
             // 已经有一个在走（暂停的也算）：先问，不直接换掉
             Do::Timer(n) if s.left().is_some_and(|l| l > 0.0) => {
                 (s.ask, s.page) = (Some(n), Some(A::Timer));
-                if let Some(i) = &mut self.island { (i.open, i.flash) = (true, None); }
+                if let Some(i) = &mut self.island {
+                    i.open = true;
+                    if i.inbox.active() && i.flash.is_some() { i.tip = i.flash.take(); }
+                    else { i.flash = None; }
+                }
                 self.timer(T_ISLE, 5000);
                 self.island_update();
                 return self.anim();
@@ -1252,6 +1295,16 @@ impl App {
             }
             Do::Past(k) => { if let Some(h) = s.past.get(k).map(|p| p.1) { if unsafe { IsWindow(Some(tasks::hw(h))) }.as_bool() { self.win_show(h); } } return; }
             Do::Put(_) | Do::Vol => return,
+            Do::Headset => return self.open_island_page(A::Sound),
+            Do::Dismiss => {
+                self.untimer(T_FLASH);
+                return self.isle_flash_end();
+            }
+            Do::Inbox => {
+                self.reset_notices();
+                self.open_island_page(A::Notes);
+                return self.isle_next();
+            }
             Do::Out(k) => {
                 let Some(id) = s.outs.get(k).map(|o| o.0.clone()) else { return };
                 // 可能刚被拔掉：按现在的设备核对
@@ -1354,13 +1407,16 @@ impl App {
             Do::ClearClips => s.clips.clear(),
             Do::Go => {
                 let keep = s.keep;
+                self.untimer(T_FLASH);
+                if let Some(i) = &mut self.island { i.inbox.finish(); }
                 let a = self.island.as_mut().and_then(|i| { i.key = false; i.flash.take().or(i.tip.take()) }).and_then(|f| match f.0 { Flash::Msg(_, _, _, _, a) => a, _ => None });
                 // 点了展开时的提示：要打开别的窗口就先收起，不挡着
                 if let Some(i) = self.island.as_mut().filter(|_| !keep && a.as_ref().is_some_and(|a| !matches!(a, Act::Isle(_)))) { if i.open { (i.open, i.mouse) = (false, None); } }
                 self.island_update();
                 self.anim();
                 if let Some(a) = a { self.run(a); }
-                return self.isle_next();
+                self.isle_next();
+                return self.next_toast();
             }
         }
         if d == Do::Watch { self.isle.page = Some(A::Watch); }
@@ -1569,6 +1625,7 @@ impl App {
         let timing = spec.map_or(plugin::Timing { ms:160.,curve:plugin::Curve::Out },|m|m.page);
         let turn = i.go.update(key,timing,calm);
         let tip = i.tip.as_ref().map(|f| &f.0);
+        let decor = i.inbox.decor();
         // 两套内容此消彼长：先淡出收起时的，再淡入展开后的
         let show = if !i.moving() { 1.0 }
             else if quiet && !big { 0.0 }
@@ -1651,7 +1708,8 @@ impl App {
             if fade { g.layer(shape, &path, show * turn); } else { g.clip(Some(shape)); }
             let x = r.x + 18.0;
             if let Some(f) = flash {
-                if f.paint(g,r,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {hits.push((r,Do::Go));}
+                let content = decor.paint(g,r,false,vol,&mut hits);
+                if f.paint(g,content,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {hits.push((content,Do::Go));}
             } else if big {
                 let (iw, y0) = (r.w - 36.0, r.y + HEAD + header);
                 if let Some(image)=&layer {g.image(image,R::new(r.x,r.y,r.w,HEAD+header+height),1.);}
@@ -1802,9 +1860,10 @@ impl App {
                 // 展开时的提示：在最下面一行，点了和收起时的提示一样
                 if let Some(f) = tip {
                     let q = R::new(r.x + 12.0, r.y + r.h - TIP, r.w - 24.0, TIP - 8.0);
-                    if f.paint(g,q,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {
-                        if over(q) {g.fill(q,12.,faint);}
-                        hits.push((q,Do::Go));
+                    let content = decor.paint(g,q,true,vol,&mut hits);
+                    if f.paint(g,content,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {
+                        if over(content) {g.fill(content,12.,faint);}
+                        hits.push((content,Do::Go));
                     }
                 }
             } else {
@@ -1952,6 +2011,7 @@ impl App {
         let enter = !i.open && (first || i.dot(was)) && !i.dot(hit);
         let returned = first && i.open && i.over.is_none();
         let motion = i.motion;
+        self.hold_notice();
         let line = enter && self.isle_line();
         if enter {
             let delay = if line && self.isle_opt("press") != 2 { motion.line } else { motion.hover };
@@ -1968,6 +2028,7 @@ impl App {
         if i.drag.is_some() || i.slide { return; }
         i.mouse = None;
         let leave = i.motion.leave;
+        self.hold_notice();
         self.timer(T_ISLE, leave);
         if self.isle_line() { self.island_draw(); }
     }
@@ -2015,7 +2076,7 @@ impl App {
             if !over {
                 // 要紧的提示还没看完：收起后接着显示
                 let t = i.tip.take();
-                if i.key { i.flash = t; }
+                if i.key || i.inbox.active() { i.flash = t; }
                 (self.isle.ask, self.isle.leaf) = (None, 0);
             }
             // 收起后回到最要紧的活动，不停在工具页
@@ -2052,6 +2113,7 @@ impl App {
         let m = i.surf.to_logical(x, y);
         let hit = i.hit(m);
         match (b, hit) {
+            (0, None) if !i.open && i.inbox.active() => self.isle_do(Do::Inbox),
             // 点一下胶囊立即展开；中键播放 / 暂停
             (0, None | Some(Do::Side(_) | Do::Page(_))) if !i.open => {
                 // 圆点复用展开后的页签动作。收起时要同时展开，否则暂停的音乐仍会缩回圆点。

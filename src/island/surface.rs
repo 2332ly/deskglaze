@@ -75,6 +75,7 @@ impl App {
                 json!({"items":items,"at":at,"total":total})
             }
             A::Sound if p.may("audio")=>json!({"volume":self.st.vol.map(|v|v.0),"muted":self.st.vol.map(|v|v.1),
+                "headset":s.headset.as_ref().filter(|_|p.may("devices")).map(|h|json!({"name":short(&h.name),"battery":h.battery})),
                 "items":s.outs.iter().take(6).map(|o|json!({"name":short(&o.1),"on":o.2})).collect::<Vec<_>>()}),
             A::Privacy if p.may("devices")=>json!({"mic":s.mic,"camera":s.cam,"muted":s.hush}),
             A::Clips if p.may("clipboard")=>{

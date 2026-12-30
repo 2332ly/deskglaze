@@ -15,7 +15,7 @@ type DGChrome = {
   overview?:{cpu:number;memory:number;files?:number;clipboard?:number;volume?:number|null;jobs?:number;media?:string|null;timer?:number;watch?:number};
   motion?:1;header?:number;tone?:string;
   chrome?:1;kept?:boolean;pages?:DGPage[];parts?:DGSlot[];dots?:DGSlot[];sensor?:{w:number;h:number};
-  alert?:{kind:'message'|'volume'|'power';level:number|null;sub:boolean;tip:boolean;h:number};
+  alert?:{kind:'message'|'volume'|'power';level:number|null;sub:boolean;tip:boolean;h:number;reserve?:number;stack?:number;headset?:number|null};
 };
 type DGTiming = {ms?:number;curve?:'linear'|'smooth'|'out'|'spring'};
 type DGTransition = {
@@ -39,7 +39,8 @@ type DGChromeFrame = {
   sensor?:string[];parts?:DGPart[];dots?:DGPart[];logos?:(DGRect & {index:number})[];
   alert?:{draw?:string[];icon:DGRect;title:DGRect;sub?:DGRect};
 };
-type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?:string;typography?:boolean;battery?:{level:number;charging:boolean};data?:Record<string,unknown>|null};
+type DGHeadset = {name:string;battery:Record<'left'|'right'|'case'|'single',{level:number;charging:boolean}|null>};
+type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?:string;typography?:boolean;battery?:{level:number;charging:boolean};data?:(Record<string,unknown> & {headset?:DGHeadset|null})|null};
 type DGRegion = DGRect & ({act:string;bind?:never}|{bind:string;act?:never});
 type DGSnapshot = {version:1;surface?:DGSurface;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
 type DGFrame = DGChromeFrame & {rev:number;status?:string;bodyHeight?:number;body?:string[];controls?:DGRegion[];bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};

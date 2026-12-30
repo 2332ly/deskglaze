@@ -1,5 +1,6 @@
 //! 控制中心的蓝牙二级面板。面板关闭后发送端随之释放，停止轮询。
 mod audio;
+pub mod headsets;
 mod view;
 
 use crate::{app, gear, popup::*, sys, *};
@@ -144,7 +145,7 @@ impl Panel {
     /// 离线绘制时不启动工作线程，也不向设备发命令。
     pub fn sample(scene: &str) -> Self {
         let make = |num, name: &str, category: &str, connected, pct| Device {
-            id: Some(GUID::from_u128(num)), name: name.into(), category: category.into(), connected, pct,
+            id: Some(GUID::from_u128(num)), name: name.into(), category: category.into(), connected, pct, apple: false,
         };
         let mut rows = vec![
             make(1, "Travel Mouse", "Input.Mouse", true, Some(46)),

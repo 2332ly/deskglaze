@@ -78,6 +78,14 @@ impl App {
                     _ => ("message", None, false),
                 };
                 v["alert"] = json!({"kind":kind,"level":level,"sub":sub,"tip":open,"h":TIP-8.});
+                if i.inbox.active() {
+                    let decor = i.inbox.decor();
+                    v["alert"]["reserve"] = json!(decor.width());
+                    v["alert"]["stack"] = json!(if open {0.} else {decor.extra()});
+                }
+                if matches!(f,Flash::Msg(_,_,_,_,Some(Act::Isle(Do::Headset)))) && owner.may("devices") && owner.may("audio") {
+                    v["alert"]["headset"] = json!(self.isle.headset.as_ref().and_then(|h|h.battery.level()));
+                }
             }
         }
         if open {

@@ -245,7 +245,7 @@ fn is_recent_system_note(n: &Note, now_ft: i64) -> bool {
 }
 
 // 接管系统横幅、闪烁提醒和自绘消息预览分别由各自的开关控制。
-fn banner_enabled(n: &Note, cfg: &crate::config::Opts) -> bool {
+pub(crate) fn banner_enabled(n: &Note, cfg: &crate::config::Opts) -> bool {
     if n.is_preview() { notify::preview::enabled(cfg, &n.aumid) }
     else if n.is_local() { cfg.tray_notes }
     else { cfg.own_toasts }
@@ -1286,6 +1286,7 @@ impl App {
         };
         // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
         notify::opened_match(same_app);
+        self.remove_notices(same_app);
         if exe.is_some() {
             self.pending_alerts.retain(|(p, _)| !who.same(&p.exe, p.pid));
             if !pwa { notify::seen(&who); }
@@ -1384,22 +1385,29 @@ impl App {
 
     pub fn next_toast(&mut self) {
         if self.away() { return self.home(|a| a.next_toast()); }
-        if self.toast.is_some() || self.island.as_ref().is_some_and(|i| i.busy()) && self.feat_note() { return; }
+        let queue = self.island_queue();
+        if self.toast.is_some() || !queue && self.island.as_ref().is_some_and(|i| i.busy()) && self.feat_note() { return; }
         // 插件的提醒单独排队，与「用 Dock 样式显示通知」无关。勿扰时不弹；全屏时留着，退出后再弹
         if self.cfg.dnd { self.plugins.hush(); }
-        if let Some(n) = (!self.full).then(|| self.plugins.say()).flatten() { return self.show_note(n); }
+        while let Some(n) = (!self.full).then(|| self.plugins.say()).flatten() {
+            self.show_note(n);
+            if !queue || self.toast.is_some() { return; }
+        }
         if self.cfg.dnd || self.full { notify::FRESH.lock().unwrap().clear(); return; }
         loop {
             let n = {
                 let mut f = notify::FRESH.lock().unwrap();
                 f.retain(|n| banner_enabled(n, &self.cfg));
                 if f.is_empty() { return; }
-                f.remove(0)
+                // 同一批的系统通知按新到旧排列，入岛前按到达顺序处理。
+                let next = if queue { f.iter().enumerate().min_by_key(|(_,n)|n.time).unwrap().0 } else { 0 };
+                f.remove(next)
             };
             if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { continue; }
             // 原应用的横幅还在时，只在灵动岛展示已识别的正文，避免在角落再叠一张卡片。
             if n.is_local() && !(n.is_preview() && self.island.is_some() && self.feat_note()) && self.has_own_popup(&n.sender()) { continue; }
-            return self.show_note(n);
+            self.show_note(n);
+            if !queue || self.toast.is_some() { return; }
         }
     }
     fn show_note(&mut self, n: Note) {
@@ -3619,7 +3627,11 @@ impl App {
             Act::App(t) => { self.leave = self.sub.is_some(); self.used.record(&t); tasks::launch(&t, "") }
             Act::NoteDel(i) => notify::send(notify::Cmd::Remove(i)),
             Act::NoteDelMany(v) => notify::send(notify::Cmd::RemoveMany(v)),
-            Act::NoteMute(k) => { if self.cfg.mutes.contains(&k) { self.cfg.mutes.retain(|m| *m != k) } else { self.cfg.mutes.push(k) } self.cfg.save(); }
+            Act::NoteMute(k) => {
+                if self.cfg.mutes.contains(&k) { self.cfg.mutes.retain(|m| *m != k) } else { self.cfg.mutes.push(k) }
+                self.cfg.save();
+                self.prune_notices();
+            }
             Act::AppsHide(t) => { self.cfg.hidden.push(t); self.cfg.save(); }
             Act::SetKind(t, k) => { self.cfg.kinds.retain(|x| x.0 != t); self.cfg.kinds.push((t, k)); self.cfg.save(); }
             Act::Keys(k) if !k.is_empty() => {

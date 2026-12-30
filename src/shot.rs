@@ -2079,6 +2079,27 @@ pub fn run() {
             }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
+            "islealerts" => {
+                with(|a| island::stage_for(a,"stack"));
+                pump(750);
+                save("stack");
+                with(|a| island::click_alert(a,island::Do::Dismiss));
+                pump(500);
+                with(|a| island::click_alert(a,island::Do::Inbox));
+                pump(400);
+                save("inbox");
+                with(|a| {
+                    a.untimer(app::T_ISLE);
+                    a.island.as_mut().unwrap().open = false;
+                    island::stage_for(a,"pods");
+                });
+                pump(750);
+                save("pods");
+                with(|a| island::click_alert(a,island::Do::Go));
+                pump(400);
+                save("headset");
+                say("islealerts ok".into());
+            }
             // 后台查中转站里的文件还在不在，走真实的消息
             "islegone" => { with(|a| { island::gone_for(a, true); }); pump(1500); with(|a| say(format!("不在的文件 {} 个，应为 1", island::gone_for(a, false)))); }
             // 岛的操作逐条核对

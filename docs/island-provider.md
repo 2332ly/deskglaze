@@ -18,6 +18,25 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 展开音乐页时，如果有 `media` 权限且 `surface.motion === 1`、`surface.data.wordLine` 为真，可在 `frame.layers` 中为当前行放置 `source:'media.words'` 图层。宿主按原始时间高亮这一行，其他行仍由插件绘制。没有逐字时间时，使用 `data.lyrics` 和 `data.line` 绘制普通歌词。
 
+## API 11 的耳机电量与通知
+
+配套的官方灵动岛与环轨灵动岛依赖以下扩展，DeskGlaze 0.2.7 仅支持 API 10。发布插件前先确认相应的主程序已发布。
+
+| 清单项 | 含义 |
+| --- | --- |
+| `flash_headset=1` | 需要 `island`、`audio`、`devices` 权限。允许显示蓝牙耳机电量，连接提示另外受 `flash_device` 控制。 |
+| `opt_note_mode` | 需要 `flash_note=1`、`island` 和 `notifications` 权限。`sequence` 按到达顺序展示，`merge` 保持会话顺序并更新内容，`stack` 把最近的会话提到最前，最多露出三层。省略时沿用原有通知逻辑。 |
+| `opt_note_time` | `banner` 跟随横幅，1 至 180 为独立秒数，`manual` 为手动关闭。 |
+| `flash_note_hover`、`flash_note_count`、`flash_note_glow` | 设为 1 分别启用悬停暂停、待看消息计数和边缘辉光。 |
+
+通知正文、关闭和点击动作由主程序处理。绘制 `frame.alert` 时，从宽度减去 `surface.alert.reserve`，从收起高度减去 `surface.alert.stack`，缺省均为 0。关闭只收起当前预览，数量按钮打开最近通知。队列最多保留 32 项，定时模式下排队超过 30 秒的消息不再补播。全屏、勿扰或切换提供者时清空预览。
+
+音量页的 `surface.data.headset` 含 `name` 和 `battery`。后者的 `left`、`right`、`case`、`single` 分别为左右耳、充电盒及设备整体电量。每项为 `{level,charging}` 或 `null`，电量单位为百分比。连接提示的 `surface.alert.headset` 仅提供左右耳中的较低值或整体电量。未上报时不要画成 0%。
+
+AirPods 和 Beats 的分项读数来自近距离的 BLE 被动广播，精度为 10% 一档。超过 30 秒没有新读数时退回 Windows 的设备电量。广播地址会轮换，附近的同系列耳机可能影响匹配。多副苹果耳机同时连接时不使用广播读数。插件不会收到蓝牙地址、设备容器标识或原始广播。
+
 ## 本机验证
 
 使用独立的 `APPDATA` 目录启用官方岛，设置 `idle=0`、`press=2`、`hist=1`、`avoid=0`。运行 `cargo build --features shot`，随后执行 `target\debug\deskglaze.exe --shot islepeek isleaudit`。在该目录的 `DeskGlaze` 下检查 `peek-island.bmp`、`panel-island.bmp` 和 `log.txt`。测试模拟鼠标位置，不移动系统指针。
+
+在独立配置中分别启用官方岛或环轨岛并设置 `note=1`、`note_time=manual`、`note_mode=stack` 和 `note_count=1`。执行 `target\debug\deskglaze.exe --shot islealerts`，检查日志中的 `islealerts ok` 和通知堆叠、通知页、耳机提示、音量页截图。此场景使用模拟消息和电量，真机仍需验证开盖、单耳使用、断连和重新连接。

@@ -46,6 +46,8 @@ pub struct Device {
     pub id: Option<GUID>,
     pub name: String,
     pub category: String,
+    /// 经典蓝牙服务节点里的 Apple 公司编号。仅用于辨认改名的耳机。
+    pub apple: bool,
     pub connected: bool,
     pub pct: Option<u8>,
 }
@@ -71,6 +73,7 @@ fn merge(rows: Vec<(String, Device)>) -> Vec<Device> {
         d.id = d.id.or(r.id);
         d.pct = d.pct.or(r.pct);
         d.connected |= r.connected;
+        d.apple |= r.apple;
     }
     // 先归并一个地址下的服务，再合并同一容器的经典蓝牙和低功耗地址。
     // 两类节点的枚举顺序不固定，不能在服务归并前丢失其中一个地址。
@@ -101,6 +104,7 @@ pub fn devices(details: bool) -> Vec<Device> {
         let (mut d, w) = (0, windows::core::HSTRING::from(&id));
         if unsafe { CM_Locate_DevNodeW(&mut d, PCWSTR(w.as_ptr()), 0) } != 0 { continue; }
         let mut r = Device { pct: prop(d, &BATTERY).map(|b| b[0]), connected: prop(d, &LINKED).is_some_and(|b| b[0] != 0), ..Default::default() };
+        r.apple = details && id.to_ascii_uppercase().contains("VID&0001004C");
         if id.split('\\').nth(1).is_some_and(|s| s.to_ascii_uppercase().starts_with("DEV_")) {
             r.name = string(d, &NAME).unwrap_or_default();
             if details {

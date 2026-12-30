@@ -4,6 +4,30 @@ use super::*;
 pub fn stage_for(a: &mut App, k: &str) {
     a.isle = Isle::default();
     match k {
+        "pods" | "pods-page" => {
+            use bluetooth::headsets::{Battery, Cell, Headset};
+            let h = Headset { name: "AirPods Pro 2".into(), id: None, battery: Battery {
+                left: Some(Cell { level: 80, charging: false }), right: Some(Cell { level: 60, charging: false }),
+                case: Some(Cell { level: 30, charging: true }), single: None,
+            }};
+            if k == "pods" { a.island_flash(headset::alert(&h)); }
+            else {
+                a.isle.outs = vec![("a".into(), h.name.clone(), true), ("b".into(), "Speakers".into(), false)];
+                a.isle.page = Some(A::Sound);
+                if let Some(i) = &mut a.island { i.open = true; }
+            }
+            a.isle.headset = Some(h);
+        }
+        "stack" => {
+            notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+            a.reset_notices();
+            let notes: Vec<_> = ["产品讨论", "文档评审", "设计组"].iter().enumerate().map(|(k,title)| notify::Note {
+                id: 101 + k as u32, pid: 0, app: "消息".into(), aumid: "sample.chat".into(),
+                title: title.to_string(), body: "新的耳机电量界面已就绪".into(), time:notify::now_filetime()+k as i64,
+            }).collect();
+            *notify::LIST.lock().unwrap() = notes.clone();
+            for n in notes { a.isle_note(&n); }
+        }
         "timer" => a.isle_do(Do::Timer(1500)),
         "watch" => a.isle_do(Do::Watch),
         "jobs" => a.isle.jobs = vec![Job { win: 0, name: "示例浏览器".into(), pct: 0.64, state: 2 }, Job { win: 0, name: "示例安装程序".into(), pct: 0.3, state: 8 }],
@@ -23,6 +47,24 @@ pub fn stage_for(a: &mut App, k: &str) {
         _ => {}
     }
     a.island_update();
+}
+
+/// 仅在独立的 --shot 配置下使用。走真实命中测试，不移动系统指针、不操作音频设备。
+pub fn click_alert(a: &mut App, action: Do) {
+    let i = a.island.as_ref().expect("启用灵动岛");
+    let q = i.hits.iter().find(|h| h.1 == action).expect("找不到提示按钮").0;
+    let (x,y) = (((q.x+q.w/2.)*a.scale).round() as i32, ((q.y+q.h/2.)*a.scale).round() as i32);
+    a.island_down(0,x,y);
+    a.island_up(0,x,y);
+    match action {
+        Do::Dismiss => {
+            assert_eq!(notify::LIST.lock().unwrap().len(),3);
+            assert!(a.island.as_ref().is_some_and(|i|i.inbox.active()));
+        }
+        Do::Inbox => assert!(a.isle_reads() && !a.island.as_ref().unwrap().inbox.active()),
+        Do::Go => assert!(a.island.as_ref().unwrap().open && a.stage().0 == A::Sound),
+        _ => unreachable!(),
+    }
 }
 
 /// 自检：后台查哪些文件不在了。第一次调用去查，之后返回查到几个

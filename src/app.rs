@@ -2785,7 +2785,7 @@ impl App {
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
                 self.untimer(T_FLASH);
-                self.isle_flash_end();
+                self.flash_timer();
             }
             Ev::Timer(T_BACK) => {
                 self.untimer(T_BACK);
@@ -3293,10 +3293,10 @@ impl App {
             NOTE_CLIP => { self.plugins.signal("clipboard.changed","{}"); self.isle_clip(); }
             NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
             NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
-            NOTE_RESUME=>self.plugins.signal("system.resume","{}"),
+            NOTE_RESUME=>{self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
             NOTE_SUSPEND=>self.plugins.signal("system.suspend","{}"),
-            NOTE_ATTACH=>self.plugins.signal("device.connected","{}"),
-            NOTE_DETACH=>self.plugins.signal("device.disconnected","{}"),
+            NOTE_ATTACH=>{self.refresh_headsets(); self.plugins.signal("device.connected","{}");}
+            NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}
             NOTE_SHELF => self.isle_gone(),
             NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
             NOTE_MON => self.mon_tick(),
