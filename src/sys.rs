@@ -49,20 +49,44 @@ pub fn win10() -> bool {
 /// 系统主题色，0xAABBGGRR
 pub fn accent_menu() -> Option<u32> { reg_dw(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"), w!("AccentColorMenu")) }
 pub fn transparency() -> bool { reg_dw(THEME, w!("EnableTransparency")).unwrap_or(1) != 0 }
+#[derive(Clone, Copy)]
+pub enum DarkScope { Both, Apps, System }
+
+impl From<u8> for DarkScope {
+    fn from(scope: u8) -> Self {
+        match scope { 1 => Self::Apps, 2 => Self::System, _ => Self::Both }
+    }
+}
+
+impl DarkScope {
+    // 第一项决定按钮状态和切换方向。两个模式不一致时，联动仍以 Windows 模式为准。
+    fn keys(self) -> &'static [PCWSTR] {
+        const SYSTEM: PCWSTR = w!("SystemUsesLightTheme");
+        const APPS: PCWSTR = w!("AppsUseLightTheme");
+        match self {
+            Self::Both => &[SYSTEM, APPS],
+            Self::Apps => &[APPS],
+            Self::System => &[SYSTEM],
+        }
+    }
+    pub fn active(self) -> bool { reg_dw(THEME, self.keys()[0]).unwrap_or(1) == 0 }
+    pub fn set(self, on: bool) {
+        let v = (!on) as u32;
+        unsafe {
+            for &n in self.keys() {
+                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, THEME, n, REG_DWORD.0, Some(&v as *const _ as _), 4);
+            }
+            let s = w!("ImmersiveColorSet");
+            let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.0 as isize));
+        }
+    }
+}
 /// 顶栏 / Dock 跟随「Windows 模式」
 pub fn dark() -> bool {
     if cfg!(debug_assertions) && std::env::var_os("DESKGLAZE_DARK").is_some() { return true; }
-    reg_dw(THEME, w!("SystemUsesLightTheme")).unwrap_or(1) == 0 }
-pub fn set_dark(on: bool) {
-    let v = (!on) as u32;
-    unsafe {
-        for n in [w!("SystemUsesLightTheme"), w!("AppsUseLightTheme")] {
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, THEME, n, REG_DWORD.0, Some(&v as *const _ as _), 4);
-        }
-        let s = w!("ImmersiveColorSet");
-        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.0 as isize));
-    }
+    DarkScope::System.active()
 }
+pub fn set_dark(on: bool) { DarkScope::Both.set(on); }
 
 /// (桌面总数, 当前序号)
 pub fn desktops() -> (usize, usize) {
@@ -858,6 +882,14 @@ pub(crate) fn test_window_x() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn island_dark_button_reads_and_writes_only_selected_modes() {
+        let keys = |scope| super::DarkScope::from(scope).keys().iter()
+            .map(|k| unsafe { k.to_string().unwrap() }).collect::<Vec<_>>();
+        assert_eq!(keys(0), ["SystemUsesLightTheme", "AppsUseLightTheme"]);
+        assert_eq!(keys(1), ["AppsUseLightTheme"]);
+        assert_eq!(keys(2), ["SystemUsesLightTheme"]);
+    }
     #[test]
     fn power_commands() {
         use super::shutdown_args;

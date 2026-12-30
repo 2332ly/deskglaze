@@ -48,7 +48,7 @@ impl App {
                 let n=unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 json!({"clock":crate::config::fmt_time("HH:mm",&n),"date":crate::config::fmt_time(t!("date.weekday"),&n),
                     "calendar":{"year":n.wYear,"month":n.wMonth,"day":n.wDay,"weekday":n.wDayOfWeek,"sundayFirst":self.cfg.week_sun},
-                    "timers":self.cfg.isle_timers,"dnd":self.cfg.dnd,"dark":self.g.dark,
+                    "timers":self.cfg.isle_timers,"dnd":self.cfg.dnd,"dark":sys::DarkScope::from(self.cfg.isle_dark_scope).active(),
                     "muted":self.st.vol.filter(|_|p.may("audio")).map(|v|v.1),"minutes":if s.mins==0 {15}else{s.mins}})
             }
             A::Timer=>json!({"left":s.left().unwrap_or_default().ceil(),"total":s.timer.map(|t|t.1),
@@ -202,9 +202,41 @@ impl Isle {
     }
 }
 
+// 两层矩形画出的进度条沿用插件的颜色、粗细与圆角。其他画法使用宿主的默认预览。
+fn seek_style(body: &[canvas::Op], [x, y, w, h]: [f32; 4]) -> Option<(f32, f32, f32, C, C)> {
+    use canvas::{Ink, Op::Rect};
+    body.windows(2).rev().find_map(|pair| {
+        let [Rect([left, top, width, height, radius], Ink::Rgba(bg)), Rect([fx, fy, fw, fh, _], Ink::Rgb(fg))] = pair else { return None };
+        if *left != x || *width != w || *top < y || top + height > y + h || *height <= 0.
+            || fx != left || fy != top || fh != height || *fw < 0. || *fw > w { return None; }
+        Some((top - y, *height, *radius, rgba(bg >> 8, (bg & 255) as f32 / 255.), rgba(*fg, 1.)))
+    })
+}
+
+pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R, fraction: f32, base: C, accent: C) {
+    let (offset, height, radius, bg, fg) = seek_style(body, rect)
+        .unwrap_or(((q.h / 2.).round() - 2., 4., 2., rgba(0xFFFFFF, 0.20), accent));
+    let track = R::new(q.x, q.y + offset, q.w, height);
+    // 底图可能已缓存，先擦掉整条旧进度，往回拖也能立即缩短。
+    g.fill(track.inset(-1.), 0., C { a: 1., ..base });
+    let radius = radius.clamp(0., height / 2.);
+    g.fill(track, radius, bg);
+    let w = q.w * fraction;
+    g.fill(R { w, ..track }, radius.min(w / 2.), fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seek_preview_preserves_the_providers_track_only_inside_the_binding() {
+        let ops = canvas::parse("rect 78 111 284 4 2 #FFFFFF32; rect 78 111 230 4 2 #75EAD3");
+        let (top, height, radius, _, fg) = seek_style(&ops, [78., 100., 284., 25.]).unwrap();
+        assert_eq!((top, height, radius), (11., 4., 2.));
+        assert_eq!(fg, rgba(0x75EAD3, 1.));
+        assert!(seek_style(&ops, [78., 60., 284., 25.]).is_none());
+        assert!(seek_style(&ops[..1], [78., 100., 284., 25.]).is_none());
+    }
     #[test]
     fn bindings_are_page_and_permission_scoped() {
         let s = Isle::default();

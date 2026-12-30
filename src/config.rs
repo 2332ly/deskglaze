@@ -165,7 +165,7 @@ opts! {
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4; finish = 0, 9; win_btn = 0, 2;
+        render = 0, 4; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3;
     }
 }
 
@@ -911,6 +911,12 @@ mod tests {
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");
         assert!(!old.desk_dbl && old.isle_timers && old.bar_dbl == 3);
+        assert_eq!(old.isle_dark_scope, 0);
+        for scope in 0..3 {
+            let config = Config::parse(&format!("isle_dark_scope={scope}"));
+            assert_eq!(Config::parse(&config.text()).isle_dark_scope, scope);
+        }
+        assert_eq!(Config::parse("isle_dark_scope=3").isle_dark_scope, 0);
         let c = Config::parse("desk_dbl=1\nisle_timers=0\nbar_dbl=4");
         let saved = Config::parse(&c.text());
         assert!(saved.desk_dbl && !saved.isle_timers && saved.bar_dbl == 4);

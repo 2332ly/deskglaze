@@ -93,7 +93,7 @@ pub fn audit(a: &mut App) -> Vec<String> {
     a.isle_flash_end();
     ck("提示过后还展开", snap(a) == (true, false, false, 0) && a.stage().0 == A::Tools && a.isle.keep);
     // 拖进度时先等着，松手才出
-    a.island.as_mut().unwrap().drag = Some(0.5);
+    a.island.as_mut().unwrap().drag = Some(R::new(0., 0., 100., 25.));
     a.island_flash(msg("二")); a.island_flash(msg("二")); a.island_flash(Flash::Power(50, true));
     ck("拖动时排队且合并", snap(a) == (true, false, false, 1));
     a.island.as_mut().unwrap().drag = None;

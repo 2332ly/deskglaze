@@ -1092,7 +1092,7 @@ pub fn run() {
             // 模拟主人改过文件
             "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(0); pump(1500); storewait(1); }
             "storedrop" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugDrop(v.into())))); pump(300); storewait(1); say(format!("卸载 {v}: 还在={} 旧文件夹 {}", plugin::user_dir().join(v).exists(), std::fs::read_dir(config::dir().join("plugins-old")).map(|d| d.count()).unwrap_or(0))); }
-            // 拖动进度条到 v%，松手前后各报告一次
+            // 保存拖动中及松手后插件尚未返回的第一帧，检查回拖时是否残留旧进度。
             "idrag" => with(|a| {
                 let Some(q) = a.island.as_ref().and_then(|i| i.hits.iter().find(|h| h.1 == island::Do::Seek).map(|h| h.0)) else { say("没有可拖的进度条".into()); return };
                 let s = a.scale;
@@ -1104,10 +1104,12 @@ pub fn run() {
                 a.island_leave();
                 a.island_settle();
                 a.island_move(x(to), y + 90);
-                let (d, p1) = (a.island.as_ref().and_then(|i| i.drag), media::get(|n| n.position()));
+                let (d, p1) = (a.island.as_ref().and_then(|i| i.seek_fraction()), media::get(|n| n.position()));
+                a.island.as_ref().unwrap().surf.save(&out.join("idrag-move-island.bmp"));
                 a.island_up(0, x(to), y + 90);
                 let i = a.island.as_ref().unwrap();
-                say(format!("拖动: 之前 {p0:.1?} 拖着时 {d:?} 位置未变 {p1:.1?} 松手后 {:.1?} 仍展开 {} 拖动结束 {}", media::get(|n| n.position()), i.open, i.drag.is_none()));
+                i.surf.save(&out.join("idrag-up-island.bmp"));
+                say(format!("拖动: 之前 {p0:.1?} 拖着时 {d:?} 位置未变 {p1:.1?} 松手后 {:.1?} 仍展开 {} 拖动结束 {}", media::get(|n| n.position()), i.open, i.seek_fraction().is_none()));
             }),
             // 把展开 / 收起过程隔几帧存下来
             // 等插件拨了 Dock 上的图标，连着拍下来：dockfilm:名字

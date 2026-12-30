@@ -140,6 +140,8 @@ impl Isle {
 #[derive(PartialEq)]
 enum PageKey { Activity(A), Message(Instant), Volume, Power }
 
+fn seek_at(track: R, x: f32) -> f32 { ((x - track.x) / track.w).clamp(0., 1.) }
+
 pub struct Island {
     pub surf: Surface,
     /// 当前与目标尺寸；动画期间固定的画布
@@ -190,8 +192,10 @@ pub struct Island {
     full: (f32, f32),
     /// 音乐条的位置（窗口内逻辑坐标）；live 时由单独的小图层绘制，岛本身不用跟着每帧重画
     pub eq: Option<R>,
-    /// 正在拖动进度条：0..1
-    pub drag: Option<f32>,
+    /// 按下时的进度条。插件换帧会暂时清空命中区域，拖动期间仍按原范围计算。
+    drag: Option<R>,
+    /// 松手时的进度只保留到插件交回新画面。
+    released_seek: Option<f32>,
     pub live: bool,
     /// 音乐条的颜色：随岛是黑底还是融入顶栏而变
     pub beat_c: C,
@@ -202,6 +206,9 @@ pub struct Island {
 }
 
 impl Island {
+    pub fn seek_fraction(&self) -> Option<f32> {
+        Some(seek_at(self.drag?, self.mouse?.0))
+    }
     pub(crate) fn busy_for_offer(&self) -> bool {
         self.key || self.slide || self.over.is_some() || self.drag.is_some() || self.grab.is_some()
     }
@@ -215,7 +222,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -788,6 +795,7 @@ impl App {
                 i.hits.clear();
                 i.slide = false;
                 i.drag = None;
+                i.released_seek = None;
                 i.grab = None;
                 i.over = None;
                 i.aim = None;
@@ -1380,8 +1388,13 @@ impl App {
             Do::Player => return self.isle_player(),
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
+            Do::Quick(2) => {
+                let scope = sys::DarkScope::from(self.cfg.isle_dark_scope);
+                scope.set(!scope.active());
+                return self.island_update();
+            }
             Do::Quick(k) => {
-                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
+                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
                 return self.island_draw();
             }
             Do::Focus(h) => { self.win_show(h); return; }
@@ -1606,7 +1619,8 @@ impl App {
         let mut acts: Vec<(String, Act)> = vec![];
         let eq = std::cell::Cell::new(None);
         let live = i.live && !i.moving();
-        let drag = i.drag;
+        if interactive || !big || !i.open || !matches!(act, A::Music(_)) { i.released_seek = None; }
+        let preview = i.seek_fraction().or(i.released_seek);
         // 只有一处能每帧跳动，并排时其余的停在这一刻
         let beats = |g: &Gfx, q: R| { let first = eq.get().is_none(); if first { eq.set(Some(q)); } if !live || !first { bars(g, q, &level, vol); } };
         let pic = |file:&str,sz| {
@@ -1836,7 +1850,7 @@ impl App {
                             for &(index,rect) in &f.shell.logos {
                                 if let (Some(q),Some(logo))=(chrome::region(region,rect,1.),logos.get(index)) {logo.draw(g,q);}
                             }
-                            for c in f.controls.iter().filter(|_| interactive) {
+                            for c in f.controls.iter().filter(|c| interactive || preview.is_some() && c.bind == "seek") {
                                 let [cx,cy,w,h]=c.rect;
                                 let q=R::new(region.x+cx,region.y+cy,w.min(region.w-cx),h.min(region.h-cy));
                                 if q.w<=0. || q.h<=0. {continue;}
@@ -1852,12 +1866,11 @@ impl App {
                                     let Some(d) = d else {continue};
                                     d
                                 };
-                                match d {
-                                    Do::Seek => if let Some(p)=drag {
-                                        g.fill(R::new(q.x,q.y+q.h/2.-2.,q.w*p,4.),2.,vol);
-                                    },
-                                    _ => {}
+                                if let (Do::Seek, Some(p)) = (d, preview) {
+                                    surface::draw_seek(g, &f.body, c.rect, q, p, base, vol);
                                 }
+                                // 沿用旧画面预览进度，不恢复旧按钮的点击区域。
+                                if !interactive { continue; }
                                 if over(q) {g.fill(q,8.,faint);}
                                 hits.push((q,d));
                             }
@@ -1981,7 +1994,8 @@ impl App {
             return self.isle_vol(k);
         }
         if let Some((q, _)) = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).filter(|h| b == 0 && h.1 == Do::Seek) {
-            i.drag = Some(((m.0 - q.x) / q.w).clamp(0.0, 1.0));
+            i.mouse = Some(m);
+            i.drag = Some(*q);
             unsafe { SetCapture(i.surf.hwnd); }
             self.island_draw();
             return;
@@ -2003,9 +2017,7 @@ impl App {
             return self.isle_vol((m.0 - q.x) / q.w);
         }
         if i.drag.is_some() {
-            let m = i.surf.to_logical(x, y);
-            i.mouse = Some(m);
-            if let Some((q, _)) = i.hits.iter().find(|h| h.1 == Do::Seek) { i.drag = Some(((m.0 - q.x) / q.w).clamp(0.0, 1.0)); }
+            i.mouse = Some(i.surf.to_logical(x, y));
             self.island_draw();
             return;
         }
@@ -2128,11 +2140,20 @@ impl App {
     pub fn island_up(&mut self, b: u8, x: i32, y: i32) {
         let Some(i) = &mut self.island else { return };
         i.grab = None;
-        let (vol, k) = (std::mem::take(&mut i.slide), i.drag.take());
-        if vol || k.is_some() {
+        let (vol, track) = (std::mem::take(&mut i.slide), i.drag.take());
+        if vol || track.is_some() {
             unsafe { let _ = ReleaseCapture(); }
-            if let Some(k) = k { media::seek(k as f64); }
-            self.island_draw();
+            if let Some(q) = track {
+                let m = i.surf.to_logical(x, y);
+                i.mouse = Some(m);
+                let fraction = seek_at(q, m.0);
+                i.released_seek = Some(fraction);
+                media::seek(fraction as f64);
+                self.island_update();
+                self.anim();
+            } else {
+                self.island_draw();
+            }
             self.timer(T_ISLE, 450);
             return self.isle_next();
         }
@@ -2248,6 +2269,14 @@ pub use diagnostics::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seek_tracks_both_directions_and_clamps_outside_the_bar() {
+        let track = R::new(102., 40., 320., 25.);
+        assert_eq!(seek_at(track, 342.), 0.75);
+        assert_eq!(seek_at(track, 182.), 0.25);
+        assert_eq!(seek_at(track, -1.), 0.);
+        assert_eq!(seek_at(track, 500.), 1.);
+    }
     #[test]
     fn picks_what_fits_beside() {
         // 主活动总在，顺序不变；放不下的跳过，后面窄的还能放
