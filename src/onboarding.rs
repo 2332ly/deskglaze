@@ -14,6 +14,7 @@ const LAST: usize = STEPS.len() - 1;
 const NEWS: usize = STEPS.len();
 const SYSTEM: usize = LAYOUTS.len() - 1;
 const FEATURE_VERSION: &str = env!("CARGO_PKG_VERSION");
+const PRESELECTED: [&str; 3] = ["autostart", "admin", "own_toasts"];
 
 pub fn prepare(c: &mut Config) {
     // 关掉引导也能直接用 Dock。保留 Windows 原有的任务栏和通知。
@@ -61,13 +62,13 @@ impl Guide {
         Self {
             first: true,
             layout: Some(0),
-            flags: vec![("autostart", true), ("admin", true)],
+            flags: PRESELECTED.into_iter().map(|k| (k, true)).collect(),
             ..Self::default()
         }
     }
     /// 完整设置里的修改立即生效，引导不应在最后一步覆盖它。
     pub(super) fn follow_live(&mut self, key: &str) {
-        if matches!(key, "autostart" | "admin") {
+        if PRESELECTED.contains(&key) {
             self.flags.retain(|&(k, _)| k != key);
         }
     }
@@ -120,7 +121,7 @@ impl Guide {
     fn toggle(&mut self, k: &'static str, cfg: &Config) {
         if let Some(index) = self.flags.iter().position(|v| v.0 == k) {
             // 预选值可能和系统当前值相同，取消时必须明确记录关闭。
-            if self.first && matches!(k, "autostart" | "admin") {
+            if self.first && PRESELECTED.contains(&k) {
                 self.flags[index].1 ^= true;
             } else {
                 self.flags.remove(index);
@@ -555,20 +556,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_run_preselects_both_only_in_the_draft() {
+    fn first_run_preselects_login_admin_and_notifications_only_in_the_draft() {
         let mut c = Config::default();
         prepare(&mut c);
         let d = Guide::first_run();
-        assert!(d.preview(&c).admin && d.flag("autostart", false));
-        assert!(!c.admin && !Config::parse(&c.text()).admin);
-        assert!(!d.preview(&c).own_toasts);
+        let preview = d.preview(&c);
+        assert!(preview.admin && preview.own_toasts && d.flag("autostart", false));
+        assert_eq!(d.chosen("own_toasts"), Some(true));
+        assert!(!c.admin && !c.own_toasts);
         d.apply_to(&mut c);
-        assert!(c.admin);
+        assert!(c.admin && c.own_toasts);
         assert_eq!(d.chosen("autostart"), Some(true));
         let replay = Guide::default();
         assert_eq!(replay.chosen("admin"), None);
         assert_eq!(replay.chosen("autostart"), None);
+        assert_eq!(replay.chosen("own_toasts"), None);
         assert!(!replay.flag("autostart", false));
+    }
+
+    #[test]
+    fn notification_opt_out_and_live_changes_survive_the_guide() {
+        let mut c = Config::default();
+        prepare(&mut c);
+        let mut d = Guide::first_run();
+        d.toggle("own_toasts", &c);
+        assert_eq!(d.chosen("own_toasts"), Some(false));
+        assert!(!d.preview(&c).own_toasts && d.preview(&c).admin && d.flag("autostart", false));
+        d.apply_to(&mut c);
+        assert!(!c.own_toasts && !Guide::default().preview(&c).own_toasts);
+        d.toggle("own_toasts", &c);
+        assert!(d.preview(&c).own_toasts);
+        d.follow_live("own_toasts");
+        assert_eq!(d.chosen("own_toasts"), None);
+        d.apply_to(&mut c);
+        assert!(!c.own_toasts);
     }
 
     #[test]
