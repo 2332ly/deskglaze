@@ -301,7 +301,7 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     let sub = if depth == 0 {
         get(o, "items").map(|v| list(&v, crate::plugin::MENU).iter().map(|c| line_in(c, 1)).collect()).unwrap_or_default()
     } else { vec![] };
-    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
+    Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
 pub fn parse(s: &str) -> Option<Msg> {
     let o = JsonObject::Parse(&HSTRING::from(s)).ok()?;

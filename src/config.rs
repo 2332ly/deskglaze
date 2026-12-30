@@ -75,10 +75,10 @@ fn ctl_id(i: u8) -> &'static str { CTLS.get(i as usize).map(|c| c.0).or_else(|| 
 fn find(s: &str, base: impl Fn(&str) -> Option<usize>) -> Option<u8> { let s = s.trim(); match s.strip_prefix('@') { Some(id) => own(id), None => base(s).map(|i| i as u8) } }
 
 /// 主题插件能改的外观选项（清单里写 look_名称=值）。只有长相，碰不到系统行为和隐私相关的开关
-const LOOKS: [&str; 57] = [
-    "style", "alpha", "blur", "bar_style", "bar_alpha", "panel_style", "panel_alpha", "panel_radius", "apps_style", "apps_alpha", "apps_radius", "apps_icon", "edge", "shadow", "speed",
+const LOOKS: [&str; 59] = [
+    "style", "alpha", "blur", "bar_style", "bar_alpha", "panel_style", "panel_alpha", "panel_radius", "apps_style", "apps_alpha", "apps_radius", "apps_icon", "edge", "shadow", "speed", "motion_style",
     "icon", "mag_scale", "magnify", "gap", "radius", "margin", "align", "dock_w", "dock_h", "dot_style", "dot_accent", "icon_look", "tile", "labels", "hover_box", "dim",
-    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "genie_min", "genie_open", "genie_close", "genie_tray", "wobble", "apps_view", "apps_fx", "middle", "finish",
+    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "float_islands", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "genie_min", "genie_open", "genie_close", "genie_tray", "wobble", "apps_view", "apps_fx", "middle", "finish",
 ];
 /// 主人自己改过的外观项记在这个设置里：那几项不再听主题的
 const LOOK_OWN: &str = "#look";
@@ -143,9 +143,9 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_timers = true, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_shots = false, isle_timers = true, dock_tray = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -162,7 +162,7 @@ opts! {
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
-        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
+        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; finish = 0, 9; win_btn = 0, 2;
@@ -268,6 +268,7 @@ pub struct Config {
     pub plugins: Vec<String>,
     /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
     pub plug_order: Vec<String>,
+    pub bar_keep: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
@@ -370,7 +371,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -455,6 +456,7 @@ impl Config {
                 "seconds" => secs = v == "1",
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
+                "bar_keep" => if !v.is_empty() && !c.bar_keep.iter().any(|p| p == v) { c.bar_keep.push(v.into()) },
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
@@ -526,6 +528,7 @@ impl Config {
         s += &format!("clock={}\nbar_left={}\nbar_center={}\nbar_right={}\n", self.clock, z(&self.zones[0]), z(&self.zones[1]), z(&self.zones[2]));
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
+        for p in &self.bar_keep { s += &format!("bar_keep={p}\n"); }
         for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for (key, rule) in &self.placement { s += &format!("placement={}|{key}\n", rule.encode()); }
@@ -892,6 +895,18 @@ mod tests {
         saved.genie = false;
         assert!(!saved.genie_enabled());
     }
+    #[test]
+    fn interaction_preferences_round_trip() {
+        let old = Config::parse("");
+        assert!(!old.float_islands && !old.isle_shots && old.bar_keep.is_empty());
+        assert_eq!(old.motion_style, 0);
+        let c = Config::parse("isle_shots=1\nfloat_islands=1\nmotion_style=2\nbar_keep=a\nbar_keep=a\nbar_keep=b");
+        let saved = Config::parse(&c.text());
+        assert!(saved.float_islands && saved.isle_shots);
+        assert_eq!(saved.motion_style, 2);
+        assert_eq!(saved.bar_keep, ["a", "b"]);
+    }
+
     #[test]
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");

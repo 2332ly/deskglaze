@@ -589,6 +589,8 @@ pub struct App {
     /// 各屏各边上次占用的像素
     room: Vec<[i32; 4]>,
     /// 从别处拖着东西，正停在哪个应用上
+    pub offer: crate::capture_offer::Offer,
+    pub haul: Option<crate::haul::Drag>,
     pub spring: Option<crate::drop::Spring>,
     /// 插件放在屏幕上的画布
     pub layers: Vec<crate::layer::Layer>,
@@ -833,7 +835,7 @@ fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
     crate::wall::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font);
-    fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
+    fx::SPEED.store((c.rate() * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
@@ -1150,7 +1152,7 @@ impl App {
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
-            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
+            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, haul: None, offer: Default::default(), layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
         Ok(a)
@@ -1561,6 +1563,7 @@ impl App {
         self.arts_sync();
         self.sync_dock();
         self.plug_sync();
+        if n.isle_shots != old.isle_shots { self.island_sync(); }
         if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers { self.island_update(); }
         let layer_look = |c: &Config| (
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
@@ -2357,7 +2360,7 @@ impl App {
     pub fn pop_fx(&self) {
         let motion = self.fx_ok();
         self.glide.still.set(!motion);
-        crate::fade::set(if self.cfg.panel_fx && motion { self.cfg.speed } else { 0.0 });
+        crate::fade::set(if self.cfg.panel_fx && motion { self.cfg.rate() } else { 0.0 });
     }
     pub fn tick(&mut self) {
         // 音柱跟着音乐一直在跳，不算
@@ -2653,7 +2656,9 @@ impl App {
                 }
             }
             Ev::Timer(T_FIT) => self.fit_views(),
-            Ev::Timer(T_SPRING) => self.spring_go(),
+            Ev::Timer(crate::capture_offer::TIMER) => self.offer_tick(),
+            Ev::Timer(crate::haul::TIMER) => self.on_pop(|a| a.haul_poll(false)),
+            Ev::Timer(T_SPRING) => { let to = self.mouse_view(); self.at_view(to, |a| a.spring_go()); }
             Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
@@ -2843,6 +2848,7 @@ impl App {
                 self.closed_at = Some((k, Instant::now()));
             },
             Ev::Cancel(h) => {
+                if self.haul.as_ref().is_some_and(|d| d.owner == h) { self.haul_cancel(); self.close_pop_ex(false); return; }
                 if self.layer_mouse(h, "cancel", 0) { return; }
                 if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }
                 if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
@@ -2867,6 +2873,7 @@ impl App {
 
     /// 鼠标离开一会儿了：收回 Dock 的放大、顶栏和窗口预览
     fn leave_check(&mut self) {
+        if self.haul.is_some() && matches!(&self.pop,Some(p) if matches!(p.kind,Kind::Preview(_))) { return; }
         let dock_pt = self.dock.cursor_on_dock();
         let over_dock = dock_pt.is_some();
         let over_bar = self.bar.cursor_over();

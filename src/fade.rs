@@ -90,7 +90,11 @@ impl Fade {
         self.from != (0., 0.) || self.native.is_some_and(|t| t.shrink != 0. || t.x != 0. || t.y != 0.)
     }
     /// 只在打开时选方向。尺寸异步变化时保持原来的运动轨迹。
-    pub fn style(&mut self, kind: &Kind, at: At, rect: crate::gfx::R, low: bool, full: bool, surf: &Surface) {
+    pub fn style(&mut self, kind: &Kind, at: At, rect: crate::gfx::R, cfg: &crate::config::Opts, full: bool, surf: &Surface) {
+        let low = cfg.low();
+        let travel = cfg.motion().travel;
+        let anchored = cfg.float_islands && matches!(at, At::Below(_) | At::BelowRight(_) | At::Mid(_))
+            && matches!(kind, Kind::Clock | Kind::Notes | Kind::Control | Kind::Panel(_) | Kind::Monitor | Kind::Tray | Kind::Wifi);
         let vertical = match at {
             At::Above(..) => 1.,
             At::Point(_, y) if y > rect.y + rect.h / 2. => 1.,
@@ -115,18 +119,19 @@ impl Fade {
             }),
             _ => ((0.160, 0.130), (0., 0.)),
         };
+        let offset = (offset.0 * travel, offset.1 * travel);
         self.times = times;
         self.from = if surf.heavy() { (0., 0.) } else { offset };
         self.native = None;
-        if !surf.heavy() && surf.direct() && matches!(kind, Kind::Apps | Kind::Control | Kind::Notes) {
-            let (x, y, shrink) = if matches!(kind, Kind::Apps) && !full {
+        if !surf.heavy() && surf.direct() && (anchored || matches!(kind, Kind::Apps | Kind::Control | Kind::Notes)) {
+            let (x, y, shrink) = if anchored || matches!(kind, Kind::Apps) && !full {
                 let x = match at {
                     At::Above(x, _) | At::Under(x, _) | At::Below(x) | At::BelowRight(x) | At::Mid(x) => x - rect.x,
                     _ => (1. + edge.0) * rect.w * 0.5,
                 };
                 let y = match at { At::Beside(y, ..) => y - rect.y, _ => (1. + edge.1) * rect.h * 0.5 };
                 // 围绕入口展开，大面板限制最远一边的行程。
-                let k = (34. / rect.w.max(rect.h).max(1.)).min(0.045);
+                let k = (34. / rect.w.max(rect.h).max(1.)).min(if anchored { 0.1 } else { 0.045 }) * travel;
                 (x.clamp(0., rect.w) * k, y.clamp(0., rect.h) * k, k)
             } else { (offset.0, offset.1, 0.) };
             self.native = Some(Transform { x: x * surf.scale, y: y * surf.scale, shrink });

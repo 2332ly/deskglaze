@@ -1363,6 +1363,24 @@ mod tests {
     }
 
     #[test]
+    fn assistant_status_example() {
+        let mut t = T::new("assistant-status");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let report = format!(r#"{{"label":"Build","at":{now},"state":"waiting","used":2,"limit":7}}"#);
+        plugin_file(&t.dir.join("data"), "codex.json", Some(&report)).unwrap();
+        let mut o = t.load("ai-assistant", include_str!("../examples/plugins/ai-assistant/main.js"), "\"files\",\"notifications\"");
+        if o.is_empty() { o = t.wait(); }
+        assert!(o.contains("Build") && o.contains("2/7") && o.contains("urgent"), "{o}");
+        let bar = o.lines().find_map(|line| match crate::live::parse(line)?.what {
+            crate::live::What::Out(out) => out.bar,
+            _ => None,
+        }).unwrap();
+        assert_eq!((bar.compact.as_str(), bar.priority), ("待确认", Some(100)));
+        let dismissed = t.act("ai-assistant", "codex");
+        assert!(dismissed.contains("\"island\":null") && !dismissed.contains("urgent"), "{dismissed}");
+    }
+
+    #[test]
     fn island_provider_js() {
         let mut t=T::new("custom");
         assert!(t.load("custom",include_str!("../examples/plugins/island-custom/main.js"),"\"island\"").is_empty());

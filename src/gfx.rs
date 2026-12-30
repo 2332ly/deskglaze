@@ -1010,7 +1010,11 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
     Ok(hwnd)
 }
 
-struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>> }
+/// 已提交给合成器的物理像素边界。切换模式时同时换回画刷、裁剪和子层。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GlassShape { Single([f32; 4], f32), Cards(i32, i32) }
+
+struct Glass { shape: std::cell::Cell<Option<GlassShape>>, hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>> }
 
 /// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
 struct GlassCard {
@@ -1595,7 +1599,7 @@ impl Surface {
         let clip = c.CreateRectangleClip()?;
         s.SetClip(&clip)?;
         target.SetRoot(&s)?;
-        Ok(Glass { hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
+        Ok(Glass { shape: Default::default(), hwnd, _target: target, clip, visual: s, opacity: std::cell::Cell::new(1.0), brush, cards: Default::default() })
     }
 
     /// 物理像素位置与大小；尺寸变化才重建位图
@@ -1625,23 +1629,37 @@ impl Surface {
     /// op 是模糊强度：小于 1 时与清晰的背景混合，看起来更通透
     pub fn glass(&self, r: Option<R>, rad: f32, op: f32) {
         #[cfg(feature = "shot")]
-        self.last.set((r.unwrap_or_default(), rad, op));
+        { self.kin.borrow_mut().clear(); self.last.set((r.unwrap_or_default(), rad, op)); }
         if let Some(a) = &self.acrylic { return self.frost(a, r.map(|r| (r, rad)).as_slice(), op); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         self.base.set(op);
         self.dim(gl);
         let r = r.unwrap_or_default();
-        let v = Vector2 { X: rad * s, Y: rad * s };
-        let c = &gl.clip;
-        let _ = c.SetLeft(snap(r.x * s));
-        let _ = c.SetTop(snap(r.y * s));
-        let _ = c.SetRight(snap((r.x + r.w) * s));
-        let _ = c.SetBottom(snap((r.y + r.h) * s));
-        let _ = c.SetTopLeftRadius(v);
-        let _ = c.SetTopRightRadius(v);
-        let _ = c.SetBottomLeftRadius(v);
-        let _ = c.SetBottomRightRadius(v);
+        let bounds = [r.x, r.y, r.x + r.w, r.y + r.h].map(|v| snap(v * s));
+        let shape = GlassShape::Single(bounds, rad * s);
+        if gl.shape.get() == Some(shape) { return; }
+        let previous = gl.shape.take();
+        let set = || -> Result<()> {
+            if !matches!(previous, Some(GlassShape::Single(..))) {
+                gl.visual.Children()?.RemoveAll()?;
+                gl.cards.borrow_mut().clear();
+                gl.visual.SetBrush(&gl.brush)?;
+            }
+            let c = &gl.clip;
+            let [left, top, right, bottom] = bounds;
+            c.SetLeft(left)?;
+            c.SetTop(top)?;
+            c.SetRight(right)?;
+            c.SetBottom(bottom)?;
+            let v = Vector2 { X: rad * s, Y: rad * s };
+            c.SetTopLeftRadius(v)?;
+            c.SetTopRightRadius(v)?;
+            c.SetBottomLeftRadius(v)?;
+            c.SetBottomRightRadius(v)?;
+            Ok(())
+        };
+        if set().is_ok() { gl.shape.set(Some(shape)); }
     }
 
     /// 校验主窗口及伴生玻璃窗口句柄仍然有效
@@ -1660,22 +1678,39 @@ impl Surface {
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let set = || -> Result<()> {
-            gl.visual.SetBrush(None)?;
-            gl.clip.SetLeft(0.)?;
-            gl.clip.SetTop(0.)?;
-            gl.clip.SetRight(self.w as f32)?;
-            gl.clip.SetBottom(self.h as f32)?;
-            let kids = gl.visual.Children()?;
+            let shape = GlassShape::Cards(self.w, self.h);
+            if gl.shape.get() != Some(shape) {
+                let previous = gl.shape.take();
+                if !matches!(previous, Some(GlassShape::Cards(..))) {
+                    gl.visual.SetBrush(None)?;
+                    let v = Vector2 { X: 0., Y: 0. };
+                    gl.clip.SetTopLeftRadius(v)?;
+                    gl.clip.SetTopRightRadius(v)?;
+                    gl.clip.SetBottomLeftRadius(v)?;
+                    gl.clip.SetBottomRightRadius(v)?;
+                }
+                gl.clip.SetLeft(0.)?;
+                gl.clip.SetTop(0.)?;
+                gl.clip.SetRight(self.w as f32)?;
+                gl.clip.SetBottom(self.h as f32)?;
+                gl.shape.set(Some(shape));
+            }
             let mut c = gl.cards.borrow_mut();
-            while c.len() > v.len() { if let Some(x) = c.pop() { kids.Remove(&x.visual)?; } }
-            while c.len() < v.len() {
-                let m = gl.visual.Compositor()?;
-                let (x, k) = (m.CreateSpriteVisual()?, m.CreateRectangleClip()?);
-                x.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-                x.SetBrush(&gl.brush)?;
-                x.SetClip(&k)?;
-                kids.InsertAtTop(&x)?;
-                c.push(GlassCard { visual: x, clip: k, bounds: R::default(), radius: -1., opacity: -1. });
+            if c.len() != v.len() {
+                let kids = gl.visual.Children()?;
+                while c.len() > v.len() {
+                    kids.Remove(&c.last().unwrap().visual)?;
+                    c.pop();
+                }
+                while c.len() < v.len() {
+                    let m = gl.visual.Compositor()?;
+                    let (x, k) = (m.CreateSpriteVisual()?, m.CreateRectangleClip()?);
+                    x.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+                    x.SetBrush(&gl.brush)?;
+                    x.SetClip(&k)?;
+                    kids.InsertAtTop(&x)?;
+                    c.push(GlassCard { visual: x, clip: k, bounds: R::default(), radius: -1., opacity: -1. });
+                }
             }
             for (card, (r, rad)) in c.iter_mut().zip(v) {
                 card.update(R::new(r.x * s, r.y * s, r.w * s, r.h * s), rad * s, op)?;

@@ -55,7 +55,7 @@ const RED: u32 = 0xFF453A;
 
 /// 岛上的操作
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(A), Browse, /** 收起时并排显示的一段：停留或点击都展开它 */ Side(A), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Go, /** 固定展开 */ Keep, Prefs, UpdateProvider, /** 切到播放器窗口 */ Player, Seek, Mute, Quick(u8), /** 插件页里的按钮，见 Island::acts */ El(usize), /** 打开插件自己的面板 */ Panel(usize),
+pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(A), Browse, /** 收起时并排显示的一段：停留或点击都展开它 */ Side(A), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Shot, Go, /** 固定展开 */ Keep, Prefs, UpdateProvider, /** 切到播放器窗口 */ Player, Seek, Mute, Quick(u8), /** 插件页里的按钮，见 Island::acts */ El(usize), /** 打开插件自己的面板 */ Panel(usize),
     /** 列表往前、往后翻一页 */ Leaf(bool), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
     /** 换一种写法复制，或者打开 */ ClipDo(usize), ClipPin(usize), ClipDel(usize), /** 重试刚才没复制成功的 */ Again,
     /** 用新的倒计时换掉正在走的 */ Swap, /** 不动正在走的倒计时 */ Nah, /** 自定义时长加减 */ Mins(bool),
@@ -196,6 +196,12 @@ pub struct Island {
 }
 
 impl Island {
+    pub(crate) fn busy_for_offer(&self) -> bool {
+        self.key || self.slide || self.over.is_some() || self.drag.is_some() || self.grab.is_some()
+    }
+    pub(crate) fn offering(&self) -> bool {
+        self.flash.as_ref().or(self.tip.as_ref()).is_some_and(|v| crate::capture_offer::picture(&v.0))
+    }
     pub fn new(scale: f32) -> windows::core::Result<Island> {
         let surf = Surface::bare(SURF_CLASS, false, scale)?;
         crate::drop::watch(surf.hwnd, crate::drop::Accept::Files);
@@ -222,7 +228,7 @@ impl Island {
     fn dot(&self, hit: Option<Do>) -> bool {
         !self.open && !self.moving() && matches!(hit, Some(Do::Page(_)))
     }
-    fn step(&mut self) {
+    fn step(&mut self, profile: crate::motion::Profile) {
         let now = Instant::now();
         let elapsed = self.last.replace(now).map_or_else(glide::first_dt, |t| now.duration_since(t).as_secs_f32());
         if let Some(tween) = &mut self.tween {
@@ -234,8 +240,8 @@ impl Island {
         }
         let dt = elapsed.min(0.04);
         // 展开时轻轻回弹，收起时干脆利落
-        let z = if self.springy && self.to.1 >= self.cur.1 { 0.76 } else { 1.0 };
-        let sp = fx::SPEED.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+        let z = if self.springy && self.to.1 >= self.cur.1 { profile.damping } else { 1.0 };
+        let sp = glide::speed();
         spring(&mut self.cur.0, &mut self.vel.0, self.to.0, dt * sp, z, self.motion.frequency as f32);
         spring(&mut self.cur.1, &mut self.vel.1, self.to.1, dt * sp, z, self.motion.frequency as f32);
     }
@@ -247,14 +253,7 @@ static GONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// 自检：动画每一帧的绘制毫秒数
 #[cfg(feature = "shot")]
 pub static FRAMES: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
-/// 弹簧：z 小于 1 时略微冲过头再回来
-fn spring(x: &mut f32, v: &mut f32, to: f32, dt: f32, z: f32, w: f32) {
-    // 小步积分，掉帧时也不会发散
-    let n = (dt / 0.004).ceil().max(1.0);
-    for _ in 0..n as i32 { *v += (w * w * (to - *x) - 2.0 * z * w * *v) * dt / n; *x += *v * dt / n; }
-    if (to - *x).abs() < 0.5 && v.abs() < 12.0 { (*x, *v) = (to, 0.0); }
-    *x = x.max(0.0);
-}
+use crate::motion::spring;
 
 /// 跳动的音柱：从低音到高音，高度来自正在播放的声音
 pub fn bars(g: &Gfx, r: R, v: &[f32; crate::beat::N], c: C) {
@@ -598,6 +597,7 @@ impl App {
         let i = self.island.as_ref()?;
         let h = self.isle_h();
         match &i.flash {
+            Some((f,_)) if crate::capture_offer::picture(f) => return Some((254.,h.max(54.))),
             Some((Flash::Msg(_, _, t, s, _), _)) => return Some((64.0 + ((self.g.width(t, 12.5, true) / 8.0).ceil() * 8.0).max(self.g.width(s, 11.5, false)).clamp(90.0, 300.0), if s.is_empty() { h } else { h.max(46.0) })),
             Some(_) => return Some((232.0, h)),
             None => {}
@@ -783,7 +783,15 @@ impl App {
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 复制链接时提示：只在打开时监听剪贴板
         thread_local! { static CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-        let clip = want && (self.feat("clip") || self.feat("hist"));
+        if !want || !self.cfg.isle_shots {
+            self.offer = Default::default();
+            self.untimer(crate::capture_offer::TIMER);
+            if self.island.as_ref().is_some_and(Island::offering) {
+                self.untimer(T_FLASH);
+                self.isle_flash_end();
+            }
+        }
+        let clip = want && (self.cfg.isle_shots || self.feat("clip") || self.feat("hist"));
         if !self.feat("hist") { self.isle.clips.clear(); }
         if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
@@ -930,7 +938,7 @@ impl App {
     fn isle_tell(&mut self, f: Flash, key: bool) {
         if self.away() { return self.home(|a| a.isle_tell(f, key)); }
         let on = match &f { Flash::Volume(..) => self.feat("volume"), Flash::Power(..) => self.feat("power"), _ => true };
-        let secs = match &f { Flash::Msg(_, _, _, s, go) => if go.is_some() || !s.is_empty() { self.cfg.toast_secs } else { 2.6 }, _ => 1.6 };
+        let secs = match &f { _ if crate::capture_offer::picture(&f) => 5., Flash::Msg(_, _, _, s, go) => if go.is_some() || !s.is_empty() { self.cfg.toast_secs } else { 2.6 }, _ => 1.6 };
         let Some(i) = &mut self.island else { return };
         // 正展开着用时，调音量不提示，只更新音量条
         if i.open && matches!(f, Flash::Volume(..)) { return if !i.slide { self.island_draw() }; }
@@ -986,7 +994,7 @@ impl App {
             if !self.island.as_ref().is_some_and(Island::moving) { return; }
         }
         if let Some(i) = &mut self.island {
-            i.step();
+            i.step(self.cfg.motion());
         }
         self.island_draw();
         #[cfg(feature = "shot")]
@@ -1075,6 +1083,8 @@ impl App {
     /// 复制了网址：点一下打开
     pub fn isle_clip(&mut self) {
         // 密码管理器等声明「不要记录」的内容，历史和链接提示都不碰
+        self.offer_begin();
+        if !self.feat("hist") && !self.feat("clip") {return;}
         let Some(t) = tasks::clip_note() else { return };
         if self.feat("hist") {
             let v = &mut self.isle.clips;
@@ -1348,6 +1358,7 @@ impl App {
             Do::ClipDel(k) => if k < s.clips.len() { s.clips.remove(k); },
             Do::Again => { if let Some(t) = s.again.take() { self.isle_copy(t, t!("island.copied")); } return; }
             Do::ClearClips => s.clips.clear(),
+            Do::Shot => { self.offer_save(false); return; }
             Do::Go => {
                 let keep = s.keep;
                 let a = self.island.as_mut().and_then(|i| { i.key = false; i.flash.take().or(i.tip.take()) }).and_then(|f| match f.0 { Flash::Msg(_, _, _, _, a) => a, _ => None });
@@ -1647,7 +1658,8 @@ impl App {
             if fade { g.layer(shape, &path, show * turn); } else { g.clip(Some(shape)); }
             let x = r.x + 18.0;
             if let Some(f) = flash {
-                if f.paint(g,r,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {hits.push((r,Do::Go));}
+                if crate::capture_offer::picture(f) { self.offer.paint(g,r); hits.push((r,Do::Shot)); }
+                else if f.paint(g,r,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {hits.push((r,Do::Go));}
             } else if big {
                 let (iw, y0) = (r.w - 36.0, r.y + HEAD + header);
                 if let Some(image)=&layer {g.image(image,R::new(r.x,r.y,r.w,HEAD+header+height),1.);}
@@ -1798,7 +1810,8 @@ impl App {
                 // 展开时的提示：在最下面一行，点了和收起时的提示一样
                 if let Some(f) = tip {
                     let q = R::new(r.x + 12.0, r.y + r.h - TIP, r.w - 24.0, TIP - 8.0);
-                    if f.paint(g,q,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {
+                    if crate::capture_offer::picture(f) { self.offer.paint(g, q); hits.push((q, Do::Shot)); }
+                    else if f.paint(g,q,s,shell.and_then(|f|f.alert.as_ref()),logo.as_ref()) {
                         if over(q) {g.fill(q,12.,faint);}
                         hits.push((q,Do::Go));
                     }
@@ -1899,7 +1912,7 @@ impl App {
             self.island_draw();
             return;
         }
-        i.grab = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).filter(|h| b == 0 && matches!(h.1, Do::File(_) | Do::CopyFiles)).map(|h| (x, y, h.1));
+        i.grab = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).filter(|h| b == 0 && matches!(h.1, Do::File(_) | Do::CopyFiles | Do::Shot)).map(|h| (x, y, h.1));
     }
     /// 音量条拖到了哪里
     fn isle_vol(&mut self, v: f32) {
@@ -1926,6 +1939,7 @@ impl App {
         if let Some((gx, gy, d)) = i.grab {
             if (x - gx).abs() + (y - gy).abs() > 8 {
                 i.grab = None;
+                if d == Do::Shot { return self.offer_save(true); }
                 let i_hwnd = i.surf.hwnd.0 as isize;
                 // 按住的那个在勾选里：勾选的一起走
                 let one = match d { Do::File(k) => self.isle.shelf.get(k).filter(|f| !self.isle.pick.contains(f)).cloned(), _ => None };
@@ -1972,6 +1986,7 @@ impl App {
         let (line, press) = (self.isle_line(), self.isle_opt("press"));
         let click_only = press == 1 && (!line || self.isle_opt("context") == 1);
         let Some(i) = &mut self.island else { return };
+        if i.flash.as_ref().is_some_and(|(f,_)| crate::capture_offer::picture(f)) { return; }
         // 拖着文件离开了：恢复原来的样子
         if let Some((_, was)) = i.over {
             if !i.leaving { return; }

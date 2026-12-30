@@ -35,6 +35,7 @@ mod glance;
 mod gfx;
 mod hang;
 mod glide;
+mod motion;
 mod helper;
 mod iconset;
 mod hot;
@@ -68,6 +69,8 @@ mod seek;
 mod popup;
 mod placement;
 mod preview;
+mod haul;
+mod capture_offer;
 mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
@@ -267,12 +270,14 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEWHEEL => emit(Ev::Wheel(id, (wp.0 >> 16) as i16 as i32)),
         WM_KEYDOWN => { emit(Ev::Key(id, wp.0 as u16)); }
         WM_SYSKEYDOWN if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
-            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_ESCAPE | VK_RETURN | VK_DELETE | VK_TAB) {
+            if switcher::filter_key(wp.0 as u16) || matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_ESCAPE | VK_RETURN | VK_DELETE | VK_TAB) {
                 emit(Ev::Key(id, wp.0 as u16));
             } else {
                 return DefWindowProcW(h, m, wp, lp);
             }
         }
+        WM_SYSCHAR if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst)
+            && (wp.0 <= 127 && switcher::filter_key((wp.0 as u8).to_ascii_uppercase() as u16)) => {}
         WM_KEYUP | WM_SYSKEYUP if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
             if matches!(VIRTUAL_KEY(wp.0 as u16), VK_MENU | VK_LMENU | VK_RMENU) && !winkey::alt_still_down() {
                 emit(Ev::AltTabUp(0));
