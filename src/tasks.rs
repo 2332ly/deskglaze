@@ -519,6 +519,64 @@ fn lost(h: HWND) -> bool {
     let Some(r) = place_of(h) else { return false };
     unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() }
 }
+// A maximized window can legitimately extend past rcWork by its invisible resize
+// borders. Correct only the visible title bar, keeping those borders and the
+// original restore rectangle intact. All coordinates are desktop pixels.
+fn restored_bounds(screen: RECT, work: RECT, outer: RECT, visible: RECT, reserved: i32) -> Option<RECT> {
+    if reserved <= 0 || work.top - screen.top < reserved || visible.top >= work.top - 1
+        || visible.top < screen.top - 2 || visible.left > work.left + 2 || visible.right < work.right - 2
+        || visible.bottom < work.bottom - 2 || visible.bottom > screen.bottom + 2
+        || visible.left < screen.left - 2 || visible.right > screen.right + 2 { return None; }
+    let top = outer.top + (work.top - visible.top);
+    let bottom = outer.bottom + (work.bottom - visible.bottom);
+    (bottom > top).then_some(RECT { top, bottom, ..outer })
+}
+
+/// A delayed Electron restore can overwrite the initial maximized position.
+/// Watch only a Dock-initiated restore, never run DWM calls on the UI thread.
+pub fn watch_restore(id: isize, monitor: isize, reserved: i32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if cfg!(feature = "shot") || reserved <= 0 { return; }
+    let pid = crate::taskbar::pid_of(hw(id));
+    if pid == 0 { return; }
+    let token = LAST.fetch_add(1, Relaxed).wrapping_add(1);
+    let _ = std::thread::Builder::new().name("restore-bounds".into()).spawn(move || unsafe {
+        let h = hw(id);
+        let active = || LAST.load(Relaxed) == token && crate::taskbar::pid_of(h) == pid;
+        let ready = || active() && !IsIconic(h).as_bool() && IsZoomed(h).as_bool()
+            && IsWindowVisible(h).as_bool() && GetForegroundWindow() == h
+            && MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0 as isize == monitor
+            && WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32).contains(WS_CAPTION | WS_THICKFRAME);
+        let mut checked = None;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            if !active() { return; }
+            if !ready() {
+                if checked.is_some() || (!IsIconic(h).as_bool() && !IsZoomed(h).as_bool()) { return; }
+                continue;
+            }
+            let mut outer = RECT::default();
+            let Some((screen, work)) = crate::view::area_of(monitor) else { return };
+            if GetWindowRect(h, &mut outer).is_err() { return; }
+            // Common case: the frame is already correct. Never query DWM
+            // again unless the application or Explorer changes the geometry.
+            if checked == Some((outer, work)) { continue; }
+            checked = Some((outer, work));
+            if outer.top >= work.top || work.top - screen.top < reserved { continue; }
+            let mut visible = RECT::default();
+            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut visible as *mut _ as _, size_of::<RECT>() as u32).is_err() { return; }
+            let Some(r) = restored_bounds(screen, work, outer, visible, reserved) else { continue };
+            let mut current = RECT::default();
+            if !ready() || GetWindowRect(h, &mut current).is_err() || current != outer
+                || crate::view::work_of(monitor) != Some(work) { return; }
+            let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            return;
+        }
+    });
+}
+
 /// 把窗口放回工作区：尺寸还能用就保持原大小并居中，过小或超出屏幕时改成大约 1100×760
 fn fit_back(normal: RECT, work: RECT) -> RECT {
     let ww = (work.right - work.left).max(1);
@@ -1812,11 +1870,7 @@ pub fn window_aspect(h: isize, iconic: bool) -> Option<f32> {
     unsafe {
         let w = hw(h);
         if !iconic {
-            let mut ef = RECT::default();
-            if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
-                let (ew, eh) = (ef.right - ef.left, ef.bottom - ef.top);
-                if ew >= 16 && eh >= 16 { return Some(ew as f32 / eh as f32); }
-            }
+            // 这里只估算卡片宽度。界面线程不等待 DWM，实际画面由后台按源尺寸等比放入。
             let mut wr = RECT::default();
             if GetWindowRect(w, &mut wr).is_ok() {
                 let (rw, rh) = (wr.right - wr.left, wr.bottom - wr.top);
@@ -2058,6 +2112,18 @@ mod tests {
         assert!(lost_on(r(4000, 4000, 5100, 4760), &screens));
     }
 
+    #[test]
+    fn restore_only_repairs_visible_overlap_on_the_target_monitor() {
+        let s = RECT { left: -3840, top: -200, right: 0, bottom: 1960 };
+        let work = RECT { top: -155, bottom: 1846, ..s };
+        let raw = RECT { left: -3852, top: -212, right: 12, bottom: 1972 };
+        let expected = RECT { top: -167, bottom: 1858, ..raw };
+        assert_eq!(restored_bounds(s, work, raw, s, 45), Some(expected));
+        assert_eq!(restored_bounds(s, work, expected, work, 45), None);
+        assert_eq!(restored_bounds(s, work, raw, RECT { right: -500, ..s }, 45), None);
+        assert_eq!(restored_bounds(s, s, raw, s, 45), None);
+        assert_eq!(restored_bounds(s, work, raw, s, 0), None);
+    }
     #[test]
     fn puts_lost_windows_back_inside_the_work_area() {
         let work = r(0, 40, 1920, 1040);

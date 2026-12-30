@@ -78,6 +78,9 @@ impl Thumb {
     pub fn new(id: isize, src: HWND, at: DWM_THUMBNAIL_PROPERTIES) -> Thumb { Thumb { id, src, at } }
     pub fn src(&self) -> HWND { self.src }
     pub fn query_size(&self) -> Option<SIZE> { unsafe { DwmQueryThumbnailSourceSize(self.id).ok() } }
+    pub fn opacity(&mut self, opacity: u8) -> bool {
+        self.update(DWM_THUMBNAIL_PROPERTIES { opacity, ..self.at })
+    }
     pub fn update(&mut self, at: DWM_THUMBNAIL_PROPERTIES) -> bool {
         if same_thumb_props(&self.at, &at) { return true; }
         if unsafe { DwmUpdateThumbnailProperties(self.id, &at) }.is_ok() {
@@ -87,35 +90,19 @@ impl Thumb {
             false
         }
     }
-    pub fn fade(&mut self, a: f32) {
-        let op = (a * 255.0) as u8;
-        if self.at.opacity == op { return; }
-        let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: op, ..Default::default() };
-        if unsafe { DwmUpdateThumbnailProperties(self.id, &p) }.is_ok() {
-            self.at.opacity = op;
-        }
-    }
-    fn onto(&self, h: HWND, a: f32) -> Option<Thumb> {
-        unsafe {
-            let id = DwmRegisterThumbnail(h, self.src).ok()?;
-            let t = Thumb { id, src: self.src, at: self.at };
-            DwmUpdateThumbnailProperties(id, &DWM_THUMBNAIL_PROPERTIES { opacity: (a * 255.0) as u8, ..self.at }).ok()?;
-            Some(t)
-        }
-    }
 }
 impl Drop for Thumb { fn drop(&mut self) { unsafe { let _ = DwmUnregisterThumbnail(self.id); } } }
 
-/// 已经关掉、还在淡出的面板。thumbs 排在前面：先注销缩略图，再销毁窗口
+/// 已经关掉、还在淡出的面板。先取消后台缩略图请求，再销毁窗口
 type KindId = std::mem::Discriminant<crate::popup::Kind>;
-struct Ghost { kind: Option<KindId>, thumbs: Vec<Thumb>, surf: Surface, fade: Fade }
+struct Ghost { kind: Option<KindId>, thumbs: Vec<crate::preview::Live>, surf: Surface, fade: Fade }
 
 /// 面板要销毁了：接过它的画面继续淡出
-pub fn bury(surf: &mut Surface, thumbs: &[Thumb], mut fade: Fade, kind: Option<KindId>) {
+pub fn bury(surf: &mut Surface, thumbs: &[crate::preview::Live], mut fade: Fade, kind: Option<KindId>) {
     if !on() || !surf.shown.get() || fade.gone() { return; }
     let Some(surf) = surf.ghost() else { return };
     let a = fade.pose(surf.scale).0;
-    let thumbs = thumbs.iter().filter_map(|t| t.onto(surf.hwnd, a)).collect();
+    let thumbs = thumbs.iter().map(|t| t.onto(surf.hwnd, a)).collect();
     fade.leave();
     GHOSTS.with(|g| g.borrow_mut().push(Ghost { kind, surf, thumbs, fade }));
 }

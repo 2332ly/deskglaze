@@ -349,6 +349,9 @@ impl App {
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
             // 几个中文输入法都显示「中」，靠图标区分
             "ime" if !st.ime.is_empty() => {
+                if !c.pinyin_icon && st.tip.is_some_and(sys::Tip::ms_pinyin) {
+                    return ime_pieces(&st.ime, "", None, c.bar_bold, |s| g.width(s, f, c.bar_bold));
+                }
                 let icon = self.ime_icon().map(|_| c.bar_icon + 1.0);
                 // 还在读图标时先不画名字，避免闪烁。
                 let loading = icon.is_none() && self.ime_key().is_some_and(|(k, _)| !self.icons.missing(&k));

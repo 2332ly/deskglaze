@@ -111,6 +111,61 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            // Exercise real popup routing without sending any keys to the desktop.
+            "panelanchors" => {
+                let mut binding = 0;
+                with(|a| {
+                    a.cfg.hotkeys.push(config::Hotkey { keys: "win".into(), target: ":apps".into(), args: String::new() });
+                    binding = a.cfg.hotkeys.len();
+                });
+                for _ in 0..2 {
+                    emit(Ev::Hotkey(binding));
+                    pump(200);
+                    with(|a| a.on_pop(|a| {
+                        let p = a.pop.as_mut().expect("Win should open the launcher");
+                        assert!(matches!(p.kind, popup::Kind::Apps));
+                        // Model a Dock move between the two key presses.
+                        p.at = popup::At::Point(77., 88.);
+                    }));
+                    emit(Ev::Hotkey(binding));
+                    pump(180);
+                    with(|a| a.on_pop(|a| assert!(a.pop.is_none(), "Win should close the launcher")));
+                }
+                with(|a| {
+                    a.cfg.hotkeys.pop();
+                    let old = a.cfg.notes_pos;
+                    let hits = a.bar.hits.clone();
+                    for (pos, left) in [(0, false), (1, true), (2, true)] {
+                        a.cfg.notes_pos = pos;
+                        a.bar.hits = vec![(gfx::R::new(20., 0., 24., 30.), bar::Hit::Bell)];
+                        a.open_notes();
+                        let p = a.pop.as_ref().unwrap();
+                        let mid = a.screen.left + (a.screen.right - a.screen.left) / 2;
+                        assert_eq!(p.surf.x + p.surf.w / 2 < mid, left);
+                        a.close_pop();
+                    }
+                    a.cfg.notes_pos = old;
+                    a.bar.hits = hits;
+                    if a.cfg.dock_pos == 3 && !a.cfg.low() {
+                        if let Some(plate) = a.dock.visible_plate() {
+                            let center = ((plate.left + plate.right) / 2 - a.screen.left) as f32 / a.scale;
+                            let right = (a.screen.right - a.screen.left) as f32 / a.scale - 8.;
+                            for anchor in [popup::At::Mid(center), popup::At::BelowRight(right)] {
+                                a.open_control(anchor);
+                                let p = a.pop.as_ref().unwrap();
+                                let pad = (popup::M * a.scale).round() as i32;
+                                let overlap = p.surf.x + pad < plate.right && p.surf.x + p.surf.w - pad > plate.left;
+                                let top = if overlap { a.ceiling(false) } else { a.cfg.bar_top() };
+                                let expected = a.screen.top + ((top + 6.) * a.scale).round() as i32;
+                                assert!((p.surf.y + pad - expected).abs() <= 1);
+                                say(format!("control overlap={overlap} top={expected}"));
+                                a.close_pop();
+                            }
+                        }
+                    }
+                });
+                say("panelanchors ok".into());
+            }
             "guide" => {
                 use settings::onboarding::Action;
                 let mut old = None;

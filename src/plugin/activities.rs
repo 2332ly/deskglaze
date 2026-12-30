@@ -16,8 +16,8 @@ impl Host {
                 "value":line.value,"canvas":!p.isle_draw().is_empty()}))
         }).collect()
     }
-    // Keep the previous drawing for one revision while the provider refreshes
-    // the same page. The native hit regions are only live on the current revision.
+    // Keep the last rendered revision while the same view refreshes. Native
+    // hit regions stay disabled until the provider catches up.
     pub fn island_frame(&self) -> Option<&std::sync::Arc<super::Frame>> {
         self.isle()?
             .ext
@@ -25,9 +25,11 @@ impl Host {
             .filter(|f| f.rev == self.island_rev || Some(f.rev) == self.island_pending)
     }
     fn next_view(&mut self, view: (String, String, bool, u32, u32)) {
-        self.island_pending =
-            (!self.island_snapshot.is_empty() && self.island_view == view)
-                .then_some(self.island_rev);
+        // Several state changes may arrive before a single render completes.
+        // Never advance the fallback to a revision that was only requested.
+        self.island_pending = if !self.island_snapshot.is_empty() && self.island_view == view {
+            self.island_frame().map(|f| f.rev)
+        } else { None };
         self.island_view = view;
         self.island_rev = self.island_rev.wrapping_add(1);
     }
@@ -174,12 +176,21 @@ mod tests {
     fn pending_layout_never_leaks_to_another_page() {
         let mut h = Host::default();
         let view = |page: &str| (":tools".to_string(), page.to_string(), true, 480, 160);
+        h.list.push(plug(ISLE, "api=10\nprovides=island-host"));
         h.next_view(view("timer"));
         h.island_snapshot = "first".into();
+        h.list[0].ext.apply(Some(json!({"frame":{"rev":1,"bodyHeight":120}})));
+        for _ in 0..3 {
+            h.next_view(view("timer"));
+            assert_eq!(h.island_frame().unwrap().rev, 1);
+            assert_ne!(h.island_rev, 1);
+        }
+        h.list[0].ext.apply(Some(json!({"frame":{"rev":4,"bodyHeight":100}})));
         h.next_view(view("timer"));
-        assert_eq!(h.island_pending, Some(1));
+        assert_eq!(h.island_frame().unwrap().rev, 4);
         h.next_view(view("home"));
-        assert_eq!(h.island_pending, None);
+        h.next_view(view("home"));
+        assert!(h.island_frame().is_none());
     }
 
     #[test]

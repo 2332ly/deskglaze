@@ -1489,6 +1489,7 @@ impl App {
             r.head(t!("set.modules"));
             self.board(r);
             r.note(t!("set.modules.note"));
+            r.flip(t!("set.pinyin.icon"), "pinyin_icon");
             return;
         }
         if r.sec == 3 {
@@ -1761,6 +1762,9 @@ impl App {
     }
 
     fn tab_note(&self, r: &mut Rows) {
+        r.head(t!("notes.title"));
+        r.pick(t!("set.notes.position"), "notes_pos", &[t!("set.right.side"), t!("set.left.side"), t!("set.notes.follow")]);
+        r.note(t!("set.notes.note"));
         r.head(t!("set.banner"));
         r.flip(t!("set.toasts"), "own_toasts");
         r.flip(t!("set.dnd"), "dnd");
@@ -1773,7 +1777,6 @@ impl App {
         r.switch(t!("set.chat.dingtalk"), t!("set.chat.preview"), self.cfg.preview_dingtalk, Act::Toggle("preview_dingtalk"));
         r.switch(t!("set.chat.flash"), t!("set.chat.sub"), self.cfg.tray_notes, Act::Toggle("tray_notes"));
         r.switch(t!("set.chat.blink"), t!("set.chat.blink.sub"), self.cfg.tray_blink, Act::Toggle("tray_blink"));
-        r.note(t!("set.notes.note"));
     }
 
     /// 多显示器：每块屏各自开关顶栏、Dock

@@ -848,10 +848,17 @@ fn tap_before_up(mod_vk: VIRTUAL_KEY, ext: bool, vk: VIRTUAL_KEY) -> bool {
     unsafe { SendInput(&v, size_of::<INPUT>() as i32) == v.len() as u32 }
 }
 
-/// 在 Win 松开之前插进 TAP 键
+// 注册的热键可能被系统直接消费，开始菜单看不到它。先用未注册的
+// 掩码键打断单按，再松开 Win，最后才触发面板热键，避免焦点切换时漏出 Win。
+const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xFF);
+fn solo_keys(win: VIRTUAL_KEY) -> [(VIRTUAL_KEY, KEYBD_EVENT_FLAGS); 5] {
+    let down = KEYBD_EVENT_FLAGS(0);
+    let up = KEYEVENTF_KEYUP;
+    [(MASK, down), (MASK, up), (win, up | KEYEVENTF_EXTENDEDKEY), (TAP, down), (TAP, up)]
+}
 fn release(win: VIRTUAL_KEY) -> bool {
-    let mk = |k, f| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: f, dwExtraInfo: MARK, ..Default::default() } } };
-    let v = [mk(TAP, KEYBD_EVENT_FLAGS(0)), mk(TAP, KEYEVENTF_KEYUP), mk(win, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
+    let v = solo_keys(win).map(|(k, f)| INPUT { r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: f, dwExtraInfo: MARK, ..Default::default() } } });
     unsafe { SendInput(&v, size_of::<INPUT>() as i32) == v.len() as u32 }
 }
 
@@ -1428,12 +1435,24 @@ mod tests {
         assert!(!looks_fullscreen(false, false, true, false, false, false, part, mon));
     }
 
+    #[test]
+    fn mask_is_unbound_and_win_is_up_before_each_toggle() {
+        for win in [VK_LWIN, VK_RWIN] {
+            assert_ne!(MASK, TAP);
+            assert_ne!(MASK, ALT_TAP);
+            assert!((0..4).all(|i| MASK != double_vk(i)));
+            let keys = solo_keys(win);
+            assert_eq!(keys.map(|k| k.0), [MASK, MASK, win, TAP, TAP]);
+            assert_eq!(keys.map(|k| k.1.contains(KEYEVENTF_KEYUP)), [false, true, true, false, true]);
+        }
+    }
+
     /// 真的按一下 Win 键，会影响当前桌面，只手动运行：cargo test live_tap -- --ignored
     #[test]
     #[ignore]
     fn live_tap() {
         unsafe {
-            RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, TAP.0 as u32).unwrap();
+            RegisterHotKey(None, 1, MOD_NOREPEAT, TAP.0 as u32).unwrap();
             set(true, false);
             assert_ne!(THREAD.load(SeqCst), 0);
             let hits = || {
@@ -1448,6 +1467,9 @@ mod tests {
             crate::tasks::keys(&[VK_LWIN]);
             let one = hits();
             let front = GetForegroundWindow();
+            crate::tasks::keys(&[VK_RWIN]);
+            let two = hits();
+            assert_eq!(GetForegroundWindow(), before);
             // F24 没有对应的系统组合键
             crate::tasks::keys(&[VK_LWIN, VK_F24]);
             let combo = hits();
@@ -1455,7 +1477,7 @@ mod tests {
             set(false, false);
             let _ = UnregisterHotKey(None, 1);
             println!("前台 {before:?} -> {front:?} {}", crate::tasks::class_of(front));
-            assert_eq!((one, combo, stuck), (1, 0, false));
+            assert_eq!((one, two, combo, stuck), (1, 1, 0, false));
             assert_eq!(before, front, "开始菜单仍然弹出了");
         }
     }

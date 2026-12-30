@@ -11,7 +11,6 @@ use crate::notify::Note;
 use crate::tasks;
 use crate::*;
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Dwm::*;
 
 pub const M: f32 = 12.0;
 thread_local! { static SPACE_ATE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) }; }
@@ -169,6 +168,21 @@ pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
         }
         None => (184.0, 112.0),
     }
+}
+
+fn notes_anchor(position: u8, width: f32, bell: R) -> At {
+    if position == 1 || position == 2 && bell.w > 0. && bell.x + bell.w / 2. < width / 2. {
+        At::Below(8.)
+    } else {
+        At::BelowRight(width - 8.)
+    }
+}
+
+// The Dock plate is in desktop pixels, while the panel is relative to this monitor.
+// Use the clamped panel body, excluding its transparent shadow.
+fn covers_dock(plate: Option<RECT>, origin: i32, scale: f32, left: f32, width: f32) -> bool {
+    let px = |x: f32| origin + (x * scale).round() as i32;
+    plate.is_some_and(|r| px(left) < r.right && px(left + width) > r.left)
 }
 
 /// 当前媒体会话是否属于这个窗口所在的应用（桌面应用比 exe 名，打包应用比 AUMID）
@@ -352,7 +366,7 @@ pub struct Popup {
     glancing: isize,
     /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
     pub pull: Option<crate::fan::Pull>,
-    thumbs: Vec<crate::fade::Thumb>,
+    thumbs: Vec<crate::preview::Live>,
     pub fade: crate::fade::Fade,
     /// 面板里的过渡：滚动、换页、滑动、高亮。设置窗口有自己的一份（App::glide）
     pub go: crate::glide::Glide,
@@ -1392,7 +1406,8 @@ impl App {
     pub fn open_notes(&mut self) {
         notify::send(notify::Cmd::Sync);
         let w = (self.screen.right - self.screen.left) as f32 / self.scale;
-        self.toggle(Kind::Notes, At::BelowRight(w - 8.0));
+        let bell = if self.cfg.bar_on() { self.bar.rect(&Hit::Bell) } else { R::default() };
+        self.toggle(Kind::Notes, notes_anchor(self.cfg.notes_pos, w, bell));
     }
     /// 是否点在设置窗口的标题区
     pub fn on_title(&self, x: i32, y: i32) -> bool {
@@ -1451,7 +1466,16 @@ impl App {
         let (ox, oy, sw, sh, top) = there.map_or((0.0, 0.0, sw, sh, top), |(b, k)| (b.x, b.y, b.w, b.h, k.y - b.y));
         let at = match p.at { At::Free(x, y) => At::Free(x - ox, y - oy), At::Point(x, y) => At::Point(x - ox, y - oy), At::Side(l, r, y) => At::Side(l - ox, r - ox, y - oy), a => a };
         // 顶栏在底部时向上弹出
-        let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
+        let clamp_x = |x: f32| x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0));
+        let hang = |x: f32, gap: f32| {
+            let y = if self.cfg.low() {
+                sh - self.cfg.bar_bot() - gap - h
+            } else if self.cfg.dock_on() && self.cfg.dock_pos == 3
+                && !covers_dock(self.dock.visible_plate(), self.screen.left, s, clamp_x(x) + M, w) {
+                self.cfg.bar_top() + gap
+            } else { top + gap };
+            (x, y - M)
+        };
         // 全屏的应用面板铺满屏幕
         let full = matches!(p.kind, Kind::Apps) && self.view() == 2;
         let spot = matches!(p.kind, Kind::Apps) && self.view() == 6;
@@ -1465,9 +1489,9 @@ impl App {
         } else {
             match if full { At::Center } else { at } {
                 _ if spot => ((sw - fw) / 2.0, sh * 0.20),
-                At::Below(x) => (x - M, hang(4.0)),
-                At::BelowRight(x) => (x - w - M, hang(6.0)),
-                At::Mid(x) => (x - fw / 2.0, hang(6.0)),
+                At::Below(x) => hang(x - M, if matches!(p.kind, Kind::Notes) { 6. } else { 4. }),
+                At::BelowRight(x) => hang(x - w - M, 6.),
+                At::Mid(x) => hang(x - fw / 2.0, 6.),
                 At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
                 At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
                 At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
@@ -1488,7 +1512,7 @@ impl App {
         } else if matches!(p.at, At::Free(..)) {
             (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0))
         } else {
-            (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
+            (clamp_x(x), y.max(0.0))
         };
         let (x, y) = (x + ox, y + oy);
         let was = (p.surf.w, p.surf.h);
@@ -1640,44 +1664,16 @@ impl App {
         if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
         let mut prev = std::mem::take(&mut p.thumbs);
         let opacity = (p.surf.fx.get().0 * 255.0) as u8;
-        let build_at = |sz: SIZE, r: R| {
-            let k = (r.w / sz.cx as f32).min(r.h / sz.cy as f32);
-            let (tw, th) = (sz.cx as f32 * k, sz.cy as f32 * k);
-            let (tx, ty) = (r.x + (r.w - tw) / 2.0, r.y + (r.h - th) / 2.0);
-            DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                rcDestination: RECT {
-                    left: (tx * s).round() as i32,
-                    top: (ty * s).round() as i32,
-                    right: ((tx + tw) * s).round() as i32,
-                    bottom: ((ty + th) * s).round() as i32,
-                },
-                opacity, fVisible: true.into(), ..Default::default()
-            }
-        };
         for (src, r, iconic) in thumbs {
-            let src_hw = tasks::hw(src);
-            if let Some(pos) = prev.iter().position(|t| t.src() == src_hw) {
+            let slot = crate::preview::Slot::Card { r, scale: s, iconic };
+            let t = if let Some(pos) = prev.iter().position(|t| t.matches(p.surf.hwnd, src)) {
                 let mut t = prev.swap_remove(pos);
-                if let Some(sz) = t.query_size().filter(|sz| valid_thumb_size(sz.cx, sz.cy, iconic)) {
-                    if t.update(build_at(sz, r)) {
-                        p.thumbs.push(t);
-                        continue;
-                    }
-                }
-            }
-            unsafe {
-                let Ok(t) = DwmRegisterThumbnail(p.surf.hwnd, src_hw) else { continue };
-                let sz = DwmQueryThumbnailSourceSize(t).unwrap_or_default();
-                if valid_thumb_size(sz.cx, sz.cy, iconic) {
-                    let at = build_at(sz, r);
-                    if DwmUpdateThumbnailProperties(t, &at).is_ok() {
-                        p.thumbs.push(crate::fade::Thumb::new(t, src_hw, at));
-                        continue;
-                    }
-                }
-                let _ = DwmUnregisterThumbnail(t);
-            }
+                t.layout(slot, opacity);
+                t
+            } else {
+                crate::preview::Live::new(p.surf.hwnd, src, slot, opacity)
+            };
+            p.thumbs.push(t);
         }
     }
 
@@ -1879,6 +1875,10 @@ impl App {
                         }
                         PrevSrc::LiveDwm => {
                             if !g.dry.get() {
+                                // DWM 忙时仍显示应用图标，实时画面到达后自动盖住它。
+                                if let Some(ic) = &app_icon {
+                                    g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
+                                }
                                 if let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
                                     let scale = (t.w / a).min(t.h);
                                     let (iw, ih) = (a * scale, scale);
@@ -4097,6 +4097,29 @@ fn _i(_: Instant) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notes_follow_the_local_bell_without_changing_toasts() {
+        let left = R::new(110., 0., 30., 30.);
+        let right = R::new(950., 0., 30., 30.);
+        assert!(matches!(notes_anchor(0, 1000., left), At::BelowRight(992.)));
+        assert!(matches!(notes_anchor(1, 1000., right), At::Below(8.)));
+        assert!(matches!(notes_anchor(2, 1000., left), At::Below(8.)));
+        for b in [right, R::default()] {
+            assert!(matches!(notes_anchor(2, 1000., b), At::BelowRight(992.)));
+        }
+        let c = crate::config::Config::parse("notes_pos=2\ntoast_pos=1");
+        assert_eq!((c.notes_pos, c.toast_pos), (2, 1));
+    }
+    #[test]
+    fn top_dock_only_displaces_overlapping_panels() {
+        let plate = Some(RECT { left: -1500, right: -900, top: 45, bottom: 140 });
+        let hit = |x| covers_dock(plate, -2400, 1.5, x, 300.);
+        assert!(!hit(300.));
+        assert!(hit(301.));
+        assert!(hit(999.));
+        assert!(!hit(1000.));
+        assert!(!covers_dock(None, -2400, 1.5, 600., 300.));
+    }
     #[test]
     fn ime_unavailable_offers_switch() {
         let menu = super::ime_unavailable_menu();
