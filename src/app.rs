@@ -1577,7 +1577,7 @@ impl App {
         self.sync_dock();
         self.plug_sync();
         if n.isle_shots != old.isle_shots { self.island_sync(); }
-        if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers { self.island_update(); }
+        if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers || n.isle_dark_scope != old.isle_dark_scope { self.island_update(); }
         let layer_look = |c: &Config| (
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
@@ -2822,6 +2822,7 @@ impl App {
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, &mut self.layers);
                 self.plugins.theme(self.g.dark);
+                if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
                 self.layer_redraw();
                 self.redraw_all();
             }

@@ -230,7 +230,10 @@ pub fn session() -> Option<Session> { ACTIVE.lock().unwrap().clone() }
 pub fn seek(k: f64) {
     // 先按新位置显示，播放器稍后上报的真实位置会再校正
     if let Some(n) = NOW.lock().unwrap().as_mut() { (n.pos, n.at) = (k * n.dur, Some(Instant::now())); }
-    if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Seek(k)); } }
+    #[cfg(feature = "shot")]
+    if FAKE.load(Relaxed) { return; }
+    if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Seek(k)); }
+}
 pub fn playing() -> bool { get(|n| n.playing).unwrap_or(false) }
 
 impl Now {
@@ -406,8 +409,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let mut msg = Msg::Session;
     #[allow(unused_assignments)]
     'work: loop {
-        // 播放器常一次触发好几个事件，合并处理
-        std::thread::sleep(Duration::from_millis(40));
+        // 播放器常一次触发好几个事件，合并处理。用户主动跳转时直接发给播放器。
+        if !matches!(msg, Msg::Seek(_)) { std::thread::sleep(Duration::from_millis(40)); }
         let (mut props, mut state, mut again, mut stop) = (false, false, false, false);
         let mut results = Vec::new();
         let mut poll = false;
