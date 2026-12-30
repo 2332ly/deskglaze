@@ -27,6 +27,8 @@ const DOUBLE_MS: u64 = 400;
 
 /// 钩子线程的编号，0 表示没开
 static THREAD: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(test, not(feature = "shot")))]
+pub(crate) fn test_hook_ready() -> bool { THREAD.load(SeqCst) != 0 }
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static DOUBLE_UI: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_IDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];

@@ -1027,6 +1027,8 @@ fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
 
 #[cfg(all(test, not(feature = "shot")))]
 mod switcher_bench;
+#[cfg(all(test, not(feature = "shot")))]
+mod switcher_live;
 
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
