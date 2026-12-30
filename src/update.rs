@@ -325,6 +325,26 @@ fn mv(a: &Path, b: &Path) -> std::io::Result<()> {
     std::fs::rename(a, b)
 }
 
+/// 扫描器可能短暂独占刚写完的文件。只重试读取，内容一旦不一致就停止。
+fn verify_written(data: &[u8], mut read: impl FnMut() -> std::io::Result<Vec<u8>>) -> Result<(), String> {
+    let mut wait = [80, 160, 320, 640, 1000].into_iter();
+    loop {
+        match read() {
+            Ok(b) if b == data => return Ok(()),
+            Ok(_) => return Err(t!("update.err.guard").into()),
+            Err(e) => {
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = wait.next() {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err(t!("update.err.read", e));
+            }
+        }
+    }
+}
+
 /// 换上新的 exe，旧的留在旁边。任何一步失败都回到原样
 fn swap(exe: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -335,7 +355,7 @@ fn swap(exe: &Path, data: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         return Err(if e.kind() == std::io::ErrorKind::PermissionDenied { t!("update.err.denied").into() } else { t!("store.err.write", e) });
     }
-    let r = if std::fs::read(&new).is_ok_and(|b| b == data) { mv(exe, &old).map_err(|e| t!("update.err.swap", e)) } else { Err(t!("update.err.guard").into()) };
+    let r = verify_written(data, || std::fs::read(&new)).and_then(|()| mv(exe, &old).map_err(|e| t!("update.err.swap", e)));
     if r.is_err() { let _ = std::fs::remove_file(&new); return r; }
     if let Err(e) = mv(&new, exe) {
         let back = mv(&old, exe);
@@ -1090,6 +1110,15 @@ pub mod tests {
         c.kill().unwrap();
         c.wait().unwrap();
         std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn readback_retries_only_locks_and_never_accepts_changed_bytes() {
+        let mut reads = [Err(std::io::Error::from_raw_os_error(32)), Ok(b"new".to_vec())].into_iter();
+        assert!(verify_written(b"new", || reads.next().unwrap()).is_ok());
+        let mut reads = [Ok(b"bad".to_vec())].into_iter();
+        assert_eq!(verify_written(b"new", || reads.next().unwrap()).unwrap_err(), t!("update.err.guard"));
+        let mut reads = [Err(std::io::Error::from_raw_os_error(2))].into_iter();
+        assert_ne!(verify_written(b"new", || reads.next().unwrap()).unwrap_err(), t!("update.err.guard"));
     }
     #[test]
     fn replace_fails() {
