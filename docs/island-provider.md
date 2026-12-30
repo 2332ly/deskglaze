@@ -4,6 +4,8 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 | 选项 | 取值和行为 |
 | --- | --- |
+| `opt_left`、`opt_right`、`opt_third`、`opt_fourth` | 0 留空，1 时钟，2 日期和星期，3 天气，4 CPU，5 内存，6 电量，7 仅日期，8 仅星期。已有配置的 2 保持原格式。 |
+| `opt_forecast=1` | 展开后提供 `weather` 页。通过 `opt_city` 指定城市。未填写、加载中或失败时返回 `city` 和 `message`。成功时返回 `city`、`temp`、`feels`、`day`、`code`、`name`、`days`。每一天含 `today`、`date`、`weekday`、`code`、`name`、`low`、`high`。温度为摄氏度，体感可能为空。绑定 `prefs` 进入插件设置。 |
 | `opt_context` | 设为 1 时接收 `surface.context`。包含预览状态、最大化、遮挡、穿透和应用文件名，文件名需要 `window` 权限。 |
 | `opt_press` | 0 悬停展开，1 点击展开，2 悬停细线预览、点击展开。旧提供者的点击模式仍可悬停细线展开。 |
 | `opt_avoid` | 0 保持原样，1 在灵动岛所在屏幕全屏或前台窗口与岛重叠时收为细线，2 同时让鼠标穿透，按住 Shift 一秒可恢复交互。普通最大化本身不触发避让。全屏时两种模式的细线均不拦截输入。 |

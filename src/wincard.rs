@@ -6,6 +6,7 @@ use crate::gfx::{rgba, Al, Gfx, C, R};
 use crate::{fx, tasks};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
@@ -61,9 +62,30 @@ pub struct CardParts {
     pub close: Option<R>,
 }
 
+/// 面板仅保留备用位图。弱引用用于区分同一窗口的新旧帧，不阻止像素缓存淘汰。
+pub(crate) type ShotBitmaps<T = ID2D1Bitmap> = RefCell<HashMap<isize, Option<(Weak<Vec<u8>>, T)>>>;
+
+fn cached_shot<T: Clone>(cache: &ShotBitmaps<T>, hwnd: isize, shot: Option<tasks::Shot>,
+    upload: impl FnOnce(u32, u32, &[u8]) -> Option<T>) -> Option<T> {
+    let Some((w, h, pixels)) = shot else {
+        cache.borrow_mut().remove(&hwnd);
+        return None;
+    };
+    if let Some(Some((old, bitmap))) = cache.borrow().get(&hwnd) {
+        if old.as_ptr() == Arc::as_ptr(&pixels) { return Some(bitmap.clone()); }
+    }
+    let bitmap = upload(w, h, &pixels);
+    cache.borrow_mut().insert(hwnd, bitmap.clone().map(|b| (Arc::downgrade(&pixels), b)));
+    bitmap
+}
+
+pub(crate) fn shot_bitmap(cache: &ShotBitmaps, g: &Gfx, hwnd: isize) -> Option<ID2D1Bitmap> {
+    cached_shot(cache, hwnd, tasks::shot(hwnd), |w, h, px| g.bitmap_wh(w, h, px))
+}
+
 #[derive(Debug, Default)]
 pub struct CardCache {
-    pub shot_bmps: RefCell<HashMap<isize, Option<ID2D1Bitmap>>>,
+    pub shot_bmps: ShotBitmaps,
     pub icon_bmps: RefCell<HashMap<isize, ID2D1Bitmap>>,
 }
 
@@ -339,16 +361,7 @@ pub fn draw_card(
                     g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
                 }
             } else {
-                let cached = cache.shot_bmps.borrow().get(&hwnd).cloned();
-                let shot_bmp = match cached {
-                    Some(b) => b,
-                    None => {
-                        let loaded = tasks::shot(hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten();
-                        cache.shot_bmps.borrow_mut().insert(hwnd, loaded.clone());
-                        loaded
-                    }
-                };
-                if let Some(b) = shot_bmp {
+                if let Some(b) = shot_bitmap(&cache.shot_bmps, g, hwnd) {
                     let sz = unsafe { b.GetPixelSize() };
                     let (pw, ph) = (sz.width as f32, sz.height as f32);
                     if pw > 0.0 && ph > 0.0 {
@@ -471,6 +484,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_bitmap_reuses_only_the_same_frame_and_does_not_pin_pixels() {
+        let cache = ShotBitmaps::<u8>::default();
+        let frame = |v| (1, 1, Arc::new(vec![v; 4]));
+        let old = frame(1);
+        let weak = Arc::downgrade(&old.2);
+        let uploads = std::cell::Cell::new(0);
+        let draw = |source| cached_shot(&cache, 7, source, |_, _, pixels| {
+            uploads.set(uploads.get() + 1);
+            Some(pixels[0])
+        });
+        assert_eq!(draw(Some(old.clone())), Some(1));
+        assert_eq!(draw(Some(old)), Some(1));
+        assert_eq!(uploads.get(), 1);
+        assert!(weak.upgrade().is_none());
+        let new = frame(2);
+        assert_eq!(draw(Some(new.clone())), Some(2));
+        assert_eq!(uploads.get(), 2);
+        cache.borrow_mut().clear();
+        assert_eq!(draw(Some(new)), Some(2));
+        assert_eq!(uploads.get(), 3);
+        assert_eq!(draw(None), None);
+        assert!(cache.borrow().is_empty());
+    }
 
     fn mk_win(hwnd: isize) -> tasks::Win {
         tasks::Win { hwnd, ..Default::default() }

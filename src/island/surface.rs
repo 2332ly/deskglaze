@@ -115,6 +115,7 @@ impl App {
                 "headset":s.headset.as_ref().filter(|_|p.may("devices")).map(|h|json!({"name":short(&h.name),"battery":h.battery})),
                 "items":s.outs.iter().take(6).map(|o|json!({"name":short(&o.1),"on":o.2})).collect::<Vec<_>>()}),
             A::Privacy if p.may("devices")=>json!({"mic":s.mic,"camera":s.cam,"muted":s.hush}),
+            A::Weather if self.isle_opt("forecast") == 1 => crate::weather::details(self.isle_option("city")),
             A::Clips if p.may("clipboard")=>{
                 let (range,at,total)=smart::leaf(s.clips.len(),CLIP_PAGE,s.leaf);
                 let smart=self.cfg.val(plugin::ISLE_PREFS,plugin::ISLE_SMART)!=Some("0");
@@ -196,6 +197,7 @@ impl Isle {
         };
         let s = self;
         Some(match (a, key) {
+            (A::Weather, "prefs") => Do::Prefs,
             (A::Tools, "quick")
                 if k < 6 && (k != 1 || p.may("audio")) && (k < 3 || p.may("window")) =>
             {

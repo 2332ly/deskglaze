@@ -175,6 +175,10 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            "checksettings" => {
+                with(|a| a.check_settings_layouts());
+                say(format!("设置入口验证通过，共 {} 套布局", layout::LAYOUTS.len()));
+            }
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);
@@ -1927,6 +1931,15 @@ pub fn run() {
                     pump(500);
                 }
             }
+            "isleclips" => {
+                let mut key = 0;
+                with(|a| {
+                    key = a.cfg.hotkeys.iter().position(|h| h.target == island::CLIPS_KEY).unwrap() + 1;
+                });
+                emit(Ev::Hotkey(key));
+                pump(800);
+                with(|a| say(format!("剪贴板快捷键 {:?} open={}", a.isle_now().0.first(), a.island.as_ref().is_some_and(|i| i.open))));
+            }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             // 配合外部测试窗口核对最大化、遮挡、全屏及跨屏切换后的实际绘制和命中状态。
             "isleavoid" => {
@@ -2337,8 +2350,8 @@ pub fn run() {
                 say(format!("打开: {}", state()));
                 let naming = |act: &popup::Act| matches!(act, popup::Act::Plug(id) if id == plugin::MAC_NAMES);
                 if k == "marketnav" {
-                    // 外观主题 → 颜色与字体，未访问插件中心也能找到开关。
-                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(200))));
+                    // 系统 → 常规，未访问插件中心也能找到开关。
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(settings::SYS))));
                     pump(200);
                     with(|a| assert!(a.prefs.as_ref().unwrap().find(&naming).is_some()));
                 }
@@ -2387,7 +2400,7 @@ pub fn run() {
             // WebDAV 走一遍：填好、上传、改掉设置、恢复。v 是本机测试服务器的地址
             "dav" => {
                 let idle = || { let t = Instant::now(); while !dav::state().busy.is_empty() && t.elapsed().as_secs() < 30 { pump(50); } pump(300); };
-                with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(10))); });
+                with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(settings::BACKUP))); });
                 for (k, t) in [(dav::URL, v), (dav::USER, "u"), (dav::PASS, "p")] {
                     with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(input::Edit::Replace(t)); a.commit(); }));
                 }

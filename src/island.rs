@@ -73,11 +73,12 @@ pub enum Flash { Volume(f32, bool), Power(u8, bool), /** 图标 颜色 标题 �
 
 /// 一个活动，展开后也是一页
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum A { Timer, Watch, Job(usize), Music(usize), Plug(usize), Privacy, Shelf, Clips, /** 最近的通知 */ Notes, Tools, /** 输出设备和音量 */ Sound, /** 没有任务在进行时，看结束了的 */ Past, /** 正拖着文件经过 */ Drop }
+pub enum A { Timer, Watch, Job(usize), Music(usize), Plug(usize), Privacy, Shelf, Clips, Weather, /** 最近的通知 */ Notes, Tools, /** 输出设备和音量 */ Sound, /** 没有任务在进行时，看结束了的 */ Past, /** 正拖着文件经过 */ Drop }
 
 #[derive(Clone, PartialEq, Debug)]
 struct Job { win: isize, name: String, pct: f32, state: u32 }
 
+pub const CLIPS_KEY: &str = ":island-clips";
 static NEXT_CLIP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 剪贴板图片内容（附带单调唯一编号用于 GPU 缩略图缓存键）
@@ -652,6 +653,7 @@ impl App {
         if self.audio.is_some() || self.isle.headset.is_some() { o.push(A::Sound); }
         o.push(A::Shelf);
         if self.feat("hist") { o.push(A::Clips); }
+        if self.isle_opt("forecast") == 1 && self.isle_opt("scene") == 1 { o.push(A::Weather); }
         o.push(A::Notes);
         o
     }
@@ -666,7 +668,7 @@ impl App {
                 && !self.acts().iter().any(|a| matches!(a, A::Plug(_))))
     }
     fn isle_line(&self) -> bool { self.isle_quiet() && !self.island.as_ref().is_some_and(|i| i.open) }
-    /// 平常显示的内容。1 时钟 2 日期 3 天气 4 处理器 5 内存 6 电量
+    /// 旧配置的 2 一直表示日期和星期。7 和 8 可独立排列，也可只选其中一项。
     fn isle_rest(&self) -> Vec<String> {
         // 不显示就不取，天气也不联网
         if !self.feat("idle") && !self.island.as_ref().is_some_and(|i| i.peek) { return vec![]; }
@@ -677,16 +679,9 @@ impl App {
         v.iter().copied().filter_map(|k| Some(match k {
             1 => crate::config::fmt_time("HH:mm", &n),
             2 => crate::config::fmt_time(t!("date.weekday"), &n),
-            3 => {
-                let city = self.isle_option("city");
-                match crate::weather::get(city) {
-                    Ok(Some(w)) => format!("{}° {}", w.temp, crate::weather::name(w.code)),
-                    Ok(None) if city.trim().is_empty() => t!("island.city").into(),
-                    Ok(None) => t!("island.weather.wait").into(),
-                    Err(crate::weather::Error::City) => t!("island.weather.city").into(),
-                    Err(crate::weather::Error::Offline) => t!("island.weather.offline").into(),
-                }
-            }
+            7 => crate::config::fmt_time(t!("date.day"), &n),
+            8 => crate::config::fmt_time("ddd", &n),
+            3 => crate::weather::summary(self.isle_option("city")),
             4 => format!("CPU {}%", load.0),
             5 => t!("island.memory", load.1),
             6 => format!("{}%", self.st.battery?.0),
@@ -774,7 +769,7 @@ impl App {
         let bold = self.cfg.bar_bold;
         let tw = |s: &str, step: f32| (self.g.width(s, 12.5, bold) / step).ceil() * step;
         match a {
-            A::Tools | A::Clips | A::Notes | A::Sound | A::Past | A::Drop => {
+            A::Tools | A::Clips | A::Weather | A::Notes | A::Sound | A::Past | A::Drop => {
                 let min = self.isle_opt("min_width").min(600) as f32;
                 let width = if self.isle.rest.is_empty() { 80.0 } else {
                     self.isle.rest.iter().map(|s| tw(s, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0
@@ -1349,7 +1344,7 @@ impl App {
             self.draw_bar();
             self.anim();
         }
-        if self.island.as_ref().is_some_and(|i| i.open) && matches!(self.stage().0,A::Music(_) | A::Tools)
+        if self.island.as_ref().is_some_and(|i| i.open) && matches!(self.stage().0,A::Music(_) | A::Tools | A::Weather)
             || media::playing() && self.island.as_ref().is_some_and(|i| !i.open && i.flash.is_none()) && self.isle_hears() {
             self.island_update();
         }
@@ -1574,6 +1569,30 @@ impl App {
         true
     }
 
+    pub(crate) fn isle_clips_available(&self) -> bool {
+        self.feat("hist") && self.plugins.isle().is_some_and(|p| p.may("clipboard"))
+    }
+    /// 全局热键不接管 Win+V，也不自动启用历史。给鼠标移入面板留出时间。
+    pub(crate) fn toggle_isle_clips(&mut self) {
+        if self.full || !self.isle_clips_available() { return; }
+        let Some(i) = &mut self.island else { return };
+        if i.over.is_some() || i.slide.is_some() || i.drag.is_some() || i.offering() { return; }
+        if i.open && self.isle.page == Some(A::Clips) {
+            i.open = false;
+            self.isle.keep = false;
+            self.isle.page = None;
+            self.isle.leaf = 0;
+            if i.key || i.inbox.active() { i.flash = i.tip.take(); }
+            self.untimer(T_ISLE);
+            self.island_update();
+            return self.anim();
+        }
+        if let Some(flash) = i.flash.take() { i.tip = Some(flash); }
+        self.open_island_page(A::Clips);
+        self.isle_top();
+        self.timer(T_ISLE, 5000);
+    }
+
     fn open_island_page(&mut self, page: A) {
         let Some(i) = &mut self.island else { return };
         i.open = true;
@@ -1701,7 +1720,7 @@ impl App {
                 if let Some(id) = id { self.run(Act::PlugPage(id)); }
                 return;
             }
-            Do::Player => return self.isle_player(),
+            Do::Player => { self.show_player(); return; }
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
             Do::Quick(2) => {
@@ -1799,15 +1818,17 @@ impl App {
     }
 
     /// 切到正在播放的应用；它收在托盘里时重新打开
-    fn isle_player(&mut self) {
-        let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return };
-        if let Some(h) = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| w.hwnd) { return self.win_show(h); }
+    pub(crate) fn show_player(&mut self) -> bool {
+        let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return false };
+        if let Some(h) = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| w.hwnd) { self.win_show(h); return true; }
         if let Some((exe,_)) = tray::live_entries().into_iter().find(|(exe,id)| same_app(&app,exe,id)) {
-            if let Some((h,uid)) = tray::target_for(&exe) { return self.dock_wake(exe,h,uid); }
+            if let Some((h,uid)) = tray::target_for(&exe) { self.dock_wake(exe,h,uid); return true; }
         }
-        if app.contains('!') { return tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); }
+        if app.contains('!') { tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); return true; }
         let it = crate::dock::flat(&self.dock.items).find(|i| same_app(&app, &i.target, &i.key)).cloned();
-        if let Some(it) = it { self.start_app(&it); }
+        let Some(it) = it else { return false };
+        self.start_app(&it);
+        true
     }
 
     /// 自检：([主活动, 小圆点…], 音乐条之外的页签, 能点的元素)
@@ -2564,7 +2585,7 @@ impl App {
                 (self.isle.ask, self.isle.leaf) = (None, 0);
             }
             // 收起后回到最要紧的活动，不停在工具页
-            if !over && self.isle.page.is_some_and(|a| self.isle.lead.is_some() || matches!(a, A::Tools | A::Clips | A::Notes | A::Shelf | A::Sound | A::Past) || self.minor(a)) { self.isle.page = None; }
+            if !over && self.isle.page.is_some_and(|a| self.isle.lead.is_some() || matches!(a, A::Tools | A::Clips | A::Weather | A::Notes | A::Shelf | A::Sound | A::Past) || self.minor(a)) { self.isle.page = None; }
             if !over { self.isle_preview_hide(); }
             self.island_update();
             self.anim();

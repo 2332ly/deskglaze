@@ -224,10 +224,10 @@ impl Guide {
         let hover = |q: R| q.has(p.mouse.0, p.mouse.1);
         let white = rgba(0xFFFFFF, 1.0);
         let title = if news { t!("guide.news") } else { tr(STEPS[self.step]) };
-        g.text(title, R::new(cx + 22.0, M + 9.0, w - 178.0, 34.0), 19.0, true, Al::L, g.fg());
+        g.text(title, R::new(cx + 22.0, M + 9.0, w - 178.0, 34.0), PAGE_TITLE, true, Al::L, g.fg());
         let side = R::new(M + 12.0, M + TOP, SIDE - 24.0, 34.0);
         let caption = if news { format!("DeskGlaze  {FEATURE_VERSION}") } else { format!("{}    {} / {}", t!("guide.short"), self.step + 1, STEPS.len()) };
-        g.text(&caption, side, 13.0, true, Al::C, g.fg());
+        g.text(&caption, side, LABEL_SIZE, true, Al::C, g.fg());
         if !news {
             let dy = ((h - 98.0) / STEPS.len() as f32).min(48.0);
             for (i, label) in STEPS.iter().enumerate() {
@@ -237,7 +237,7 @@ impl Guide {
                 let cy = q.y + q.h / 2.0;
                 g.circle(q.x + 20.0, cy, 10.0, if on { white } else { g.track() });
                 g.text(&(i + 1).to_string(), R::new(q.x + 9.0, cy - 11.0, 22.0, 22.0), 12.0, true, Al::C, if on { g.accent } else { g.fg2() });
-                g.text(tr(label), R::new(q.x + 40.0, q.y, q.w - 43.0, q.h), 13.0, on, Al::L, if on { white } else { g.fg() });
+                g.text(tr(label), R::new(q.x + 40.0, q.y, q.w - 43.0, q.h), LABEL_SIZE, on, Al::L, if on { white } else { g.fg() });
                 hits.push((q, Act::Guide(Action::Step(i))));
             }
         } else {
@@ -249,7 +249,7 @@ impl Guide {
             let q = R::new(x, y, width, 34.0);
             if primary { g.fill(q, 10.0, g.accent); } else { plate(g, q, 10.0); }
             if hover(q) { g.fill(q, 10.0, g.hover()); }
-            g.text(t, q, 13.0, primary, Al::C, if primary { white } else { g.fg() });
+            g.text(t, q, CONTROL_SIZE, primary, Al::C, if primary { white } else { g.fg() });
             hits.push((q, Act::Guide(a)));
         };
         let end = cx + w - 18.0;
@@ -276,8 +276,8 @@ const SPOTS: [(&str, &str, usize, usize); 7] = [
 impl Rows<'_> {
     fn guide_text(&mut self, text: &str) {
         self.end();
-        for line in crate::panel::wrap_kept(self.g, text, 13.0, self.w - 48.0, usize::MAX).iter() {
-            self.g.text(line, R::new(self.cx + 24.0, self.y, self.w - 48.0, 21.0), 13.0, false, Al::L, self.g.fg2());
+        for line in crate::panel::wrap_kept(self.g, text, LABEL_SIZE, self.w - 48.0, usize::MAX).iter() {
+            self.g.text(line, R::new(self.cx + 24.0, self.y, self.w - 48.0, 21.0), LABEL_SIZE, false, Al::L, self.g.fg2());
             self.y += 21.0;
         }
         self.y += 12.0;
@@ -354,6 +354,8 @@ impl App {
                 r.guide_switch("hide_taskbar", t!("set.taskbar"), t!("help.taskbar"), o.hide_taskbar);
                 if o.dock {
                     r.guide_switch("autohide", t!("set.dock.hide"), t!("set.dock.hide.note"), o.autohide);
+                }
+                if o.dock || o.bar {
                     r.guide_switch("previews", t!("set.previews"), t!("help.previews"), o.previews);
                 }
                 r.guide_switch("win", t!("guide.win"), t!("guide.win.tip"), d.flag("win", self.cfg.apps_key() == "win"));
@@ -385,7 +387,7 @@ impl App {
             }
             NEWS => {
                 r.guide_text(t!("guide.news.tip"));
-                for (name, tip, tab) in [("guide.short","guide.news.start",ABOUT), ("tab.layout","guide.news.layout",100), ("tab.switcher","guide.news.switch",SWITCHER), ("guide.backup","guide.news.backup",SYS)] {
+                for (name, tip, tab) in [("guide.short","guide.news.start",ABOUT), ("tab.layout","guide.news.layout",100), ("tab.switcher","guide.news.switch",SWITCHER), ("guide.backup","guide.news.backup",BACKUP)] {
                     r.info(tr(name), t!("guide.configure"), Some(Act::Guide(Action::Settings(tab))));
                     r.guide_text(tr(tip));
                 }
@@ -501,7 +503,7 @@ impl App {
             let pic = R::new(q.x+12.0,q.y+16.0,48.0,62.0);
             g.fill(pic,12.0,rgba(color,1.0));
             g.glyph(icon,pic,25.0,rgba(0xFFFFFF,1.0));
-            g.text(tr(title),R::new(q.x+72.0,q.y+14.0,w-82.0,22.0),14.0,true,Al::L,g.fg());
+            g.text(tr(title),R::new(q.x+72.0,q.y+14.0,w-82.0,22.0),GROUP_TITLE,true,Al::L,g.fg());
             for (j,line) in crate::panel::wrap_kept(g,tr(tip),12.0,w-82.0,2).iter().enumerate() {
                 g.text(line,R::new(q.x+72.0,q.y+40.0+j as f32*18.0,w-82.0,18.0),12.0,false,Al::L,g.fg2());
             }

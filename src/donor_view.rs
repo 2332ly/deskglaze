@@ -33,10 +33,10 @@ impl App {
             g.wash(card, 15.0, &[rgba(orange, 0.15), rgba(0xFFB452, 0.05), rgba(orange, 0.025)]);
             g.stroke(card.inset(0.5), 14.5, rgba(orange, 0.24), 1.0);
             let title = t!("support.thanks");
-            let tw = g.width(title, 21.0, true).ceil();
+            let tw = g.width(title, PAGE_TITLE, true).ceil();
             let x = mid - (tw + 32.0) / 2.0;
-            g.glyph(TABS[SUPPORT].1, R::new(x, y + 14.0, 24.0, 30.0), 21.0, rgba(orange, 1.0));
-            g.text(title, R::new(x + 32.0, y + 14.0, tw + 4.0, 30.0), 21.0, true, Al::L, g.fg());
+            g.glyph(TABS[SUPPORT].1, R::new(x, y + 14.0, 24.0, 30.0), PAGE_TITLE, rgba(orange, 1.0));
+            g.text(title, R::new(x + 32.0, y + 14.0, tw + 4.0, 30.0), PAGE_TITLE, true, Al::L, g.fg());
             for (i, text) in intro.iter().enumerate() {
                 g.text(text, R::new(card.x, y + 47.0 + i as f32 * 19.0, width, 19.0), 12.5, false, Al::C, g.fg2());
             }
@@ -52,9 +52,9 @@ impl App {
                 if q.y < r.bot && q.y + q.h > r.top {
                     if let Some(b) = self.icons.art(g, key, png, (QR * self.scale).round() as i32) { g.image(&b, q, 1.0); }
                 }
-                let w = g.width(label, 13.0, true).ceil();
+                let w = g.width(label, LABEL_SIZE, true).ceil();
                 g.circle(cx - w / 2.0 - 4.0, qr_y + QR + 26.0, 3.5, rgba(color, 1.0));
-                g.text(label, R::new(cx - w / 2.0 + 6.0, qr_y + QR + 15.0, w + 4.0, 22.0), 13.0, true, Al::L, g.fg());
+                g.text(label, R::new(cx - w / 2.0 + 6.0, qr_y + QR + 15.0, w + 4.0, 22.0), LABEL_SIZE, true, Al::L, g.fg());
             }
             for (i, text) in note.iter().enumerate() {
                 g.text(text, R::new(card.x, note_y + i as f32 * 17.0, width, 17.0), 11.5, false, Al::C, g.fg2());
@@ -158,10 +158,10 @@ impl App {
         g.stroke(face.inset(-3.0), size / 2.0 + 3.0, rgba(tone, 0.68), 1.5);
         self.donor_face(r, q, face, d);
         let line = |y, h| R::new(q.x + 8.0, face.y + size + y, q.w - 16.0, h);
-        let label = crate::panel::wrap_kept(g, name(d), 13.5, q.w - 20.0, 1);
-        g.text(&label[0], line(6.0, 19.0), 13.0, true, Al::C, g.fg());
+        let label = crate::panel::wrap_kept(g, name(d), LABEL_SIZE + 0.5, q.w - 20.0, 1);
+        g.text(&label[0], line(6.0, 19.0), LABEL_SIZE, true, Al::C, g.fg());
         let price = d.price();
-        let size = 16.0_f32.min(16.0 * (q.w - 18.0) / g.width(&price, 16.0, true).max(1.0));
+        let size = GROUP_TITLE.min(GROUP_TITLE * (q.w - 18.0) / g.width(&price, GROUP_TITLE, true).max(1.0));
         g.text(&price, line(26.0, 22.0), size, true, Al::C, color);
         if let Some(msg) = &d.message {
             for (i, text) in crate::panel::wrap_kept(g, msg, 11.5, q.w - 20.0, 2).iter().enumerate() {
@@ -183,13 +183,13 @@ impl App {
         self.donor_face(r, q, R::new(x, q.y + (q.h - 32.0) / 2.0, 32.0, 32.0), d);
         x += 43.0;
         let price = d.price();
-        let pw = g.width(&price, 13.5, true).ceil() + 4.0;
+        let pw = g.width(&price, GROUP_TITLE, true).ceil() + 4.0;
         let width = r.e() - x - pw - 10.0;
         let meta = if d.count > 1 { t!("donors.count", d.count) } else { d.date.clone() };
-        let label = crate::panel::wrap_kept(g, name(d), 13.5, width - 6.0, 1);
-        g.text(&label[0], R::new(x, q.y + 6.0, width, 20.0), 13.0, true, Al::L, g.fg());
+        let label = crate::panel::wrap_kept(g, name(d), LABEL_SIZE + 0.5, width - 6.0, 1);
+        g.text(&label[0], R::new(x, q.y + 6.0, width, 20.0), LABEL_SIZE, true, Al::L, g.fg());
         g.text(&meta, R::new(x, q.y + 26.0, width, 18.0), 11.0, false, Al::L, g.fg2());
-        g.text(&price, R::new(r.e() - pw, q.y, pw, q.h), 13.5, true, Al::R, g.fg());
+        g.text(&price, R::new(r.e() - pw, q.y, pw, q.h), GROUP_TITLE, true, Al::R, g.fg());
         if let Some(msg) = &d.message {
             let line = crate::panel::wrap_kept(g, msg, 11.5, width - 4.0, 1);
             g.text(&line[0], R::new(x, q.y + 44.0, width, 18.0), 11.5, false, Al::L, g.fg2());

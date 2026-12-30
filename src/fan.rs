@@ -33,14 +33,46 @@ fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
 /// 格子的列数：尽量方正，最多六列
 fn cols(n: usize) -> usize { ((n as f32).sqrt().ceil() as usize).clamp(1, 6) }
 
-/// 文件夹里的内容：文件夹在前、新的在前；末尾是打开文件夹本身
+/// 快捷方式保留原路径（启动和取图标都需要），只省略标签中的扩展名。
+fn display_name(file: bool, mut name: String) -> String {
+    if file && name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lnk") {
+        name.truncate(name.len() - 4);
+    }
+    name
+}
+
+/// 只有空目录和未完全列出的目录才需要额外入口。
 fn files(dir: &str, name: &str, room: usize) -> Vec<Leaf> {
     let (v, n) = crate::dock::listing(dir);
+    folder_leaves(dir, name, room, v, n)
+}
+
+fn folder_leaves(dir: &str, name: &str, room: usize, v: Vec<(bool, String, String)>, n: usize) -> Vec<Leaf> {
     let few = v.len().min(room);
     let leaf = |name: String, p: String| Leaf { name, key: format!("fan:{p}"), from: p.clone(), win: 0, act: Act::Launch(p, String::new()), busy: false };
-    let mut o: Vec<Leaf> = v.into_iter().take(few).map(|(_, name, p)| leaf(name, p)).collect();
-    o.push(leaf(if n > few { t!("dock.folder.more", n - few) } else if n == 0 { format!("{name} · {}", t!("dock.folder.empty")) } else { t!("dock.folder.open").into() }, dir.into()));
+    let mut o: Vec<Leaf> = v.into_iter().take(few).map(|(file, name, p)| leaf(display_name(file, name), p)).collect();
+    if n > few {
+        o.push(leaf(t!("dock.folder.more", n - few), dir.into()));
+    } else if n == 0 {
+        o.push(leaf(format!("{name} · {}", t!("dock.folder.empty")), dir.into()));
+    }
     o
+}
+
+#[cfg(test)]
+#[test]
+fn folder_labels_and_open_entry() {
+    let rows = || vec![(true, "下载.LnK".into(), "dir/下载.LnK".into()), (false, "目录.lnk".into(), "dir/目录.lnk".into())];
+    let full = folder_leaves("dir", "目录", 2, rows(), 2);
+    assert_eq!(full.len(), 2);
+    assert_eq!(full[0].name, "下载");
+    assert_eq!(full[1].name, "目录.lnk");
+    assert!(matches!(&full[0].act, Act::Launch(path, _) if path == "dir/下载.LnK"));
+    assert_eq!(display_name(true, "文档.txt".into()), "文档.txt");
+    assert_eq!(display_name(true, ".lnk".into()), ".lnk");
+    for v in [folder_leaves("dir", "目录", 1, rows(), 2), folder_leaves("dir", "目录", 2, vec![], 0)] {
+        assert_eq!(v.last().unwrap().from, "dir");
+    }
 }
 
 impl App {
@@ -75,7 +107,7 @@ impl App {
         let (m, sx, sy) = (p.surf.to_logical(x, y), p.surf.x + x, p.surf.y + y);
         let Some(mut q) = p.pull.take() else { return };
         if !q.on {
-            if (m.0 - q.from.0).hypot(m.1 - q.from.1) < 8.0 { p.pull = Some(q); return; }
+            if self.cfg.dock_lock || (m.0 - q.from.0).hypot(m.1 - q.from.1) < 8.0 { p.pull = Some(q); return; }
             q.on = true;
             self.fanning = true;
         }

@@ -12,6 +12,7 @@ impl A {
             A::Job(_) | A::Past => "jobs",
             A::Sound => "audio",
             A::Clips => "clipboard",
+            A::Weather => "weather",
             A::Shelf => "files",
             A::Drop => "drop",
             A::Privacy => "devices",

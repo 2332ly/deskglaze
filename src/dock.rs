@@ -200,10 +200,10 @@ pub fn hover_move_act(
     }
 }
 
-/// 按各图标放大后的实际单元格宽度与上沿命中测试，消除放大间距死区和未放大图标上方的透明误命中
-fn hit_at(rects: &[R], is_sep: impl Fn(usize) -> bool, plate_y: f32, icon: f32, gap: f32, x: f32, y: f32) -> Option<usize> {
+/// 按实际单元格宽度和底板与图标的纵向并集命中，放大凸出的部分也可点。
+fn hit_at(rects: &[R], is_sep: impl Fn(usize) -> bool, plate: R, icon: f32, gap: f32, x: f32, y: f32) -> Option<usize> {
     rects.iter().enumerate().position(|(i, r)| {
-        if is_sep(i) || y < r.y.min(plate_y) { return false; }
+        if is_sep(i) || y < r.y.min(plate.y) || y > (r.y + r.h).max(plate.y + plate.h) { return false; }
         let pad = (gap / 2.0) * if icon > 0.0 { (r.w / icon).max(1.0) } else { 1.0 };
         x >= r.x - pad && x < r.x + r.w + pad
     })
@@ -452,6 +452,11 @@ impl Dock {
             bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
+    // 内部坐标从桌面向屏幕边缘递增。顶部 Dock 按屏幕下沿对齐图标，
+    // 放大先用上方的空隙，空间不足时才向桌面延伸。收起位移始终跟随底板。
+    fn icon_y(pos: u8, py: f32, ph: f32, foot: f32, size: f32, edge: f32) -> f32 {
+        if pos == 3 { (py + foot).min(edge - size) } else { py + ph - foot - size }
+    }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
     /// 底板上沿和相对停稳位置的位移。画布给名称气泡和放大图标留的空白
     /// 不参与滑动。隐藏终点越过边缘 4 个逻辑像素，按实际绘制坐标计算位移。
@@ -517,8 +522,8 @@ impl Dock {
 
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
         // 底板外的透明空隙可维持展开，但不能触发图标预览或点击。
-        if self.hidden() || y > self.plate.y + self.plate.h { return None; }
-        hit_at(&self.rects, |i| self.items.get(i).is_none_or(|it| it.k == K::Sep), self.plate.y, self.icon, self.gap, x, y)
+        if self.hidden() { return None; }
+        hit_at(&self.rects, |i| self.items.get(i).is_none_or(|it| it.k == K::Sep), self.plate, self.icon, self.gap, x, y)
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
@@ -833,7 +838,8 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && (self.prefs_mut().is_some() || self.prefs_motion.is_some()) { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let playing = media::playing();
+        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.dock_visible(playing)).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.dock_fill() {
             let mut w: Vec<Item> = self.fill_plugs().into_iter().map(|i| &self.plugins.list[i]).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("{FILL}{}", p.id)) }).collect();
@@ -861,6 +867,21 @@ impl App {
         if self.cfg.dock_on() { v = fold(v); }
         (self.dock.items, self.dock.others) = (v, others);
         self.layout_dock();
+    }
+
+    /// 只在封面需要增减位置时重排，换曲或更新进度只需重绘。
+    pub(crate) fn dock_media_changed(&mut self) {
+        let playing = media::playing();
+        let mut redraw = false;
+        let mut resize = false;
+        for p in self.plugins.at(plugin::Place::Dock).filter(|p| p.cover) {
+            redraw = true;
+            if p.cover_hide && self.dock.items.iter().any(|i| i.key.starts_with("#plug:") && i.target == p.id) != p.dock_visible(playing) {
+                resize = true;
+                break;
+            }
+        }
+        if resize { self.sync_dock(); } else if redraw { self.dirty_docks(); }
     }
 
     /// 这块屏没有顶栏，顶栏里的托盘和插件改放在 Dock 上。只在主位上放一份
@@ -980,7 +1001,8 @@ impl App {
             let cw = sizes[i] * k;
             if self.dock.items[i].k == K::Sep { rects.push(R::new(x, py, cw, plate_h)); } else {
                 let sz = c.icon * k;
-                rects.push(R::new(x + (cw - sz) / 2.0, py + plate_h - foot - sz, sz, sz));
+                let y = Dock::icon_y(pos, py, plate_h, foot, sz, h + slide);
+                rects.push(R::new(x + (cw - sz) / 2.0, y, sz, sz));
             }
             x += cw;
         }
@@ -1043,7 +1065,10 @@ impl App {
         self.dock.plate = plate;
         self.dock.slide = slide;
         // 真正画出来的底板：半截的只到图标腰部
-        let face = if c.finish == STAND { let cut = snap(plate_h * 0.46); R::new(plate.x, plate.y + cut, plate.w, plate_h - cut) } else { plate };
+        let face = if c.finish == STAND {
+            let cut = snap(plate_h * 0.46);
+            R::new(plate.x, if pos == 3 { plate.y } else { plate.y + cut }, plate.w, plate_h - cut)
+        } else { plate };
         let rad = (plate_h * c.radius).min(face.h / 2.0);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(face)).filter(|_| c.finish != TILES), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
@@ -1067,6 +1092,8 @@ impl App {
         let tk = tray::TASKS.lock().unwrap().clone();
         let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
         let icon_px = self.dock_pixels();
+        let idle_app = !self.cfg.idle_player.is_empty() && !media::playing();
+        let idle_icon = |p: &plugin::Plugin| idle_app && p.cover && p.cover_player && !p.cover_hide;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App if i.target == crate::drop::BIN && i.icon.is_empty() => {
                 let t = if self.dock.bin_full { "bin:1" } else { "bin:0" };
@@ -1075,6 +1102,10 @@ impl App {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
             K::Group => None,
             K::Bin => self.builtin(if self.dock.bin_full { "#bin1" } else { "#bin" }).or_else(|| { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }),
+            K::Plug => self.cfg.image(&i.key).and_then(|f| self.icons.custom_px(f, icon_px)).or_else(|| {
+                if !idle_app || !self.plugins.list.iter().any(|p| p.id == i.target && idle_icon(p)) { return None; }
+                self.icons.custom_px(&self.cfg.idle_player, icon_px)
+            }),
             K::Apps => self.builtin("#apps"),
             K::Prefs => self.builtin("#prefs"),
             _ => None,
@@ -1119,7 +1150,8 @@ impl App {
             let hit_l = ((plate.x - pad_x).max(0.0) * s).floor() / s;
             let hit_r = ((plate.x + plate.w + pad_x).min(w) * s).ceil() / s;
             let hit_y0 = (hit_top * s).floor() / s;
-            let hit_y1 = ((py + plate_h) * s).ceil() / s;
+            let hit_bottom = if pos == 3 { rects.iter().map(|r| r.y + r.h).fold(py + plate_h, f32::max) } else { py + plate_h };
+            let hit_y1 = (hit_bottom * s).ceil() / s;
             g.fill(out(R::new(hit_l, hit_y0, hit_r - hit_l, hit_y1 - hit_y0)), 0.0, rgba(0, 0.005));
             // 全透明底板保留最小命中 Alpha（约 1/255），防止鼠标停在图标间隙时穿透触发隐藏
             let plate_alpha = if c.style == CLEAR { c.alpha.max(0.005) } else { c.alpha };
@@ -1184,7 +1216,7 @@ impl App {
                 else if it.k == K::Prefs { prefs_icon(g, r); }
                 else if it.k == K::Tray { tray_icon(g, r); }
                 else if let Some(v) = minis.get(&i) { tile(g, r, v, op); }
-                else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref())); } }
+                else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().filter(|_| !idle_icon(p)).and_then(|c| c.1.as_ref()), imgs[i].as_ref()); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
                 else {
                     // 图标还在加载或缺失：首字占位
@@ -1195,7 +1227,8 @@ impl App {
                 // 运行指示点；前台应用更醒目（仅在有窗口时显示，缩进托盘只通过亮度区分）
                 if !it.wins.is_empty() || it.k == K::Prefs {
                     let on = it.wins.contains(&fg_win);
-                    let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
+                    let y = if pos == 3 { rects[i].y - (FOOT - 4.6) } else { py + ph - c.dock_h / 2.0 - 4.6 };
+                    let q = out(R::new(cx, y, 0.0, 0.0));
                     crate::bar::mark(g, &c, c.dot(), (q.x, q.y), c.icon * 0.72, on, matches!(pos, 1 | 2), false, it.wins.len());
                 }
                 // 进度条
@@ -1293,6 +1326,12 @@ impl App {
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
             if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
+                // 锁定后仍保留普通单击。越过拖动阈值就取消这次按下，松手也不误开别的应用。
+                if self.cfg.dock_lock {
+                    self.dock.drag = None;
+                    unsafe { let _ = ReleaseCapture(); }
+                    return;
+                }
                 d.on = true;
                 let key = d.key.clone();
                 self.close_pop();
@@ -1554,6 +1593,8 @@ impl App {
                 if !self.dock.plate.has(p.0, p.1) { self.dock.mouse = None; }
                 return;
             }
+            // 按下到松开之间，封面可能因暂停自动隐藏，不能点到刚移过来的邻居。
+            if b == 0 && self.dock.at(p.0, p.1).is_none_or(|i| self.dock.items[i].key != d.key) { return; }
         } else if b == 0 { return; } // 不是在图标上按下的，或者拖到一半被打断了：松开不算点击
         let Some(i) = self.dock.at(p.0, p.1) else {
             // 空白处右键：Dock 自身的菜单
@@ -1682,9 +1723,15 @@ impl App {
 
     /// 滚轮在同一应用的窗口间切换
     pub fn dock_wheel(&mut self, d: i32) {
-        if !self.cfg.wheel || self.dock.wheel.elapsed().as_millis() < 160 { return; }
+        if d == 0 || self.dock.wheel.elapsed().as_millis() < 160 { return; }
         let Some(i) = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)) else { return };
-        let w = &self.dock.items[i].wins;
+        let it = &self.dock.items[i];
+        if it.k == K::Plug && self.plugins.list.iter().any(|p| p.id == it.target && p.cover && p.cover_wheel) {
+            self.dock.wheel = Instant::now();
+            return self.isle_do(crate::island::Do::Media(if d > 0 { 0 } else { 2 }));
+        }
+        if !self.cfg.wheel { return; }
+        let w = &it.wins;
         if w.is_empty() { return; }
         let n = w.len();
         let to = match w.iter().position(|h| *h == self.fg) { Some(k) => (k + if d < 0 { 1 } else { n - 1 }) % n, None => 0 };
@@ -1755,7 +1802,19 @@ impl App {
                 self.open_panel(&it.target, at);
                 self.pop_from = it.key;
             }
-            K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
+            K::Plug => {
+                if let Some(p) = self.plugins.list.iter().find(|p| p.id == it.target && p.cover && p.cover_player) {
+                    let file = &self.cfg.idle_player;
+                    if !p.cover_hide && !file.is_empty() && !media::playing() && std::path::Path::new(file).is_file() {
+                        tasks::launch(file, "");
+                        return self.close_pop();
+                    }
+                    if self.show_player() { return self.close_pop(); }
+                }
+                let (m, at) = (self.item_menu(&it), self.above(i));
+                self.toggle(Kind::Menu(m), at);
+                self.pop_from = it.key;
+            }
             K::App | K::Group if it.k == K::Group || self.cfg.stack && it.folder() => {
                 if self.pressed == it.key { return; }
                 let at = self.above(i);
@@ -2017,6 +2076,7 @@ impl App {
                     else { tasks::launch_pin(&it.target, &it.with_file(f), &it.cwd); }
                 }
             }
+            _ if self.cfg.dock_lock => {}
             _ => {
                 for f in files.iter().filter(|f| can_pin(f)) {
                     if self.cfg.pins.iter().any(|p| p.target == *f) { continue; }
@@ -2067,7 +2127,7 @@ fn tray_icon(g: &Gfx, r: R) {
     g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.16), 1.0);
     g.glyph(0xE70E, q, q.h * 0.40, rgba(0xFFFFFF, 1.0));
 }
-fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
+pub(crate) fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>, custom: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
     let bar = p.ext.dock_line.as_ref().unwrap_or(&p.bar);
     let sub = if p.ext.dock_line.is_some() { &p.ext.dock_sub } else { &p.sub };
     let q = r.inset(r.w * 0.05);
@@ -2075,7 +2135,13 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     if p.cover {
         if let Some(b) = cover { g.image_round(b, q, rad); return g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.25), 1.0); }
     }
-    g.fill(q, rad, rgba(0x1C1C1E, 0.94));
+    // 自选图标替换静态图形。实时封面优先，保留文字、进度环等数据。
+    if let Some(b) = custom.filter(|_| bar.text.is_empty() && sub.is_empty() && bar.value.is_none()) {
+        return g.image(b, r, 1.0);
+    }
+    let background = custom.filter(|_| bar.value.is_some() || !sub.is_empty());
+    if let Some(b) = background { g.image_round(b, q, rad); }
+    g.fill(q, rad, rgba(0x1C1C1E, if background.is_some() { 0.52 } else { 0.94 }));
     g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.16), 1.0);
     let white = rgba(0xFFFFFF, 1.0);
     let c = bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
@@ -2094,7 +2160,11 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     } else {
         let ic = if bar.icon != 0 { bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
         if t.is_empty() { return g.glyph(ic, q, q.h * 0.44, white); }
-        g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
+        if let Some(b) = custom {
+            g.image(b, R::new(q.x + q.w * 0.29, q.y + q.h * 0.08, q.w * 0.42, q.h * 0.42), 1.0);
+        } else {
+            g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
+        }
         g.text(t, R::new(q.x, q.y + q.h * 0.52, q.w, q.h * 0.36), fit(t, q.h * 0.23, q.w * 0.86), true, Al::C, white);
     }
 }
@@ -2229,6 +2299,24 @@ mod tests {
             assert_eq!((q.x - p.x, q.y - p.y), (3.0, 5.0));
         }
         assert!(tag_of("甲") == tag_of("甲") && tag_of("甲") != tag_of("乙"));
+    }
+    #[test]
+    fn top_dock_grows_up_until_the_screen_edge() {
+        let rect = |pos, margin: f32, size, slide: f32| {
+            let py = 180.0 - margin - 64.0 + slide;
+            Dock::out(pos, 180.0, R::new(0.0, Dock::icon_y(pos, py, 64.0, FOOT, size, 180.0 + slide), size, size))
+        };
+        let small = rect(3, 26.0, 48.0, 0.0);
+        let large = rect(3, 26.0, 74.0, 0.0);
+        assert_eq!(small.y + small.h, large.y + large.h);
+        assert!(large.y < small.y);
+        assert_eq!(rect(3, 0.0, 96.0, 0.0).y, 0.0);
+        let plate = R::new(0., 90., 200., 64.);
+        let grown = Dock::out(3, 180., large);
+        assert_eq!(hit_at(&[grown], |_| false, plate, 48., 6., 10., 170.), Some(0));
+        assert_eq!(hit_at(&[grown], |_| false, plate, 48., 6., 10., 179.), None);
+        assert_eq!(rect(3, 0.0, 96.0, 12.0).y, -12.0);
+        assert_eq!(rect(0, 4.0, 74.0, 0.0).y, 180.0 - 4.0 - FOOT - 74.0);
     }
     #[test]
     fn magnification_tracks_across_refresh_rates() {
@@ -2413,7 +2501,7 @@ mod tests {
         let rects = [R::new(100.0, py + 8.0, 48.0, 48.0)];
         // 尚未滑出屏幕时，光标触底回弹到目标区 y=100 仍应保持唤醒，不能点到隐藏的图标。
         assert!(py > h && over_range(plate, &rects, icon, w, h, slide, true, 350.0, 100.0));
-        assert_eq!(hit_at(&rects, |_| false, py, icon, 6., 120., 100.), None);
+        assert_eq!(hit_at(&rects, |_| false, plate, icon, 6., 120., 100.), None);
         // 移到目标底板上方（屏幕中央）或左右边界外则返回 false，正常收起
         assert!(!over_range(plate, &rects, icon, w, h, slide, true, 350.0, 50.0));
         assert!(!over_range(plate, &rects, icon, w, h, slide, true, 10.0, 100.0));
@@ -2619,15 +2707,16 @@ mod tests {
         ];
         let sep = [false, false, true, false];
         let is_sep = |i: usize| sep.get(i).copied().unwrap_or(true);
+        let plate = R::new(90., 73., 520., 64.);
         // 落在图标 0 与图标 1 正中间的放大缝隙（旧版按 3.0 算这里返回 None）
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw - 0.5, 90.0), Some(0));
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw + 0.5, 90.0), Some(1));
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 100.0 + cw - 0.5, 90.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 100.0 + cw + 0.5, 90.0), Some(1));
         // 分隔线不命中
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 6.0, 90.0), None);
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 100.0 + 2.0 * cw + 6.0, 90.0), None);
         // 放大图标顶部凸出底板的部分可命中，但未放大图标上方透明区（y=60 < plate_y=73）不误命中
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 140.0, 60.0), Some(0));
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
-        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 140.0, 60.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
+        assert_eq!(hit_at(&rects, is_sep, plate, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
     }
 
     #[test]

@@ -48,12 +48,14 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
     if icon != 0 { g.glyph(icon, R::new(x, y, 22.0, 26.0), 14.0, g.fg()); }
     let r = R::new(x + lead, y, w - lead, 26.0);
     let k = (r.w - 26.0) * v.clamp(0.0, 1.0);
-    let t = R::new(r.x, y + 10.5, r.w, 5.0);
-    g.fill(t, 2.5, g.track());
+    let settings = matches!(a, Act::Slide(_) | Act::PlugSlide(_));
+    let radius = if settings { 2.0 } else { 2.5 };
+    let t = R::new(r.x, y + 13.0 - radius, r.w, radius * 2.0);
+    g.fill(t, radius, g.track());
     // 在最左边时不露出一截
-    if k > 0.5 { g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent); }
-    if matches!(a, Act::Slide(_) | Act::PlugSlide(_)) {
-        g.knob(R::new(r.x + k + 4.0, y + 4.0, 18.0, 18.0));
+    if k > 0.5 { g.fill(R { w: k + 13.0, ..t }, radius, g.accent); }
+    if settings {
+        g.knob(R::new(r.x + k + 5.0, y + 5.0, 16.0, 16.0));
     } else {
         g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
     }
@@ -75,8 +77,8 @@ pub enum Act {
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
-    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
+    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), DotColor(Option<u32>), PickDotColor, Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
+    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -434,6 +436,7 @@ pub struct Popup {
     /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
     pub pull: Option<crate::fan::Pull>,
     thumbs: Vec<crate::preview::Live>,
+    pub(crate) preview_bitmaps: crate::wincard::ShotBitmaps,
     pub fade: crate::fade::Fade,
     /// 面板里的过渡：滚动、换页、滑动、高亮。设置窗口有自己的一份（App::glide）
     pub go: crate::glide::Glide,
@@ -536,7 +539,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -811,6 +814,11 @@ impl App {
     pub fn dock_menu(&self, i: usize) -> Vec<Mi> {
         let it = &self.dock.items[i];
         let mut m = self.item_menu(it);
+        if it.k == K::Plug {
+            if !m.is_empty() { m.push(sep()); }
+            m.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
+            if self.cfg.image(&it.key).is_some() { m.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
+        }
         if self.cfg.dock_on() && it.pinned && matches!(it.k, K::App | K::Group) &&
             self.dock.items.get(i + 1).is_some_and(|n| n.pinned && matches!(n.k, K::App | K::Group)) {
             m.extend([sep(), mi(t!("menu.divider.add"), Act::Divider(it.key.clone()))]);
@@ -930,6 +938,12 @@ impl App {
         }
         if self.closed_at.take().is_some_and(|(i, t)| i == k.id() && t.elapsed() < Duration::from_millis(120)) { return; }
         self.open(k, at);
+    }
+
+    pub(crate) fn clear_preview_bitmaps(&self) {
+        for p in self.pop.iter().chain(&self.sub) {
+            p.preview_bitmaps.borrow_mut().clear();
+        }
     }
 
     /// 所有屏幕里是否还有预览弹窗开着：媒体监听需求以它为准，跨屏切换或横幅失败都不会误停
@@ -2003,6 +2017,9 @@ impl App {
                     let (tw, th) = preview_slot(aspect);
                     cards.push((w, iconic, aspect, tw, th));
                 }
+                if !g.dry.get() {
+                    p.preview_bitmaps.borrow_mut().retain(|h, _| cards.iter().any(|c| c.1 && c.0.hwnd == *h));
+                }
                 let row_th = if cards.is_empty() { 112.0 } else { cards.iter().map(|c| c.4).fold(PREV_TH_MIN, f32::max) };
                 let row_media: Vec<Option<bool>> = cards.iter().map(|c| crate::media::for_win(&c.0.exe, &c.0.aumid)).collect();
                 let has_media = row_media.iter().any(Option::is_some);
@@ -2060,7 +2077,7 @@ impl App {
                         });
                         if iconic {
                             let img = slot.unwrap_or(t);
-                            if let Some(b) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten() {
+                            if let Some(b) = crate::wincard::shot_bitmap(&p.preview_bitmaps, g, w.hwnd) {
                                 g.image_round(&b, img, rad_img);
                                 g.stroke(img.inset(0.4), rad_img, edge, 0.8);
                             } else {
@@ -2672,7 +2689,11 @@ impl App {
                     return self.on_move(h, x, y);
                 }
             }
-            if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
+            if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) {
+                p.pull = Some(crate::fan::Pull::new(k, p.mouse));
+                unsafe { SetCapture(p.surf.hwnd); }
+                return;
+            }
             if b == 0 && matches!(p.kind, Kind::Control) {
                 p.go.cancel_wheel();
                 if let Some(mix) = &p.mixer { mix.list.cancel_wheel(); }
@@ -2808,6 +2829,7 @@ impl App {
         if let Some(q) = p.pull.take() {
             unsafe { let _ = ReleaseCapture(); }
             if q.on { return self.pull_drop(&q.key, x, y); }
+            if !matches!(p.hit_act(), Some(Act::Kid(k)) if k == q.key) { return; }
         }
         if !toast && p.grip.is_some() {
             if b == 0 { self.grip_drop(); }
@@ -2948,7 +2970,7 @@ impl App {
             }
             Act::Slide(k) => {
                 let Some((x, lo, hi)) = self.cfg.num(k) else { return };
-                let step = if *k == "switcher_delay" { 10.0 } else if hi - lo > 3.0 { 1.0 } else { 0.05 };
+                let step = if *k == "dock_dot_opacity" { 0.01 } else if *k == "switcher_delay" { 10.0 } else if hi - lo > 3.0 { 1.0 } else { 0.05 };
                 let n = ((lo + v * (hi - lo)) / step).round() * step;
                 // 值没变就不重绘，拖动更省 CPU
                 if (*x - n).abs() < 0.001 { return; }
@@ -3555,7 +3577,8 @@ impl App {
                     (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
                     (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
                 );
-                let more: &[(&str, &str)] = if target.starts_with(":apps:") { &[("win", "win"), ("ctrl+`", "ctrl+`")] } else { &[] };
+                let more: &[(&str, &str)] = if target.starts_with(":apps:") { &[("win", "win"), ("ctrl+`", "ctrl+`")] }
+                    else if target == crate::island::CLIPS_KEY { &[("Ctrl+Shift+V", "ctrl+shift+v"), ("Ctrl+Alt+V", "ctrl+alt+v")] } else { &[] };
                 let mut v: Vec<Mi> = crate::settings::PLUG_KEYS.iter().chain(more).map(|(label, key)| mi(&crate::settings::hotkey_label(label), Act::HotkeySet(target.clone(), (*key).into())).check(cur.eq_ignore_ascii_case(key))).collect();
                 if !cur.is_empty() && !crate::settings::PLUG_KEYS.iter().chain(more).any(|(_, k)| cur.eq_ignore_ascii_case(k)) {
                     v.push(sep());
@@ -3566,11 +3589,17 @@ impl App {
             Act::PlugFieldDrop(k) => {
                 if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { return; }
                 let Some(page) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
-                if !self.plugin_text_visible(&page, k) {
-                    self.sanitize_prefs_plugin_edit();
-                    return self.draw_pop();
-                }
-                let Some(opts) = self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.field_opts.get(k)).cloned().filter(|v| !v.is_empty()) else { return };
+                let Some(x) = self.plugins.list.iter().find(|x| x.id == page) else { return };
+                let field = x.fields.iter().find(|f| f.key == *k && x.field_shown(f, |pk| self.cfg.val(&page, pk)));
+                let opts = match field.map(|f| &f.ctl) {
+                    Some(crate::plugin::Ctl::Choice(c)) => c.clone(),
+                    Some(crate::plugin::Ctl::Text) if self.plugin_text_visible(&page, k) => x.field_opts.get(k).cloned().unwrap_or_default(),
+                    _ => {
+                        self.sanitize_prefs_plugin_edit();
+                        return self.draw_pop();
+                    }
+                };
+                if opts.is_empty() { return; }
                 let cur = self.prefs_mut().and_then(|p| p.draft.clone().filter(|_| p.focus.as_deref() == Some(k.as_str())))
                     .or_else(|| self.cfg.val(&page, k).map(str::to_string))
                     .or_else(|| self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.fields.iter().find(|f| f.key == *k)).map(|f| f.def.clone()))
@@ -3590,7 +3619,7 @@ impl App {
                 return self.open_sub_at(v, at);
             }
             Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) | Act::HotkeySet(..) | Act::PlugSet(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
-            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::PlugOld(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) | Act::SwitchReset | Act::SwitcherKey(_) | Act::CalSource(..) => return self.setting(a),
+            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::DotColor(_) | Act::PickDotColor | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::PlugOld(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) | Act::SwitchReset | Act::SwitcherKey(_) | Act::CalSource(..) => return self.setting(a),
             Act::SetWindowRule(key, mode) => {
                 self.close_pop();
                 self.set_placement(key, *mode);
@@ -3696,16 +3725,18 @@ impl App {
                 let _ = std::fs::create_dir_all(&d);
                 tasks::launch(&d.to_string_lossy(), "");
             }
-            Act::ResetManager => {
-                self.cfg.task_manager.clear();
+            Act::ResetManager | Act::ResetPlayer => {
+                if matches!(a, Act::ResetPlayer) { self.cfg.idle_player.clear(); self.dirty_docks(); }
+                else { self.cfg.task_manager.clear(); }
                 self.save_cfg();
                 return self.draw_prefs();
             }
-            Act::PickManager => {
+            Act::PickManager | Act::PickPlayer => {
+                let (what, key) = if matches!(a, Act::PickPlayer) { ("idle-player", crate::helper::PLAYER) } else { ("task-manager", crate::helper::MANAGER) };
                 let ui = self.ctl.0 as isize;
                 std::thread::spawn(move || {
-                    let Some(path) = crate::helper::ask(&["--pick", "task-manager"]) else { return };
-                    PICKED.lock().unwrap().push((crate::helper::MANAGER.into(), path));
+                    let Some(path) = crate::helper::ask(&["--pick", what]) else { return };
+                    PICKED.lock().unwrap().push((key.into(), path));
                     unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
                 });
                 return;
@@ -4470,6 +4501,7 @@ pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Ve
     let mut v = vec![
         mi(t!("menu.magnify"), Act::Toggle("magnify")).check(cfg.magnify),
         mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide),
+        mi(t!("set.dock.lock"), Act::Toggle("dock_lock")).check(cfg.dock_lock),
         if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
     if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
@@ -4706,6 +4738,7 @@ mod tests {
         let dock = dock_menu_items(&cfg, "m1", false);
         assert_eq!(dock[1].text, "自动隐藏 Dock");
         assert!(matches!(dock[1].act, Act::Toggle("autohide")));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("dock_lock"))));
         assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
 
         // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」
