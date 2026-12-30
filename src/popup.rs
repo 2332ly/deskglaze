@@ -1043,7 +1043,6 @@ impl App {
         };
         let h = p.surf.hwnd;
         if toast { self.toast = Some(p); self.draw_toast(); return; }
-        if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
         self.hold_chrome(game);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
@@ -1994,20 +1993,15 @@ impl App {
                 (w, h + 36.0, 0.0)
             }
             Kind::Preview(key) => {
-                enum PrevSrc { Shot(f32, f32), LiveDwm, ColdMinDwm }
                 let v: Vec<_> = self.wins.iter().filter(|w| w.key == *key && !w.away).take(6).collect();
                 let mut cards = Vec::with_capacity(v.len());
                 for w in &v {
                     let iconic = unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool();
-                    let (src, aspect) = if !iconic {
-                        (PrevSrc::LiveDwm, tasks::window_aspect(w.hwnd, false))
-                    } else if let Some((pw, ph)) = tasks::shot_size(w.hwnd) {
-                        (PrevSrc::Shot(pw as f32, ph as f32), Some(pw as f32 / ph as f32))
-                    } else {
-                        (PrevSrc::ColdMinDwm, tasks::window_aspect(w.hwnd, true))
-                    };
+                    let cached = if iconic { tasks::shot_size(w.hwnd) } else { None };
+                    let aspect = cached.map(|(pw, ph)| pw as f32 / ph as f32)
+                        .or_else(|| tasks::window_aspect(w.hwnd, iconic));
                     let (tw, th) = preview_slot(aspect);
-                    cards.push((w, src, aspect, tw, th));
+                    cards.push((w, iconic, aspect, tw, th));
                 }
                 let row_th = if cards.is_empty() { 112.0 } else { cards.iter().map(|c| c.4).fold(PREV_TH_MIN, f32::max) };
                 let row_media: Vec<Option<bool>> = cards.iter().map(|c| crate::media::for_win(&c.0.exe, &c.0.aumid)).collect();
@@ -2024,7 +2018,7 @@ impl App {
                 }).flatten();
                 let available = (self.screen.right-self.screen.left) as f32 / self.scale - 2. * (M+PREV_OUT);
                 let (mut x, mut y, mut widest) = (M + PREV_OUT, M + PREV_OUT, 0.0_f32);
-                for (k, (w, src, aspect, tw, _)) in cards.into_iter().enumerate() {
+                for (k, (w, iconic, aspect, tw, _)) in cards.into_iter().enumerate() {
                     if k > 0 { x += PREV_GAP; }
                     let cw = tw + 2.0 * PREV_PAD;
                     if k > 0 && x + cw > M + PREV_OUT + available {
@@ -2057,49 +2051,28 @@ impl App {
                             g.text(t!("preview.minimized"), slot, 12.0, false, Al::C, fg2);
                         }
                     };
-                    match src {
-                        PrevSrc::Shot(pw, ph) => {
-                            let scale = (t.w / pw).min(t.h / ph);
-                            let (iw, ih) = (pw * scale, ph * scale);
-                            let img = R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih);
-                            if !g.dry.get() {
-                                if let Some(b) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten() {
-                                    g.image_round(&b, img, rad_img);
-                                    g.stroke(img.inset(0.4), rad_img, edge, 0.8);
-                                } else {
-                                    draw_fallback(t);
-                                }
+                    // DWM 始终在最上层。最小化时下方保留已有的动画帧或图标，系统没有画面时仍可辨认。
+                    if !g.dry.get() {
+                        let slot = aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0).map(|a| {
+                            let ih = (t.w / a).min(t.h);
+                            let iw = a * ih;
+                            R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih)
+                        });
+                        if iconic {
+                            let img = slot.unwrap_or(t);
+                            if let Some(b) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten() {
+                                g.image_round(&b, img, rad_img);
+                                g.stroke(img.inset(0.4), rad_img, edge, 0.8);
+                            } else {
+                                draw_fallback(img);
                             }
-                        }
-                        PrevSrc::LiveDwm => {
-                            if !g.dry.get() {
-                                // DWM 忙时仍显示应用图标，实时画面到达后自动盖住它。
-                                if let Some(ic) = &app_icon {
-                                    g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
-                                }
-                                if let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
-                                    let scale = (t.w / a).min(t.h);
-                                    let (iw, ih) = (a * scale, scale);
-                                    let img = R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih);
-                                    g.stroke(img.inset(-0.5), 1.5, edge, 0.8);
-                                }
+                        } else {
+                            if let Some(ic) = &app_icon {
+                                g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
                             }
-                            thumbs.push((w.hwnd, t, false));
+                            if let Some(img) = slot { g.stroke(img.inset(-0.5), 1.5, edge, 0.8); }
                         }
-                        PrevSrc::ColdMinDwm => {
-                            // 尚无缓存帧的冷启动最小化窗口：底层铺图标+提示（与 DWM 目标矩形严格同框），顶层挂 DWM 缩略图；
-                            // DWM 有实时纹理时完整盖住底层，被系统回收画不出像素时也不露空白洞
-                            let slot = match aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
-                                Some(a) => {
-                                    let scale = (t.w / a).min(t.h);
-                                    let (iw, ih) = (a * scale, scale);
-                                    R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih)
-                                }
-                                None => t,
-                            };
-                            draw_fallback(slot);
-                            thumbs.push((w.hwnd, t, true));
-                        }
+                        thumbs.push((w.hwnd, t, iconic));
                     }
                     if let Some(playing) = row_media.get(k).copied().flatten() {
                         // 放在 DWM 缩略图区域之外，否则会被实时画面盖住；按钮上下边距同为 10px（外加卡片底部固定的 PREV_PAD）
@@ -3687,11 +3660,7 @@ impl App {
             Act::CloseAll(v) => for h in v { self.win_close(h); },
             Act::Min(h) => self.win_min(h),
             Act::Zoom(h) => tasks::zoom(h),
-            Act::MinAll(v) => {
-                for (i, h) in v.into_iter().enumerate() {
-                    if self.cfg.previews && i < 6 && !tasks::has_shot(h) { self.shots.insert(h, Instant::now()); tasks::minimize_shot(h); } else { tasks::minimize(h); }
-                }
-            }
+            Act::MinAll(v) => for h in v { tasks::minimize(h); },
             Act::Cmd(h, id) => unsafe { let _ = PostMessageW(Some(tasks::hw(h)), WM_COMMAND, WPARAM(id as usize), LPARAM(0)); },
             Act::Divider(k) => self.add_divider(&k),
             Act::Pin(k) => {

@@ -54,7 +54,6 @@ mod ncm;
 mod net;
 mod news;
 mod panel;
-mod peek;
 mod people;
 mod donors;
 mod notify;
@@ -486,8 +485,8 @@ fn main() {
             helper::child(args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(96).clamp(96, 256), args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
             return;
         }
-        // 抓窗口预览，见 peek.rs
-        Some("--shots") => { peek::child(); return; }
+        // 升级期间旧进程可能仍请求预览助手，直接退出，避免启动第二个主界面。
+        Some("--shots") => return,
         Some("--start-pins") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } startpins::child(); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         // 换回更新前的插件，见 docs/distribution.md

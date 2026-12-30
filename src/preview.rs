@@ -17,6 +17,16 @@ struct Request { dst: isize, src: isize, slot: Slot, opacity: u8 }
 
 #[derive(Default)]
 struct Requests(Mutex<HashMap<u64, Request>>);
+#[cfg(all(test, not(feature = "shot")))]
+pub(crate) fn card_sources(dst: HWND) -> Vec<(isize, bool)> {
+    let mut sources: Vec<_> = REQUESTS.snapshot().values().filter_map(|req| match req.slot {
+        Slot::Card { iconic, .. } if req.dst == dst.0 as isize => Some((req.src, iconic)),
+        _ => None,
+    }).collect();
+    sources.sort_unstable();
+    sources
+}
+
 impl Requests {
     fn set(&self, id: u64, request: Option<Request>, wake: &mpsc::SyncSender<()>) {
         let mut requests = self.0.lock().unwrap();

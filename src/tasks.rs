@@ -5,7 +5,6 @@ use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -1506,8 +1505,8 @@ pub fn link_info(f: &str) -> Option<crate::startpins::Link> {
     }
 }
 
-pub const SHOT_W: u32 = 448;
-pub const SHOT_H: u32 = 260;
+const SHOT_W: u32 = 448;
+const SHOT_H: u32 = 260;
 const SHOT_MAGIC: &[u8; 4] = b"DGS1";
 
 fn fit_shot(w: u32, h: u32) -> (u32, u32) {
@@ -1518,74 +1517,7 @@ fn near_black(px: &[u8]) -> bool {
     let n = px.len() / 4;
     n == 0 || px.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() * 100 / n > 95
 }
-/// 将 DWMWA_EXTENDED_FRAME_BOUNDS 映射到原始抓拍位图内的裁剪矩形，裁掉 Win11 隐形缩放边框
-fn crop_rect(wr: RECT, ef: RECT) -> (u32, u32, u32, u32) {
-    let (rw, rh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
-    if rw == 0 || rh == 0 { return (0, 0, 0, 0); }
-    let l = (ef.left - wr.left).clamp(0, rw as i32) as u32;
-    let t = (ef.top - wr.top).clamp(0, rh as i32) as u32;
-    let r = (ef.right - wr.left).clamp(0, rw as i32) as u32;
-    let b = (ef.bottom - wr.top).clamp(0, rh as i32) as u32;
-    if r > l && b > t && r - l >= 16 && b - t >= 16 { (l, t, r - l, b - t) } else { (0, 0, rw, rh) }
-}
-/// 处理 alpha 并裁掉 Qt/分层窗口外圈透明阴影；传统 GDI 窗口（alpha 为 0 但有彩色像素）整体补全为不透明
-fn prepare_shot_region(px: &mut [u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
-    let (cx, cy, cw, ch) = crop;
-    if cw < 16 || ch < 16 { return crop; }
-    let (mut gdi_nz, mut opaque) = (0usize, 0usize);
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (cx + cw, cx, cy + ch, cy);
-    for y in cy..cy + ch {
-        let row = (y * sw) as usize;
-        for x in cx..cx + cw {
-            let i = (row + x as usize) * 4;
-            let a = px[i + 3];
-            if a == 0 && (px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0) {
-                px[i + 3] = 255;
-                gdi_nz += 1;
-            } else if a >= 240 {
-                opaque += 1;
-            }
-            if px[i + 3] >= 96 {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-    let total = (cw as usize) * (ch as usize);
-    if opaque == 0 || gdi_nz * 20 > total {
-        for y in cy..cy + ch {
-            let row = (y * sw) as usize;
-            for x in cx..cx + cw { px[(row + x as usize) * 4 + 3] = 255; }
-        }
-        return crop;
-    }
-    let (fx, fy, fw, fh) = if min_x <= max_x && min_y <= max_y {
-        let (mx, my) = (cw * 15 / 100, ch * 15 / 100);
-        let nx0 = cx + (min_x - cx).min(mx);
-        let ny0 = cy + (min_y - cy).min(my);
-        let nx1 = cx + cw - (cx + cw - 1 - max_x).min(mx);
-        let ny1 = cy + ch - (cy + ch - 1 - max_y).min(my);
-        if nx1 > nx0 && ny1 > ny0 && nx1 - nx0 >= 16 && ny1 - ny0 >= 16 { (nx0, ny0, nx1 - nx0, ny1 - ny0) } else { crop }
-    } else {
-        crop
-    };
-    // Direct2D 需要预乘 BGRA；确保半透明圆角边缘满足 rgb <= a，避免发白或黑边伪影
-    for y in fy..fy + fh {
-        let row = (y * sw) as usize;
-        for x in fx..fx + fw {
-            let i = (row + x as usize) * 4;
-            let a = px[i + 3];
-            if a < 255 && (px[i] > a || px[i + 1] > a || px[i + 2] > a) {
-                let a16 = a as u16;
-                for c in 0..3 { px[i + c] = ((px[i + c] as u16 * a16 + 127) / 255) as u8; }
-            }
-        }
-    }
-    (fx, fy, fw, fh)
-}
-/// 区域均值缩小（box filter），支持自定义行步长（既供 PrintWindow 也供 D3D11 纹理映射直接缩放）
+/// 按纹理行步长读取动画画面，用区域均值缩小。
 fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u32, u32), dw: u32, dh: u32, force_opaque: bool) -> Vec<u8> {
     let mut o = vec![0u8; (dw * dh * 4) as usize];
     for dy in 0..dh {
@@ -1624,15 +1556,8 @@ fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u
     }
     o
 }
-fn scale_shot_crop(src: &[u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32), dw: u32, dh: u32) -> Vec<u8> {
-    scale_shot_pitch(src, sw as usize * 4, crop, dw, dh, false)
-}
-#[cfg(test)]
-fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    scale_shot_crop(src, sw, sh, (0, 0, sw, sh), dw, dh)
-}
 
-/// 「窗口预览」开关状态；关闭时所有路径（含动画线程与后台抓帧线程）禁止截图、入库与落盘
+/// 关闭窗口预览时，动画帧不入库、不落盘。
 static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 留下来的预览帧：窗口 → (宽, 高, 像素)
 type Shot = (u32, u32, std::sync::Arc<Vec<u8>>);
@@ -1663,138 +1588,20 @@ pub fn set_shots_enabled(on: bool) {
         if SHOTS_ON.swap(on, std::sync::atomic::Ordering::SeqCst) != on { SHOTS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
         if !on { *g = None; }
     }
-    if !on { if let Some(s) = SHOOTER.get() { s.clear(); crate::peek::close(); } }
     if !on && !cfg!(feature = "shot") { remove_shots_file(&shot_cache_path()); }
 }
 
-/// 立即清空内存中的所有预览帧（不依赖调用方局部记录）
+#[cfg(test)]
 pub fn clear_shots() { *SHOTS.lock().unwrap() = None; }
 
-/// 最多几个线程同时抓帧，各用一个子进程（见 peek.rs）。抓的时候要等那个窗口自己画，它没响应时要占着直到超时；留两个，卡住一个时别的窗口还能抓
-const SHOT_WORKERS: usize = 2;
-/// 最多排多少扇窗口
-const SHOT_WAIT: usize = 32;
 /// 哪个窗口：窗口句柄会被系统重复使用，进程号和启动时间也相同才是同一个
 type Who = (u32, u64);
-/// done 不用发消息：这一帧抓完、或者不抓了，它跟着丢掉，等的一方就知道了
-struct Job { h: isize, who: Who, gen: u32, done: Vec<std::sync::mpsc::Sender<()>> }
-struct Busy { h: isize, at: std::time::Instant, done: Vec<std::sync::mpsc::Sender<()>> }
-/// 抓得慢的窗口：连着慢了几次、到什么时候才再试
-struct Slow { who: Who, n: u32, until: std::time::Instant }
-#[derive(Default)]
-struct Queue { wait: std::collections::VecDeque<Job>, busy: Vec<Busy>, workers: usize, slow: HashMap<isize, Slow> }
-/// 抓帧的排队和线程。线程干完活就退出，没事时一个都不留
-struct Shooter {
-    q: std::sync::Mutex<Queue>,
-    who: Box<dyn Fn(isize) -> Who + Send + Sync>,
-    /// 返回那个窗口用了多久
-    take: Box<dyn Fn(isize, Who, u32) -> std::time::Duration + Send + Sync>,
-    /// 抓一帧超过这么久算慢
-    late: std::time::Duration,
-    /// 慢过一次后先歇多久，再慢就翻倍，最多十六倍
-    rest: std::time::Duration,
-}
-static SHOOTER: std::sync::OnceLock<std::sync::Arc<Shooter>> = std::sync::OnceLock::new();
-fn shooter() -> &'static std::sync::Arc<Shooter> {
-    SHOOTER.get_or_init(|| Shooter::new(who_of, |h, who, gen| {
-        let cost = std::cell::Cell::new(std::time::Duration::ZERO);
-        capture_now(h, who, gen, |h| { let (s, d) = crate::peek::take(h); cost.set(d); s });
-        cost.get()
-    }, LOOK_WAIT, std::time::Duration::from_secs(20)))
-}
 fn who_of(h: isize) -> Who {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hw(h), Some(&mut pid)); }
     (pid, if pid != 0 { start_of(pid) } else { 0 })
 }
-impl Shooter {
-    fn new(who: impl Fn(isize) -> Who + Send + Sync + 'static, take: impl Fn(isize, Who, u32) -> std::time::Duration + Send + Sync + 'static, late: std::time::Duration, rest: std::time::Duration) -> std::sync::Arc<Shooter> {
-        std::sync::Arc::new(Shooter { q: Default::default(), who: Box::new(who), take: Box::new(take), late, rest })
-    }
-    /// 排上一扇窗口，已经在排或正在抓的不重复排。done 有值的是等着收起的，插到最前面。
-    /// 返回 false：现在抓不了（歇着、排满了、线程都卡住了），沿用原来那帧
-    fn ask(self: &std::sync::Arc<Self>, h: isize, gen: u32, done: Option<std::sync::mpsc::Sender<()>>) -> bool {
-        let who = (self.who)(h);
-        let mut q = self.q.lock().unwrap();
-        let q = &mut *q;
-        if let Some(s) = q.slow.get(&h) {
-            if s.who != who { q.slow.remove(&h); } else if s.until > std::time::Instant::now() { return false; }
-        }
-        let stuck = |b: &Busy| b.at.elapsed() >= self.late;
-        if let Some(b) = q.busy.iter_mut().find(|b| b.h == h) {
-            if stuck(b) { return false; }
-            b.done.extend(done);
-            return true;
-        }
-        if done.is_some() && q.busy.len() >= SHOT_WORKERS && q.busy.iter().all(stuck) { return false; }
-        q.wait.retain(|j| j.gen == gen);
-        let first = done.is_some();
-        let old = q.wait.iter().position(|j| j.h == h).and_then(|i| if first { q.wait.remove(i) } else { q.wait[i].who = who; None });
-        if first {
-            let mut all = old.map_or_else(Vec::new, |j| j.done);
-            all.extend(done);
-            q.wait.push_front(Job { h, who, gen, done: all });
-            q.wait.truncate(SHOT_WAIT);
-        } else if !q.wait.iter().any(|j| j.h == h) {
-            if q.wait.len() >= SHOT_WAIT { return false; }
-            q.wait.push_back(Job { h, who, gen, done: vec![] });
-        }
-        if q.workers < SHOT_WORKERS {
-            let me = self.clone();
-            if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || me.work()).is_ok() { q.workers += 1; }
-            else if q.workers == 0 { q.wait.clear(); return false; }
-        }
-        true
-    }
-    fn work(&self) {
-        loop {
-            let (h, who, gen) = {
-                let mut q = self.q.lock().unwrap();
-                let q = &mut *q;
-                // 另一个线程正卡着：以前就慢的窗口这次不抓了，别把剩下的这个也搭进去
-                let stuck = q.busy.iter().any(|b| b.at.elapsed() >= self.late);
-                let job = loop { match q.wait.pop_front() { Some(j) if stuck && q.slow.contains_key(&j.h) => {} j => break j } };
-                let Some(j) = job else { q.workers -= 1; return };
-                q.busy.push(Busy { h: j.h, at: std::time::Instant::now(), done: j.done });
-                (j.h, j.who, j.gen)
-            };
-            let cost = (self.take)(h, who, gen);
-            let mut q = self.q.lock().unwrap();
-            let Some(i) = q.busy.iter().position(|b| b.h == h) else { continue };
-            q.busy.swap_remove(i);
-            if cost >= self.late {
-                let n = q.slow.get(&h).filter(|s| s.who == who).map_or(0, |s| (s.n + 1).min(4));
-                q.slow.insert(h, Slow { who, n, until: std::time::Instant::now() + self.rest * (1 << n) });
-            } else { q.slow.remove(&h); }
-        }
-    }
-    /// 预览关了：没轮到的都不抓了
-    fn clear(&self) { let mut q = self.q.lock().unwrap(); q.wait.clear(); q.slow.clear(); }
-    /// 窗口关了，不用再记着它慢
-    fn keep(&self, live: impl Fn(isize) -> bool) { self.q.lock().unwrap().slow.retain(|h, _| live(*h)); }
-}
 
-/// 让后台线程给窗口留一帧。抓一帧要几十毫秒，还得等那个窗口自己画，放在界面线程上会让动画掉帧
-pub fn shoot(h: isize) { if shots_enabled() { shooter().ask(h, shots_gen(), None); } }
-/// 留最后一帧最多等多久，等不到就直接收起
-const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
-/// 先留一帧预览再最小化。抓帧要等那个窗口自己画，它没响应就一直等下去，所以全在后台做，界面不等
-pub fn minimize_shot(h: isize) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    if !shots_enabled() || !shooter().ask(h, shots_gen(), Some(tx)) { return minimize(h); }
-    if std::thread::Builder::new().stack_size(512 * 1024).spawn(move || { let _ = rx.recv_timeout(LOOK_WAIT); minimize(h); }).is_err() { minimize(h); }
-}
-/// 抓一帧并写入缓存。要等那个窗口自己画，不能在界面线程上调用
-fn capture_now(h: isize, who: Who, gen: u32, take: impl Fn(isize) -> Option<(u32, u32, Vec<u8>)>) -> bool {
-    if !shots_enabled() || gen != shots_gen() || who_of(h) != who { return false; }
-    // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
-    let w = hw(h);
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) || crate::compat::native(w) { return false; }
-    let Some(s) = take(h) else { return false };
-    // 等的时候已经收起了，抓到的多半不是原来的样子；窗口也可能已经换了一个
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || who_of(h) != who { return false; }
-    put_shot(h, gen, s)
-}
 /// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
 pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
     let gen = shots_gen();
@@ -1836,13 +1643,12 @@ pub(crate) fn seed_preview(h: isize, w: u32, height: u32, pixels: Vec<u8>) {
 pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
 pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
 pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
-    // Direct2D 上传可能等驱动，不占用截图工作线程的锁。
+    // Direct2D 上传可能等驱动，先释放动画帧缓存锁。
     let (w, height, pixels) = SHOTS.lock().unwrap().as_ref()?.get(&h)?.clone();
     Some(f(w, height, &pixels))
 }
 pub fn keep_shots(live: impl Fn(isize) -> bool) {
     if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); }
-    if let Some(s) = SHOOTER.get() { s.keep(live); }
 }
 
 fn shot_cache_path() -> std::path::PathBuf { std::env::temp_dir().join("deskglaze-shots.bin") }
@@ -1897,7 +1703,7 @@ fn save_shots_to(path: &std::path::Path) {
     }
     let all: Vec<isize> = SHOTS.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.keys().copied().collect());
     let mut live: Vec<(bool, isize, Who)> = all.into_iter().filter(|&h| unsafe { IsWindow(Some(hw(h))) }.as_bool()).map(|h| (!unsafe { IsIconic(hw(h)) }.as_bool(), h, who_of(h))).filter(|x| x.2.0 != 0 && x.2.1 != 0).collect();
-    // 存不下时先留最小化的：看得见的窗口重启后还能再抓
+    // 优先保留最小化窗口的备用帧，可见窗口直接使用 DWM。
     live.sort_unstable();
     // 只复制要写的这几张
     let data = {
@@ -1910,7 +1716,7 @@ fn save_shots_to(path: &std::path::Path) {
     if std::fs::write(&tmp, data).is_ok() { let _ = std::fs::rename(&tmp, path); }
 }
 
-/// 退出前把已抓到的预览帧暂存到系统临时目录，重启或升级 DeskGlaze 后最小化窗口仍直接有缩略图（运行期不写盘）；
+/// 退出前把动画留下的备用帧暂存到系统临时目录，供重启或升级时使用（运行期不写盘）。
 /// 预览关闭或无有效帧时主动清理旧文件
 pub fn save_shots() { save_shots_to(&shot_cache_path()); }
 
@@ -1967,58 +1773,6 @@ pub fn window_aspect(h: isize, iconic: bool) -> Option<f32> {
             }
         }
         None
-    }
-}
-
-/// 自己把整幅画面交给系统的窗口（UpdateLayeredWindow，如 EasyConnect）。PrintWindow 会让它把自己重画一遍，
-/// 有些界面库经不起，之后就一直白屏、点不动，所以不抓；最小化后的预览用系统缩略图和图标代替
-pub fn self_drawn(w: HWND) -> bool {
-    let mut f = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-    unsafe { GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 && GetLayeredWindowAttributes(w, None, None, Some(&mut f)).is_err() }
-}
-
-/// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
-pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
-    unsafe {
-        let w = hw(h);
-        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 || crate::fx::is_faded(w) || self_drawn(w) { return None; }
-        let iconic = IsIconic(w).as_bool();
-        let mut wr = RECT::default();
-        if GetWindowRect(w, &mut wr).is_err() { return None; }
-        let (mut width, mut height) = (wr.right - wr.left, wr.bottom - wr.top);
-        // 最小化窗口的 GetWindowRect 只是标题栏大小，改用还原后的普通位置
-        if iconic || width < 16 || height < 16 || width > 8192 || height > 8192 {
-            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            if GetWindowPlacement(w, &mut p).is_ok() {
-                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
-                if nw >= 16 && nh >= 16 { (width, height) = (nw, nh); }
-            }
-        }
-        if width < 16 || height < 16 || width > 8192 || height > 8192 { return None; }
-        let mut ef = wr;
-        let has_ef = !iconic && DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok();
-        let mem = CreateCompatibleDC(None);
-        if mem.is_invalid() { return None; }
-        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-        let mut bits = std::ptr::null_mut();
-        let Ok(hb) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(mem); return None; };
-        let old = SelectObject(mem, hb.into());
-        // 2 = PW_RENDERFULLCONTENT，这个 crate 版本没有导出这个常量
-        let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
-        if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
-        let _ = GdiFlush();
-        // 直接在位图里裁剪、缩小，不另外复制一整张
-        let out = (ok && !bits.is_null()).then(|| {
-            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
-            let (sw, sh) = (width as u32, height as u32);
-            let crop = prepare_shot_region(px, sw, sh, if has_ef { crop_rect(wr, ef) } else { (0, 0, sw, sh) });
-            let (dw, dh) = fit_shot(crop.2, crop.3);
-            (dw, dh, if crop == (0, 0, sw, sh) && (dw, dh) == (sw, sh) { px.to_vec() } else { scale_shot_crop(px, sw, sh, crop, dw, dh) })
-        });
-        SelectObject(mem, old);
-        let _ = DeleteObject(hb.into());
-        let _ = DeleteDC(mem);
-        out.filter(|s| !near_black(&s.2))
     }
 }
 
@@ -2313,36 +2067,11 @@ mod tests {
         assert!(!near_black(&[40, 80, 120, 255].repeat(20)));
         // 区域均值缩放：(1,4,7,10)=22→6, (2,5,8,11)=26→7, (3,6,9,12)=30→8
         let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
-        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![6, 7, 8, 255]);
+        assert_eq!(scale_shot_pitch(&src, 8, (0, 0, 2, 2), 1, 1, false), vec![6, 7, 8, 255]);
     }
 
     #[test]
     fn preview_crop_shadow_trim_and_session_cache_roundtrip() {
-        // Win11 隐形边框裁切
-        assert_eq!(crop_rect(r(100, 100, 1100, 700), r(108, 100, 1092, 692)), (8, 0, 984, 592));
-        assert_eq!(crop_rect(r(0, 0, 100, 80), r(95, 0, 100, 80)), (0, 0, 100, 80));
-
-        // 分层窗口（模拟 Qt/微信）：裁掉 4px 透明阴影，保留 32x24 实体界面
-        let (sw, sh) = (40u32, 32u32);
-        let mut px = vec![0u8; (sw * sh * 4) as usize];
-        for y in 0..sh {
-            for x in 0..sw {
-                let i = ((y * sw + x) * 4) as usize;
-                if x >= 4 && x < 36 && y >= 4 && y < 28 {
-                    px[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
-                } else {
-                    px[i..i + 4].copy_from_slice(&[10, 10, 10, 30]);
-                }
-            }
-        }
-        assert_eq!(prepare_shot_region(&mut px, sw, sh, (0, 0, sw, sh)), (4, 4, 32, 24));
-
-        // 传统 GDI 窗口：客户区 alpha=0 但有白色内容，整体补全为不透明且不裁切
-        let mut gdi = vec![0u8; (32 * 24 * 4) as usize];
-        for p in gdi.chunks_exact_mut(4) { p.copy_from_slice(&[250, 250, 250, 0]); }
-        assert_eq!(prepare_shot_region(&mut gdi, 32, 24, (0, 0, 32, 24)), (0, 0, 32, 24));
-        assert!(gdi.chunks_exact(4).all(|p| p[3] == 255));
-
         // WGC 带行对齐填充（row_pitch > sw*4）的纹理直接缩存入库
         let pitch = 48usize * 4;
         let mut pitched = vec![0u8; pitch * 32];
@@ -2414,15 +2143,12 @@ mod tests {
         let id = hwnd.0 as isize;
         let bgra = vec![200u8; 32 * 24 * 4];
 
-        // 1. 预览关闭时：所有路径都不截图、不入库、不写盘，并删除已有旧文件
+        // 1. 预览关闭时，不接收动画帧、不写盘，并删除已有旧文件
         SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
         clear_shots();
         std::fs::write(&cache, b"stale").unwrap();
         std::fs::write(&tmp, b"stale-tmp").unwrap();
         assert!(!store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
-        assert!(!capture_now(id, who_of(id), shots_gen(), snapshot));
-        shoot(id);
-        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!has_shot(id));
         save_shots_to(&cache);
         assert!(!cache.exists() && !tmp.exists());
@@ -2445,12 +2171,20 @@ mod tests {
         assert!(has_shot(id));
         assert!(!cache.exists() && !tmp.exists(), "load_shots 读取有效缓存后必须立即删盘");
 
+        // 句柄已由其他进程使用时，不显示旧窗口的备用画面。
+        let (pid, start) = who_of(id);
+        clear_shots();
+        std::fs::write(&cache, encode_shots(&[(id, pid, start.wrapping_add(1), 32, 24, &bgra)])).unwrap();
+        load_shots_from(&cache);
+        assert!(!has_shot(id) && !cache.exists());
+
         // 3. 损坏缓存文件在读取后同样立即删除
         std::fs::write(&cache, b"CORRUPT").unwrap();
         load_shots_from(&cache);
         assert!(!cache.exists(), "load_shots 读取无效缓存后也必须立即删盘");
 
         // 内容有效但大得不对的文件不读，照样删掉
+        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
         save_shots_to(&cache);
         let mut big = std::fs::read(&cache).unwrap();
         big.resize(SHOT_FILE as usize + 1, 0);
@@ -2465,7 +2199,7 @@ mod tests {
         save_shots_to(&cache);
         assert!(!cache.exists(), "SHOTS 为 None 时 save_shots 也应删掉残留旧文件");
 
-        // 窗口没响应时：照样马上返回，不卡住调用的一方；抓帧卡着的时候再来一次也一样
+        // 应用没响应时，连续发送最小化命令也不等待窗口绘制。
         {
             let (tx, rx) = std::sync::mpsc::channel();
             let t = std::thread::spawn(move || unsafe {
@@ -2484,17 +2218,16 @@ mod tests {
             });
             let stuck = rx.recv().unwrap();
             let at = std::time::Instant::now();
-            minimize_shot(stuck);
-            minimize_shot(stuck);
+            minimize(stuck);
+            minimize(stuck);
             assert!(at.elapsed().as_millis() < 100, "{:?}", at.elapsed());
             assert!(t.join().unwrap(), "恢复响应后要收起来");
         }
 
         // 5. 运行中由开转关：清空内存缓存且退出不再写盘
-        assert!(!capture_now(id, (1, 1), shots_gen(), snapshot), "句柄换了主人就不抓");
-        assert!(!capture_now(id, who_of(id), shots_gen().wrapping_sub(1), snapshot), "开关动过，旧的不要");
+        assert!(!put_shot(id, shots_gen().wrapping_sub(1), (32, 24, bgra.clone())), "开关动过，旧的不要");
         assert!(!has_shot(id));
-        assert!(capture_now(id, who_of(id), shots_gen(), snapshot));
+        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
         assert!(has_shot(id));
         SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
         clear_shots();
@@ -2503,169 +2236,6 @@ mod tests {
         assert!(!cache.exists());
 
         unsafe { let _ = DestroyWindow(hwnd); }
-    }
-
-    /// 假的抓帧：gate 里的窗口一直卡着，直到从里面拿掉
-    struct Fake { s: std::sync::Arc<Shooter>, gate: std::sync::Arc<std::sync::Mutex<Vec<isize>>>, seen: std::sync::Arc<std::sync::Mutex<Vec<isize>>> }
-    fn fake(gate: &[isize], late: u64, rest: u64) -> Fake {
-        use std::sync::{Arc, Mutex};
-        let (gate, seen) = (Arc::new(Mutex::new(gate.to_vec())), Arc::new(Mutex::new(vec![])));
-        let (g, v) = (gate.clone(), seen.clone());
-        let ms = std::time::Duration::from_millis;
-        let s = Shooter::new(|h| (h as u32, 1), move |h, _, _| {
-            v.lock().unwrap().push(h);
-            let t = std::time::Instant::now();
-            while g.lock().unwrap().contains(&h) { std::thread::sleep(ms(2)); }
-            t.elapsed()
-        }, ms(late), ms(rest));
-        Fake { s, gate, seen }
-    }
-    fn until(what: &str, f: impl Fn() -> bool) {
-        let t = std::time::Instant::now();
-        while !f() { assert!(t.elapsed().as_secs() < 5, "{what}"); std::thread::sleep(std::time::Duration::from_millis(2)); }
-    }
-    impl Fake {
-        fn busy(&self) -> usize { self.s.q.lock().unwrap().busy.len() }
-        fn idle(&self) { until("线程要退出", || self.s.q.lock().unwrap().workers == 0); }
-        fn free(&self) { self.gate.lock().unwrap().clear(); }
-    }
-
-    #[test]
-    fn shooter_passes_a_stuck_window_and_backs_off() {
-        let f = fake(&[1], 100, 60_000);
-        assert!(f.s.ask(1, 0, None));
-        until("开始抓", || f.busy() == 1);
-        for h in 2..12 { assert!(f.s.ask(h, 0, None)); }
-        until("一个卡住，别的照样抓完", || f.seen.lock().unwrap().len() == 11);
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        assert!(!f.s.ask(1, 0, None), "还卡着的不再排");
-        f.free();
-        f.idle();
-        assert!(!f.s.ask(1, 0, None), "刚慢过，先歇着");
-        f.s.keep(|_| false);
-        assert!(f.s.ask(1, 0, None));
-        f.idle();
-        assert!(f.s.q.lock().unwrap().slow.is_empty(), "又快了就不再记着");
-    }
-
-    #[test]
-    fn shooter_rests_longer_each_time() {
-        let f = fake(&[1], 20, 1);
-        for n in 0..3 {
-            until("歇够了再试", || f.s.ask(1, 0, None));
-            until("开始抓", || f.busy() == 1);
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            f.free();
-            f.idle();
-            f.gate.lock().unwrap().push(1);
-            assert_eq!(f.s.q.lock().unwrap().slow[&1].n, n);
-        }
-    }
-
-    #[test]
-    fn shooter_queue_is_bounded_and_unique() {
-        // 两个都卡住：线程不再增加，排队有上限，等着收起的马上得到答复
-        let f = fake(&[1, 2], 60, 1);
-        assert!(f.s.ask(1, 0, None) && f.s.ask(2, 0, None));
-        until("都开始抓", || f.busy() == 2);
-        for _ in 0..3 { for h in 10..80 { f.s.ask(h, 0, None); } }
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert!(f.s.ask(41, 0, Some(tx)), "还没到算卡住的时候，先排上");
-        {
-            let q = f.s.q.lock().unwrap();
-            assert_eq!((q.wait.len(), q.workers, q.wait[0].h), (SHOT_WAIT, SHOT_WORKERS, 41));
-            assert_eq!(q.wait.iter().filter(|j| j.h == 41).count(), 1);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let (tx, late) = std::sync::mpsc::channel();
-        assert!(!f.s.ask(90, 0, Some(tx)));
-        assert!(late.recv().is_err(), "不抓了要马上知道");
-        // 开关动过：旧的一代全部作废，等着的也马上知道
-        assert!(f.s.ask(100, 1, None));
-        assert!(rx.recv().is_err());
-        assert_eq!(f.s.q.lock().unwrap().wait.len(), 1);
-        f.s.clear();
-        f.free();
-        f.idle();
-        assert_eq!(f.seen.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn shooter_tells_when_done() {
-        let f = fake(&[1], 5_000, 1);
-        assert!(f.s.ask(1, 0, None));
-        until("开始抓", || f.busy() == 1);
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert!(f.s.ask(1, 0, Some(tx)), "正在抓的就等它");
-        assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(30)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
-        f.free();
-        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
-        f.idle();
-        assert_eq!(*f.seen.lock().unwrap(), [1]);
-    }
-
-    #[test]
-    fn snapshot_keeps_a_frame_after_minimize() {
-        unsafe {
-            let class = w!("DeskGlazePreviewFixture");
-            let wc = WNDCLASSW { lpfnWndProc: Some(preview_proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
-            let _ = RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, crate::sys::test_window_x(), 80, 640, 480, None, None, None, None).unwrap();
-            let id = hwnd.0 as isize;
-            let shot = snapshot(id);
-            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-            let after = snapshot(id);
-            let _ = DestroyWindow(hwnd);
-            let (w, h, px) = shot.expect("visible window should yield a preview frame");
-            assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
-            // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
-            if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
-        }
-    }
-
-    /// 自绘的分层窗口不能被叫去重画；只是设了透明度的照常抓
-    #[test]
-    fn self_drawn_window_is_never_asked_to_paint() {
-        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-        static ASKED: AtomicU32 = AtomicU32::new(0);
-        unsafe {
-            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-                if matches!(m, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_ERASEBKGND | WM_NCPAINT) { ASKED.fetch_add(1, SeqCst); }
-                DefWindowProcW(h, m, w, l)
-            }
-            let class = w!("DeskGlazeSelfDrawnFixture");
-            let _ = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() });
-            let new = |s| CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, w!("deskglaze self drawn fixture"), s, crate::sys::test_window_x(), 80, 200, 120, None, None, None, None).unwrap();
-            let h = new(WS_POPUP);
-            let dc = CreateCompatibleDC(None);
-            let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 200, biHeight: -120, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-            let mut bits = std::ptr::null_mut();
-            let hb = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-            std::slice::from_raw_parts_mut(bits as *mut u8, 200 * 120 * 4).fill(200);
-            let old = SelectObject(dc, hb.into());
-            let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            UpdateLayeredWindow(h, None, None, Some(&SIZE { cx: 200, cy: 120 }), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA).unwrap();
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-            ASKED.store(0, SeqCst);
-            let (own, shot, asked) = (self_drawn(h), snapshot(h.0 as isize), ASKED.load(SeqCst));
-            let _ = DestroyWindow(h);
-            SelectObject(dc, old);
-            let _ = DeleteObject(hb.into());
-            let _ = DeleteDC(dc);
-            assert!(own && shot.is_none());
-            assert_eq!(asked, 0);
-
-            let h = new(WS_POPUP);
-            SetLayeredWindowAttributes(h, COLORREF(0), 240, LWA_ALPHA).unwrap();
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-            // 等它画完、显示出来
-            let _ = UpdateWindow(h);
-            for _ in 0..3 { let _ = DwmFlush(); }
-            let (own, shot) = (self_drawn(h), snapshot(h.0 as isize));
-            let _ = DestroyWindow(h);
-            assert!(!own, "只是半透明的窗口被当成自绘的");
-            assert!(shot.is_some(), "没抓到");
-        }
     }
 
     #[test]

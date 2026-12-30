@@ -332,8 +332,12 @@ pub fn draw_card(
             }
         }
         Entry::Win(hwnd) => {
+            // 可见和最小化的窗口都请求 DWM，缓存帧只作为缩略图下方的备用画面。
+            if want_thumb { thumbs.push((hwnd, t, card.iconic)); }
             if !card.iconic {
-                if want_thumb { thumbs.push((hwnd, t, false)); }
+                if let Some(ic) = &app_icon {
+                    g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
+                }
             } else {
                 let cached = cache.shot_bmps.borrow().get(&hwnd).cloned();
                 let shot_bmp = match cached {
@@ -358,7 +362,6 @@ pub fn draw_card(
                     }
                 } else {
                     draw_fallback(t, true);
-                    if want_thumb { thumbs.push((hwnd, t, true)); }
                 }
             }
         }

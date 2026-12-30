@@ -163,6 +163,45 @@ fn init_bench() -> (App, [HWND; 3]) {
 }
 
 #[test]
+#[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
+fn dock_and_switcher_request_dwm_even_with_cached_frames() {
+    let (mut a, controls) = init_bench();
+    let key = String::from(r"C:\Test\example.exe");
+    let windows = [window(false), window(true), window(true)];
+    let mut expected = vec![];
+    for (i, h) in windows.iter().enumerate() {
+        let hwnd = h.0 as isize;
+        a.wins.push(Win {
+            hwnd, title: format!("Window {i}"), mon: a.mon, key: key.clone(),
+            exe: key.clone(), ..Default::default()
+        });
+        expected.push((hwnd, i != 0));
+        if i == 1 { tasks::seed_preview(hwnd, 320, 200, vec![240; 320 * 200 * 4]); }
+    }
+    expected.sort_unstable();
+    a.icons.map.borrow_mut().insert(key.clone(), a.g.bitmap(64, &[240; 64 * 64 * 4]));
+    let mut p = Popup::new(Kind::Preview(key), a.switcher_surface().unwrap(), At::Center);
+    let dock = p.surf.hwnd;
+    p.surf.shown.set(true);
+    p.fade.snap();
+    a.pop = Some(p);
+    a.draw_pop();
+    assert_eq!(crate::preview::card_sources(dock), expected);
+    a.pop = None;
+    assert!(crate::preview::card_sources(dock).is_empty());
+
+    open(&mut a);
+    let switcher = a.pop.as_ref().unwrap().surf.hwnd;
+    assert_eq!(crate::preview::card_sources(switcher), expected);
+    assert!(a.switcher.cache.shot_bmps.borrow()[&(windows[1].0 as isize)].is_some());
+    close(&mut a);
+    assert!(crate::preview::card_sources(switcher).is_empty());
+    drop(a);
+    tasks::clear_shots();
+    for h in windows.into_iter().chain(controls) { unsafe { let _ = DestroyWindow(h); } }
+}
+
+#[test]
 #[ignore = "uses a Windows desktop and Direct2D, run in a separate test process"]
 fn switcher_profile() {
     let (mut a, [ctl, top, bot]) = init_bench();

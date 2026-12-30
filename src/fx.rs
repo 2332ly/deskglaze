@@ -3019,11 +3019,6 @@ pub mod probe {
 
 /// 正在飞的画面数。有画面在飞时别的线程不拍背景遮罩：会把飞到一半的画面拍进去
 static FLYING: AtomicUsize = AtomicUsize::new(0);
-/// 有实时捕获并已接管这个窗口时，收起动画本身会把新帧写到预览缓存。
-static LIVE_SHOTS: AtomicBool = AtomicBool::new(false);
-pub fn captures_preview(h: HWND) -> bool {
-    LIVE_SHOTS.load(Ordering::Relaxed) && ARMED.load(Ordering::Relaxed) && calmed(h)
-}
 /// 有常驻捕获时只缩小画布，保留设备、捕获池和预热能力。
 /// 没有常驻捕获时需重建设备，沿用原有的等待时间。
 fn idle_limit(has_studio: bool) -> Duration {
@@ -3294,7 +3289,6 @@ impl Fx {
         if self.retry.is_some_and(|t| t > Instant::now()) { return false; }
         match Gpu::new(h) {
             Ok(g) => {
-                LIVE_SHOTS.store(g.studio.is_some(), Ordering::Relaxed);
                 self.gpu = Some(g);
                 self.retry = None;
                 true
@@ -3308,7 +3302,6 @@ impl Fx {
     }
     /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口，Flight::drop 仅撤掉各自实际接管的替身实例
     fn reset(&mut self) {
-        LIVE_SHOTS.store(false, Ordering::Relaxed);
         self.flights.clear();
         FLYING.store(0, Ordering::Relaxed);
         self.warm = None;
@@ -3499,15 +3492,12 @@ impl Fx {
                 // 我们展开完的窗口马上接着照看；先照看再放开系统过渡的守卫，过渡就一直关着
                 if tail.is_some() { adopt(h); }
                 drop(hold);
-                if tail.is_some() && tasks::shots_enabled() {
-                    // 还原后用 DWM 实时显示。已有收起时的兜底帧就不重复读回同一张图。
-                    if done_flight.cap.live.is_none() || done_flight.cap.tex.is_none() {
-                        tasks::shoot(h.0 as isize);
-                    } else if !tasks::has_shot(h.0 as isize) {
-                        let mut cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
-                        cap.live = None;
-                        self.queue_shot(h, cap);
-                    }
+                // 只复用动画已有的纹理作为最小化预览的备用帧，不为预览另行抓图。
+                if tail.is_some() && tasks::shots_enabled() && done_flight.cap.live.is_some()
+                    && done_flight.cap.tex.is_some() && !tasks::has_shot(h.0 as isize) {
+                    let mut cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
+                    cap.live = None;
+                    self.queue_shot(h, cap);
                 }
             } else if iconic && tasks::shots_enabled() && unsafe { IsIconic(h) }.as_bool() {
                 let cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));

@@ -743,9 +743,6 @@ pub struct App {
     /// 图标插件的图标，和它们是照什么准备的
     pub arts: Vec<crate::iconset::Set>,
     arts_of: Vec<(crate::iconset::Spec, Option<(u64, std::time::SystemTime)>)>,
-    /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
-    pub shots: HashMap<isize, Instant>,
-    shot_i: usize,
     /// 主程序当前是否已注册 Alt+Tab 替代热键
     alt_tab_reg: bool,
     /// 自研 Alt+Tab 切换器状态
@@ -1151,7 +1148,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             prefs_motion: None,
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, haul: None, offer: Default::default(), layers: vec![], start_at: Instant::now(),
         };
@@ -1542,10 +1539,7 @@ impl App {
         if n.previews != old.previews || tasks::shots_enabled() != n.previews {
             tasks::set_shots_enabled(n.previews);
             if !n.previews {
-                self.shots.clear();
                 self.each(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.close_pop(); });
-            } else {
-                self.remember_shots(None);
             }
         }
         if n.hide_taskbar != old.hide_taskbar {
@@ -1839,7 +1833,9 @@ impl App {
             self.untimer(T_DOCK_WAKE);
         }
         crate::wincard::prune_mru(&mut self.mru, &self.wins, self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize));
-        self.remember_shots(None);
+        if changed && self.cfg.previews {
+            tasks::keep_shots(|h| self.wins.iter().any(|w| w.hwnd == h));
+        }
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
         if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) {
@@ -1910,54 +1906,6 @@ impl App {
             a.dock.sweep.draw(d, a.scale);
             a.bar.sweep.draw(b, a.scale);
         });
-    }
-
-    /// 窗口还看得见时留下预览帧（交给后台线程抓，帧存在 tasks 里）。
-    /// 还没有缓存帧的可见窗口会优先全部排入队列，已有缓存的仍按每次最多两扇、3 秒冷却刷新以控 CPU。
-    pub fn remember_shots(&mut self, key: Option<&str>) {
-        if !self.cfg.previews {
-            self.shots.clear();
-            tasks::clear_shots();
-            return;
-        }
-        if self.game.active || self.all_full() { return; }
-        self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
-        tasks::keep_shots(|h| self.wins.iter().any(|w| w.hwnd == h));
-        let now = Instant::now();
-        let cand: Vec<isize> = self.wins.iter().filter(|w| {
-            let hw = tasks::hw(w.hwnd);
-            // 非最小化的窗口由 DWM 实时预览；已接管收起动画的窗口只需先补一张兜底帧。
-            // 其余窗口（含捕获降级时）仍由助手按原规则刷新。
-            key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw) && !tasks::self_drawn(hw)
-                && !(fx::captures_preview(hw) && tasks::has_shot(w.hwnd))
-        }).map(|w| w.hwnd).collect();
-        if cand.is_empty() { return; }
-        if key.is_some() {
-            for h in cand { self.shots.insert(h, now); tasks::shoot(h); }
-            return;
-        }
-        // 优先补齐所有尚无预览帧的可见窗口，避免 3 号以后的窗口最小化时没有缓存
-        let mut missing = false;
-        for &h in &cand {
-            if !tasks::has_shot(h) && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 3000) {
-                self.shots.insert(h, now);
-                tasks::shoot(h);
-                missing = true;
-            }
-        }
-        if missing { return; }
-        let n = cand.len();
-        self.shot_i %= n;
-        let mut taken = 0;
-        for i in 0..n {
-            if taken == 2 { break; }
-            let h = cand[(self.shot_i + i) % n];
-            if self.shots.get(&h).is_some_and(|t| now.duration_since(*t).as_millis() < 3000) { continue; }
-            self.shots.insert(h, now);
-            tasks::shoot(h);
-            taken += 1;
-        }
-        self.shot_i = (self.shot_i + taken.max(1)) % n;
     }
 
     fn corner_arm(&self) {
@@ -2661,21 +2609,6 @@ impl App {
                 }
                 if !self.all_full() && self.fg != 0 {
                     self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
-                }
-                // 补抓尚无预览帧的可见窗口（例如刚恢复或启动时还在渲染的窗口），每秒最多 1 扇且 4 秒冷却
-                if self.cfg.previews && !self.game.active && !self.all_full() {
-                    let now = Instant::now();
-                    if let Some(h) = self.wins.iter().map(|w| w.hwnd).find(|&h| {
-                        let hw = tasks::hw(h);
-                        !tasks::has_shot(h)
-                            && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 4000)
-                            && !unsafe { IsIconic(hw) }.as_bool()
-                            && !fx::is_faded(hw)
-                            && !tasks::self_drawn(hw)
-                    }) {
-                        self.shots.insert(h, now);
-                        tasks::shoot(h);
-                    }
                 }
             }
             Ev::Timer(T_FIT) => self.fit_views(),
@@ -3415,11 +3348,6 @@ impl App {
     pub fn genie_ok(&self) -> bool { self.cfg.genie_enabled() && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.cfg.genie_min && self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
-        // 未走神奇动画时，最小化前留一帧最新预览
-        if self.cfg.previews && (!tasks::has_shot(h) || self.shots.get(&h).is_none_or(|t| t.elapsed().as_millis() >= 3000)) {
-            self.shots.insert(h, Instant::now());
-            return tasks::minimize_shot(h);
-        }
         tasks::minimize(h);
     }
     pub fn win_close(&mut self, h: isize) {
