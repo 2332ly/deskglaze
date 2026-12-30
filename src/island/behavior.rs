@@ -111,13 +111,12 @@ impl App {
 
     pub(super) fn update_input(&mut self) {
         let Some(i) = &mut self.island else { return };
-        // 全屏时宿主暂停插件，指示线不拦截游戏或视频的输入。
-        let pass = self.full
-            || (self.isle.context.pass
-                && !i.open
-                && i.over.is_none()
-                && !i.peek
-                && i.flash.is_none());
+        // 全屏的鼠标开关独立于普通窗口的「按 Shift 才响应」设置。
+        let pass = if self.full {
+            !self.cfg.isle_fullscreen
+        } else {
+            self.isle.context.pass && !i.open && i.over.is_none() && !i.peek && i.flash.is_none()
+        };
         if i.passing == pass {
             return;
         }

@@ -2267,7 +2267,7 @@ impl App {
     fn check_full(&mut self) { self.check_full_for(unsafe { GetForegroundWindow() }); }
 
     pub(crate) fn check_full_for(&mut self, foreground: HWND) {
-        let (was, mut any) = (self.full, false);
+        let (was, old_window, mut any) = (self.full, self.full_win, false);
         let front = view::FullWindow::read(foreground);
         self.each(|a| {
             let previous = a.full_win;
@@ -2311,6 +2311,8 @@ impl App {
             if full { for s in [&a.bar.surf, &a.dock.surf] { s.glass(None, 0.0, 0.0); } }
         });
         self.sync_capture(false);
+        // 直接从一个全屏应用切到另一个时，新的窗口可能盖住原来的感应区。
+        if was && self.full && self.cfg.isle_fullscreen && self.full_win != old_window { self.isle_top(); }
         if !any { return; }
         self.layer_changed(false);
         self.over();
@@ -3070,9 +3072,19 @@ impl App {
 
     pub fn isle_top(&self) { self.try_raise_island(false); }
     fn try_raise_island(&self, only_sunk: bool) -> bool {
-        if self.home_full() { return false; }
+        let home = self.at.and_then(|i| self.rest.get(i));
+        if self.home_full() && !self.cfg.isle_fullscreen { return false; }
         let Some(i) = &self.island else { return false };
-        i.surf.raise_island(self.eq2.as_ref(), only_sunk, |h| taskbar::pid_of(h) != std::process::id())
+        // 用户允许覆盖主位的全屏应用，仍让出其他置顶窗口和系统菜单。
+        let full_win = home.map_or(self.full_win, |v| v.full_win);
+        i.surf.raise_island(self.eq2.as_ref(), only_sunk, |h| h.0 as isize != full_win && taskbar::pid_of(h) != std::process::id())
+    }
+
+    /// 顶部 Dock 首次出现时可能与收起的岛完全错开。岛展开后用新范围重新检查。
+    pub(crate) fn island_grew(&self) {
+        if !self.full && self.cfg.dock_pos == 3 && self.dock.surf.shown.get() {
+            self.raise_overlays(&[Obstruction::new(&self.dock.surf)], false);
+        }
     }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，

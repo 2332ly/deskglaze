@@ -202,6 +202,58 @@ fn dock_and_switcher_request_dwm_even_with_cached_frames() {
 }
 
 #[test]
+#[ignore = "uses offscreen Windows fixtures and Direct2D, run in a separate test process"]
+fn island_above_top_dock_and_fullscreen_input() {
+    let (mut a, controls) = init_bench();
+    a.screen = RECT { left: -27000, top: -27000, right: -24440, bottom: -25400 };
+    a.game.active = true; // 直接落到目标尺寸，不依赖系统动画和刷新率。
+    a.cfg.dock_pos = 3;
+    a.cfg.autohide = false;
+    a.plugins.list.push(crate::plugin::test_plugin("island", "place=island\nopt_avoid=1"));
+    a.island = Some(crate::island::Island::new(a.scale).unwrap());
+    a.island_update();
+    a.layout_dock();
+    a.draw_dock();
+    let dock_above = |a: &App| {
+        let s = &a.island.as_ref().unwrap().surf;
+        s.covered_by(s.bounds(), |h| h != a.dock.surf.hwnd)
+    };
+    // 先显示细线，后显示 Dock。展开才发生重叠，不依靠自动隐藏或定时修复。
+    a.island_up(0, 2, 2);
+    let i = a.island.as_ref().unwrap();
+    assert!(i.open && gfx::overlaps(i.surf.bounds(), a.dock.surf.bounds()));
+    assert!(!dock_above(&a));
+    a.dock.surf.raise();
+    assert!(dock_above(&a));
+    a.dock.surf.show(false);
+    a.draw_dock();
+    assert!(!dock_above(&a));
+
+    let transparent = |a: &App| unsafe {
+        GetWindowLongW(a.island.as_ref().unwrap().surf.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0
+    };
+    a.full = true;
+    a.island_full_changed();
+    assert!(transparent(&a));
+    a.cfg.isle_fullscreen = true;
+    a.island_full_changed();
+    assert!(!transparent(&a));
+    let i = a.island.as_mut().unwrap();
+    assert!(!i.open && i.surf.shown.get());
+    let line_height = i.surf.h;
+    i.mouse = Some((10., 2.));
+    a.island_settle();
+    let i = a.island.as_ref().unwrap();
+    assert!(i.open && i.surf.h > line_height);
+    a.island_leave();
+    a.island_settle();
+    let i = a.island.as_ref().unwrap();
+    assert!(!i.open && i.surf.h == line_height);
+    drop(a);
+    for h in controls { unsafe { let _ = DestroyWindow(h); } }
+}
+
+#[test]
 #[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
 fn dock_preview_profile() {
     let (mut a, controls) = init_bench();

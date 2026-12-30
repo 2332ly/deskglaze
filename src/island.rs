@@ -545,7 +545,7 @@ impl App {
     /// 没有活动，又关掉了「平常也显示」：收起时只留一条细线
     fn isle_quiet(&self) -> bool {
         self.island.as_ref().is_some_and(|i| i.flash.is_none() && !i.peek && i.over.is_none())
-            && (self.avoid_window() || !self.feat("idle") && self.resting()
+            && (self.full && self.cfg.isle_fullscreen || self.avoid_window() || !self.feat("idle") && self.resting()
                 && !self.acts().iter().any(|a| matches!(a, A::Plug(_))))
     }
     fn isle_line(&self) -> bool { self.isle_quiet() && !self.island.as_ref().is_some_and(|i| i.open) }
@@ -832,6 +832,7 @@ impl App {
         self.isle.rest = if want { self.isle_rest() } else { vec![] };
         self.isle.context = if want { self.island_context() } else { Default::default() };
         self.island_update();
+        if want && self.full && self.cfg.isle_fullscreen { self.isle_top(); }
     }
 
     pub fn focus_activity(&mut self,id:&str)->bool {
@@ -843,8 +844,19 @@ impl App {
         if self.island.is_none() { return; }
         if self.full {
             self.reset_notices();
-            self.update_input();
-            self.island_draw();
+            self.untimer(T_ISLE);
+            if !self.cfg.isle_fullscreen {
+                self.update_input();
+                return self.island_draw();
+            }
+            // 从顶边重新唤出，进入全屏之前的悬停、预览或通知不能直接展开面板。
+            if let Some(i) = &mut self.island {
+                (i.open, i.peek, i.wait_exit, i.mouse) = (false, false, false, None);
+                (i.flash, i.tip, i.key) = (None, None, false);
+            }
+            self.isle.keep = false;
+            self.island_update();
+            self.isle_top();
         } else {
             self.isle.context = self.island_context();
             self.island_update();
@@ -1055,7 +1067,14 @@ impl App {
     }
     /// 每秒一次的轻量检查
     pub fn isle_second(&mut self) {
-        if self.island.is_none() || self.full { return; }
+        if self.island.is_none() { return; }
+        if self.full {
+            // 只刷新主动展开的面板。收起后不恢复后台轮询或插件定时器。
+            if self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(|i| i.open || i.peek) {
+                self.island_update();
+            }
+            return;
+        }
         self.headset_tick();
         let context = self.island_context();
         if context != self.isle.context {
@@ -1528,8 +1547,8 @@ impl App {
 
     pub fn island_draw(&mut self) {
         if self.away() { return self.home(|a| a.island_draw()); }
-        let full = self.full;
-        let full_line = full && behavior::auto_avoid(self.isle_opt("avoid"));
+        let full = self.full && !(self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(|i| i.open || i.peek));
+        let full_line = full && (self.cfg.isle_fullscreen || behavior::auto_avoid(self.isle_opt("avoid")));
         let indicator = self.indicator();
         let line_box = indicator.size();
         if !full && self.island.as_ref().is_some_and(|i| i.pending_layout.is_some()) { return; }
@@ -1613,7 +1632,7 @@ impl App {
             let hot = i.mouse.is_some();
             i.surf.draw(g, |g| {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
-                if !full { g.fill(R::new(0.0, 0.0, zw, zh), 0.0, rgba(if g.lit() { 0 } else { 0xFFFFFF }, 0.01)); }
+                if !i.passing { g.fill(R::new(0.0, 0.0, zw, zh), 0.0, rgba(if g.lit() { 0 } else { 0xFFFFFF }, 0.01)); }
                 if let Some(f)=shell.filter(|f|!full && indicator.color.is_none() && !f.sensor.is_empty()) {
                     let q=R::new((zw-cw)/2.,0.,cw,line_box.1);
                     g.ink.set(if on_bar {self.bar.ink}else{1});
@@ -1647,6 +1666,7 @@ impl App {
         let lead = off.max(0) as f32 / s;
         let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0 + lead);
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
+        let grew = pw > i.surf.w || ph.max(tall) > i.surf.h;
         i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph.max(tall));
         let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 + lead }, i.cur.0, i.cur.1);
         let rad = if notch { (r.h * 0.42).min(13.0 + 15.0 * p) } else { (r.h / 2.0).min(30.0) };
@@ -2077,6 +2097,7 @@ impl App {
             i.beat_c = beat_color.get();
             if changed { self.anim(); }
         }
+        if grew { self.island_grew(); }
         // 仅重画当前演唱行的进度，复用页面底图，不触发 JS、Dock 或顶栏刷新。
         if words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false) {
             self.timer(T_WORDS, 33);
@@ -2126,6 +2147,7 @@ impl App {
     }
     pub fn island_move(&mut self, x: i32, y: i32) {
         let Some(i) = &mut self.island else { return };
+        if i.passing { return; }
         if let Some(q) = i.slide {
             let m = i.surf.to_logical(x, y);
             i.mouse = Some(m);
@@ -2187,8 +2209,9 @@ impl App {
     /// 停留 → 展开；离开 → 收起
     pub fn island_settle(&mut self) {
         let (line, press) = (self.isle_line(), self.isle_opt("press"));
-        let click_only = press == 1 && (!line || self.isle_opt("context") == 1);
+        let click_only = press == 1 && (self.full || !line || self.isle_opt("context") == 1);
         let Some(i) = &mut self.island else { return };
+        if self.full && i.passing { return; }
         if i.flash.as_ref().is_some_and(|(f,_)| crate::capture_offer::picture(f)) { return; }
         // 拖着文件离开了：恢复原来的样子
         if let Some((_, was)) = i.over {
