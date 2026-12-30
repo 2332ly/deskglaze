@@ -331,7 +331,8 @@ unsafe fn serve() -> windows::core::Result<()> {
     });
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: CLASS, ..Default::default() });
-    let h = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, VER, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+    let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLASS, VER, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+    crate::fx::park(h);
     ChangeWindowMessageFilterEx(h, WM_DO, MSGFLT_ALLOW, None)?;
     let _ = PostMessageW(Some(main), crate::WM_NOTE, WPARAM(crate::NOTE_HELPER), LPARAM(0));
     let mut m = MSG::default();

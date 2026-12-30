@@ -327,7 +327,7 @@ impl Drop for Fade { fn drop(&mut self) { fade(self.0, false); } }
 
 /// 藏起画布，放到所有窗口的最底下。不能只取消置顶：那样它会停在普通窗口的最前面，紧挨着主人刚用的窗口。
 /// Win+D 收起时系统记下「这个窗口排在画布后面」，恢复时照着放回去，而画布正置顶播动画，窗口就跟着变成置顶，别的窗口再也盖不住它
-fn park(h: HWND) { unsafe { let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW); } }
+pub(crate) fn park(h: HWND) { unsafe { let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_HIDEWINDOW); } }
 
 /// 看得见的边框（不含阴影），与捕获的画面一致
 pub fn frame(h: HWND) -> Option<Box4> {

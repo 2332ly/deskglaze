@@ -489,7 +489,9 @@ fn main() {
 
 /// 从不显示的窗口：收系统消息，或者登记屏幕边缘占位
 pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
-    unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None) }
+    let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None)? };
+    fx::park(h);
+    Ok(h)
 }
 
 /// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。

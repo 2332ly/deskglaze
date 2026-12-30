@@ -200,10 +200,12 @@ impl AppFrames {
     }
 }
 
+type IconRequest = (String, String, isize, i32, bool);
+
 pub struct Icons {
     ctl: HWND,
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
-    tx: Sender<(String, String, isize, i32, bool)>,
+    tx: Sender<IconRequest>,
     helper: RefCell<Option<crate::helper::Helper>>,
     cache: RefCell<Option<Cache>>,
     /// 已向子进程要过的
@@ -217,7 +219,7 @@ pub struct Icons {
     filled: std::cell::Cell<bool>,
     /// 刚关掉的面板用的 (底板开关, 缓存)，和磁盘上的一样，到期释放
     spare: RefCell<Option<(u8, Cache)>>,
-    /// 图片（PIC）上次画的时间
+    /// 图片（PIC）上次画的时间。加载中保留时间，失败后只保留 map 里的空位。
     drawn: RefCell<HashMap<String, Instant>>,
     /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
@@ -229,7 +231,7 @@ pub struct Icons {
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
-        let (tx, rx) = channel::<(String, String, isize, i32, bool)>();
+        let (tx, rx) = channel::<IconRequest>();
         let ui = ctl.0 as isize;
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -255,6 +257,9 @@ impl Icons {
                 icon_ready(ui);
             }
         });
+        Self::with_sender(ctl, tx)
+    }
+    fn with_sender(ctl: HWND, tx: Sender<IconRequest>) -> Self {
         Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_style: Default::default(), sizes: Default::default(), app_frames: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
@@ -405,13 +410,29 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
+        match self.picture(file, size) { AppIcon::Ready(b) => Some(b), _ => None }
+    }
+    /// 不另存失败列表。图片键包含修改时间，文件改变或占位被淘汰后自然重新排队。
+    pub(crate) fn picture(&self, file: &str, size: i32) -> AppIcon {
         let (t, max_dim) = self.pic_stamp(file);
         let size = size.min(max_dim);
         let k = format!("{PIC}{size}:{t}:{file}");
         let mut d = self.drawn.borrow_mut();
-        if let Some(x) = d.get_mut(&k) { *x = Instant::now(); } else { d.insert(k.clone(), Instant::now()); }
-        drop(d);
-        self.get(&k, file, 0, size)
+        if let Some(slot) = self.map.borrow().get(&k) {
+            let Some(last) = d.get_mut(&k) else { return AppIcon::Missing };
+            *last = Instant::now();
+            return slot.clone().map_or(AppIcon::Wait, AppIcon::Ready);
+        }
+        self.map.borrow_mut().insert(k.clone(), None);
+        if self.tx.send((k.clone(), file.into(), 0, size, false)).is_err() { return AppIcon::Missing; }
+        d.insert(k, Instant::now());
+        AppIcon::Wait
+    }
+    fn finish_load(&self, key: &str, bitmap: Option<ID2D1Bitmap>) {
+        if let Some(slot) = self.map.borrow_mut().get_mut(key) {
+            if bitmap.is_none() && key.starts_with(PIC) { self.drawn.borrow_mut().remove(key); }
+            *slot = bitmap;
+        }
     }
     fn pic_bytes(k: &str, b: &Option<ID2D1Bitmap>) -> usize { b.as_ref().filter(|_| k.starts_with(PIC)).map_or(0, |b| { let s = unsafe { b.GetPixelSize() }; s.width as usize * s.height as usize * 4 }) }
     /// 图片占得太多了，该清一清
@@ -502,7 +523,7 @@ impl Icons {
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
-            if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
+            self.finish_load(&k, b);
             if t0.elapsed().as_micros() > 3000 { break; }
         }
         let rest: Vec<_> = all.collect();
@@ -534,7 +555,11 @@ impl Icons {
     pub fn clear(&self) { self.map.borrow_mut().clear(); self.sizes.borrow_mut().clear(); self.app_frames.take(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
     fn spare_drop(&self) { self.spare.borrow_mut().take(); unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); } }
     /// 同一路径换了内容时重新读取
-    pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
+    pub fn forget(&self, file: &str) {
+        if file.is_empty() { return; }
+        self.map.borrow_mut().retain(|k, _| !k.ends_with(file));
+        self.drawn.borrow_mut().retain(|k, _| !k.ends_with(file));
+    }
     /// 应用面板的图标由 apps_frame 与 apps_close 释放
     pub fn retain(&self, f: impl Fn(&str) -> bool) {
         let mut map = self.map.borrow_mut();
@@ -2887,10 +2912,11 @@ impl App {
     /// at_view 换入副屏时主位保存在 rest[at]，横幅、岛和插件图层不随视图交换。
     fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
 
-    pub fn isle_top(&self) {
-        if self.home_full() { return; }
-        let Some(i) = &self.island else { return };
-        i.surf.raise_island(self.eq2.as_ref(), |h| taskbar::pid_of(h) != std::process::id());
+    pub fn isle_top(&self) { self.try_raise_island(false); }
+    fn try_raise_island(&self, only_sunk: bool) -> bool {
+        if self.home_full() { return false; }
+        let Some(i) = &self.island else { return false };
+        i.surf.raise_island(self.eq2.as_ref(), only_sunk, |h| taskbar::pid_of(h) != std::process::id())
     }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
@@ -2977,8 +3003,11 @@ impl App {
                 if let Some(reason) = surface.chrome_repair_reason() { lost.push((surface, name, reason)); }
             }
         }
-        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| i.surf.overlay_sunk());
-        if lost.is_empty() && !isle { return; }
+        // 只有岛需要检查时，一次遍历完成避让和恢复，不为此写入窗口诊断日志。
+        if lost.is_empty() {
+            if self.try_raise_island(true) { crate::tray::raise_slot_owner(); }
+            return;
+        }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
@@ -3410,6 +3439,37 @@ mod tests {
         assert_eq!(frames.0.len(), 21);
         frames.begin(|_| {});
         assert!(frames.0.is_empty());
+    }
+
+    #[test]
+    fn failed_picture_stops_waiting_without_another_cache() {
+        use super::{channel, AppIcon, Icons, Instant};
+        let (tx, rx) = channel();
+        let icons = Icons::with_sender(HWND::default(), tx);
+        let file = "layer.png";
+        let stamp = |t| { icons.stamp.borrow_mut().insert(file.into(), (Instant::now(), t, 128)); };
+        stamp(1);
+        let pic = || icons.picture(file, 64);
+        assert!(matches!(pic(), AppIcon::Wait));
+        let key = rx.try_recv().unwrap().0;
+        assert!(matches!(pic(), AppIcon::Wait) && rx.try_recv().is_err());
+        icons.finish_load(&key, None);
+        for _ in 0..120 { assert!(matches!(pic(), AppIcon::Missing)); }
+        assert!(rx.try_recv().is_err() && icons.drawn.borrow().is_empty() && icons.none.borrow().is_empty());
+        assert_eq!(icons.map.borrow().len(), 1);
+        stamp(2);
+        assert!(matches!(pic(), AppIcon::Wait));
+        let next = rx.try_recv().unwrap().0;
+        assert_ne!(next, key);
+        icons.finish_load(&next, None);
+        icons.drop_pics(false, &[]);
+        assert!(icons.map.borrow().is_empty());
+        stamp(2);
+        assert!(matches!(pic(), AppIcon::Wait));
+        assert_eq!(rx.try_recv().unwrap().0, next);
+        icons.forget(file);
+        icons.finish_load(&next, None);
+        assert!(icons.map.borrow().is_empty() && icons.drawn.borrow().is_empty());
     }
 
     #[test]
