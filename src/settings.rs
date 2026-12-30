@@ -2233,6 +2233,22 @@ impl App {
         }
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.pick(t!("set.motion"), "motion_style", &[t!("set.motion.normal"), t!("set.motion.live"), t!("set.motion.calm")]);
+        r.row();
+        r.label(t!("set.motion.preview"));
+        if !r.g.dry.get() {
+            // One shot on selection. Keep a linear clock for the actual island curve.
+            let area = R::new(r.l(), r.y, r.e() - r.l(), 38.0);
+            let profile = self.cfg.motion();
+            let eased = r.glide.slow_in("motion-demo", 1.0, 0.54 * profile.panel_time, area);
+            let t = 1.0 - (1.0 - eased).max(0.0).cbrt();
+            let k = crate::motion::island_response(t, profile.spring_strength).0;
+            let width = (area.w - 16.0).clamp(36.0, 158.0);
+            let w = 24.0 + (width - 24.0) * k;
+            let x = area.x + (area.w - w) * 0.5;
+            r.g.fill(R::new(x, r.y + 9.0, w, 20.0), 10.0, r.g.accent);
+            r.g.circle(x + w - 10.0, r.y + 19.0, 3.5, r.g.on_knob());
+        }
+        r.y += 38.0;
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
         let now = match self.g.kind { crate::gfx::RENDER_GPU => t!("set.render.gpu"), crate::gfx::RENDER_CPU => t!("set.render.cpu"), _ => t!("set.render.old") };
@@ -4213,6 +4229,7 @@ impl App {
                 else if let Some(s) = crate::view::displays().get(i as usize - 1) { self.cfg.slot_screen = s.id.clone(); }
             }
             Act::Pick(k, i) => {
+                if k == "motion_style" { self.glide.put("motion-demo", 0.0); }
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
                 // 换材质时给一个合适的起始浓度，之后可再细调
                 let a = |s: u8| match s { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 };

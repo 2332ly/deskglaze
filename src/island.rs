@@ -914,6 +914,7 @@ impl App {
                     else if i.open { spec.open } else { spec.close };
                 if timing.ms == 0. { i.cur = i.to; }
                 motion::Tween::new(i.cur, timing, (going && i.last.is_some()).then_some(i.vel))
+                    .with_profile(self.cfg.motion())
             }).filter(|_| i.cur != i.to);
             if !i.moving() { i.vel = (0., 0.); }
         }

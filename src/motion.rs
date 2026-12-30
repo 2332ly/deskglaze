@@ -7,22 +7,28 @@ pub struct Profile {
     pub bounce: f32,
     pub press: f32,
     pub travel: f32,
+    pub panel_time: f32,
+    pub spring_strength: f32,
 }
 pub fn profile(style: u8) -> Profile {
     match style {
         1 => Profile {
-            rate: 1.12,
-            damping: 0.64,
-            bounce: 1.18,
-            press: 0.065,
-            travel: 1.18,
+            rate: 1.0,
+            damping: 0.60,
+            bounce: 1.38,
+            press: 0.09,
+            travel: 1.55,
+            panel_time: 1.34,
+            spring_strength: 9.,
         },
         2 => Profile {
-            rate: 1.20,
+            rate: 1.28,
             damping: 1.,
             bounce: 0.,
-            press: 0.018,
-            travel: 0.38,
+            press: 0.012,
+            travel: 0.,
+            panel_time: 0.72,
+            spring_strength: 0.,
         },
         _ => Profile {
             rate: 1.,
@@ -30,6 +36,8 @@ pub fn profile(style: u8) -> Profile {
             bounce: 1.,
             press: 0.045,
             travel: 1.,
+            panel_time: 1.,
+            spring_strength: 7.,
         },
     }
 }
@@ -40,6 +48,19 @@ impl crate::config::Opts {
     pub fn rate(&self) -> f32 {
         (self.speed * self.motion().rate).clamp(0.5, 2.)
     }
+}
+/// Position and slope on the island's normalized animation clock. The two
+/// spring curves stay inside its 8% overshoot margin. Subtle has no overshoot.
+pub fn island_response(t: f32, strength: f32) -> (f32, f32) {
+    let u = 1. - t;
+    if strength == 0. {
+        return (1. - u.powi(3), 3. * u * u);
+    }
+    let q = 1. + t * (2. - strength * t);
+    (
+        1. - u.powi(3) * q,
+        u * u * (3. * q - u * (2. - 2. * strength * t)),
+    )
 }
 pub fn ease(k: f32) -> f32 {
     1. - (1. - k.clamp(0., 1.)).powi(3)
@@ -61,6 +82,21 @@ pub fn spring(x: &mut f32, v: &mut f32, to: f32, dt: f32, z: f32, w: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn island_profiles_have_distinct_bounded_peaks() {
+        let peak = |style| {
+            let strength = profile(style).spring_strength;
+            let curve = |t| island_response(t, strength);
+            assert_eq!(curve(0.).0, 0.);
+            assert_eq!(curve(1.), (1., 0.));
+            (0..=1000)
+                .map(|i| curve(i as f32 / 1000.).0)
+                .fold(0., f32::max)
+        };
+        assert_eq!(peak(2), 1.);
+        assert!((1.02..1.04).contains(&peak(0)));
+        assert!((1.06..1.08).contains(&peak(1)));
+    }
     #[test]
     fn styles_reverse_and_settle() {
         for hz in [60., 120., 240.] {

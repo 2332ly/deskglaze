@@ -119,19 +119,22 @@ impl Fade {
             }),
             _ => ((0.160, 0.130), (0., 0.)),
         };
-        let offset = (offset.0 * travel, offset.1 * travel);
-        self.times = times;
+        let movement = |d: f32| (d * travel).clamp(-14., 14.);
+        let offset = (movement(offset.0), movement(offset.1));
+        let duration = cfg.motion().panel_time;
+        self.times = (times.0 * duration, times.1 * duration);
         self.from = if surf.heavy() { (0., 0.) } else { offset };
         self.native = None;
         if !surf.heavy() && surf.direct() && (anchored || matches!(kind, Kind::Apps | Kind::Control | Kind::Notes)) {
-            let (x, y, shrink) = if anchored || matches!(kind, Kind::Apps) && !full {
+            let scale_in = cfg.motion_style == 1 && matches!(kind, Kind::Control | Kind::Notes);
+            let (x, y, shrink) = if anchored || scale_in || matches!(kind, Kind::Apps) && !full {
                 let x = match at {
                     At::Above(x, _) | At::Under(x, _) | At::Below(x) | At::BelowRight(x) | At::Mid(x) => x - rect.x,
                     _ => (1. + edge.0) * rect.w * 0.5,
                 };
                 let y = match at { At::Beside(y, ..) => y - rect.y, _ => (1. + edge.1) * rect.h * 0.5 };
                 // 围绕入口展开，大面板限制最远一边的行程。
-                let k = (34. / rect.w.max(rect.h).max(1.)).min(if anchored { 0.1 } else { 0.045 }) * travel;
+                let k = (34. / rect.w.max(rect.h).max(1.)).min(if anchored { 0.09 } else if scale_in { 0.065 } else { 0.045 }) * travel;
                 (x.clamp(0., rect.w) * k, y.clamp(0., rect.h) * k, k)
             } else { (offset.0, offset.1, 0.) };
             self.native = Some(Transform { x: x * surf.scale, y: y * surf.scale, shrink });

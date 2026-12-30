@@ -372,6 +372,17 @@ pub fn run() {
                 for d in 0..40 { let p = at(d % 3); emit(Ev::Move(h, p.0, p.1)); pump(30); }
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
+            // A generated screenshot must be actionable for five seconds, then leave no preview.
+            "isleshot" => {
+                with(|a| a.offer_fixture());
+                pump(800);
+                with(|a| assert!(a.island.as_ref().is_some_and(|i| i.offering())));
+                save("image-offer");
+                pump(4700);
+                with(|a| assert!(!a.island.as_ref().is_some_and(|i| i.offering())));
+                save("image-expired");
+                say("截图提示已出现并自动收起".into());
+            }
             // Sample only the island. Use with fake:1 and keep timing runs separate from GPU readback.
             "isleframes" => {
                 let open = v == "1" || v == "reverse";

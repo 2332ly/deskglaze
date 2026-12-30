@@ -18,7 +18,7 @@ use windows::Win32::{
         Com::{StructuredStorage::*, *},
         DataExchange::*,
         Memory::*,
-        Ole::CF_DIB,
+        Ole::{CF_BITMAP, CF_DIB, CF_DIBV5},
     },
     UI::{Shell::*, WindowsAndMessaging::GetCursorPos},
 };
@@ -39,7 +39,7 @@ impl Bitmap {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let get = |i: usize| Some(i32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
         let (hdr, w, h) = (get(0)?, get(4)?, get(8)?);
-        if ![40, 108, 124].contains(&hdr)
+        if ![40, 52, 56, 108, 124].contains(&hdr)
             || !(1..=16384).contains(&w)
             || !(1..=16384).contains(&h.unsigned_abs())
             || get(32)? != 0
@@ -145,22 +145,38 @@ struct Picture {
     png: Vec<u8>,
     label: String,
 }
-fn read(seq: u32) -> Option<Picture> {
-    let bytes = unsafe {
-        for attempt in 0..6 {
+// Use the clipboard result, never register or intercept WeChat/Windows hotkeys.
+// PNG can be much smaller than the DIB, and keeps the original alpha channel.
+fn image_formats() -> [u32; 4] {
+    static FORMATS: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+    *FORMATS.get_or_init(|| unsafe {
+        [
+            RegisterClipboardFormatW(windows::core::w!("PNG")),
+            RegisterClipboardFormatW(windows::core::w!("image/png")),
+            CF_DIB.0 as u32,
+            CF_DIBV5.0 as u32,
+        ]
+    })
+}
+fn available(id: u32) -> bool {
+    id != 0 && unsafe { IsClipboardFormatAvailable(id) }.is_ok()
+}
+fn clipboard_bytes(seq: u32, format: u32) -> Option<Vec<u8>> {
+    unsafe {
+        for attempt in 0..12 {
             if OpenClipboard(None).is_ok() {
                 break;
             }
-            if attempt == 5 {
+            if attempt == 11 {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(12));
         }
         let data = (|| {
             if GetClipboardSequenceNumber() != seq || tasks::clip_barred() {
                 return None;
             }
-            let h = HGLOBAL(GetClipboardData(CF_DIB.0 as u32).ok()?.0);
+            let h = HGLOBAL(GetClipboardData(format).ok()?.0);
             let n = GlobalSize(h);
             if !(40..=LIMIT + 124).contains(&n) {
                 return None;
@@ -174,20 +190,114 @@ fn read(seq: u32) -> Option<Picture> {
             Some(data)
         })();
         let _ = CloseClipboard();
-        data?
-    };
-    let bitmap = Bitmap::decode(&bytes)?;
-    drop(bytes);
+        data
+    }
+}
+
+// GlobalSize reports allocated bytes and can include padding beyond IEND.
+fn png_length(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut offset = 8usize;
+    loop {
+        let chunk = bytes.get(offset..)?;
+        let size = u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?) as usize;
+        offset = offset.checked_add(12)?.checked_add(size)?;
+        if offset > bytes.len() {
+            return None;
+        }
+        if chunk.get(4..8)? == b"IEND" {
+            return (size == 0).then_some(offset);
+        }
+    }
+}
+fn from_png(mut bytes: Vec<u8>) -> Option<Picture> {
+    bytes.truncate(png_length(&bytes)?);
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let png = bitmap.png();
-        CoUninitialize();
+        let f: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(&bytes))?;
+        let decoder = f
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if width == 0
+            || height == 0
+            || width.max(height) > 16384
+            || width as u64 * height as u64 * 4 > LIMIT as u64
+        {
+            return None;
+        }
+        let scale = width.max(height).div_ceil(256);
+        let (w, h) = (width.div_ceil(scale), height.div_ceil(scale));
+        let scaler = f.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, w, h, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let converter = f.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let mut px = vec![0; (w * h * 4) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), w * 4, &mut px)
+            .ok()?;
         Some(Picture {
-            thumb: bitmap.thumb(),
-            png: png.ok()?,
-            label: format!("{} × {}", bitmap.w, bitmap.h),
+            thumb: Bitmap { w, h, px },
+            png: bytes,
+            label: format!("{width} × {height}"),
         })
     }
+}
+fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture> {
+    for (idx, id) in image_formats().into_iter().enumerate() {
+        let Some(bytes) = fetch(id) else { continue };
+        if idx < 2 {
+            if let Some(pic) = from_png(bytes) {
+                return Some(pic);
+            }
+            continue;
+        }
+        let Some(bitmap) = Bitmap::decode(&bytes) else {
+            continue;
+        };
+        drop(bytes);
+        if let Ok(png) = unsafe { bitmap.png() } {
+            return Some(Picture {
+                thumb: bitmap.thumb(),
+                png,
+                label: format!("{} × {}", bitmap.w, bitmap.h),
+            });
+        }
+    }
+    None
+}
+fn read(seq: u32) -> Option<Picture> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+    }
+    let result = first_image(|id| {
+        // Windows can synthesize DIB for an application that provided only CF_BITMAP.
+        if available(id) || id == CF_DIB.0 as u32 && available(CF_BITMAP.0 as u32) {
+            clipboard_bytes(seq, id)
+        } else {
+            None
+        }
+    });
+    unsafe {
+        CoUninitialize();
+    }
+    result
 }
 fn save(bytes: &[u8]) -> Option<String> {
     let dir = unsafe {
@@ -212,6 +322,7 @@ fn save(bytes: &[u8]) -> Option<String> {
 }
 #[derive(Default)]
 pub struct Offer {
+    queued: Option<(u32, Instant)>,
     pending: Option<(u32, Receiver<Option<Picture>>)>,
     current: Option<Picture>,
     flight: Option<(Surface, POINT, Instant)>,
@@ -242,19 +353,39 @@ impl Offer {
     }
 }
 impl App {
-    pub fn offer_begin(&mut self) {
-        if !self.cfg.isle_shots
-            || self.island.is_none()
-            || self.full
-            || self.cfg.dnd
-            || self.offer.pending.is_some()
-        {
-            return;
+    /// Offscreen QA uses generated pixels. Do not read or overwrite the user's clipboard.
+    #[cfg(feature = "shot")]
+    pub fn offer_fixture(&mut self) {
+        let mut px = vec![0; 320 * 180 * 4];
+        for (n, pixel) in px.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[180, (n / 320) as u8, (n % 320 * 255 / 320) as u8, 255]);
         }
-        if unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_err() {
+        let bitmap = Bitmap { w: 320, h: 180, px };
+        let pic = from_png(unsafe { bitmap.png().unwrap() }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(pic)).unwrap();
+        self.offer.pending = Some((unsafe { GetClipboardSequenceNumber() }, rx));
+        self.offer_tick();
+    }
+
+    pub fn offer_begin(&mut self) {
+        if !self.cfg.isle_shots || self.island.is_none() || self.cfg.dnd {
             return;
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
+        if self.offer.pending.as_ref().is_some_and(|p| p.0 == seq) {
+            return;
+        }
+        self.offer.queued = None;
+        if !image_formats().into_iter().any(available) && !available(CF_BITMAP.0 as u32) {
+            return;
+        }
+        // Capture overlays can still be fullscreen at WM_CLIPBOARDUPDATE. Keep only
+        // the sequence number while waiting, coalesce multiple writes from one snip.
+        self.offer.queued = Some((seq, Instant::now() + Duration::from_millis(2300)));
+        self.timer(TIMER, 60);
+    }
+    fn offer_read(&mut self, seq: u32) {
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("island image".into())
@@ -268,14 +399,31 @@ impl App {
         }
     }
     pub fn offer_tick(&mut self) {
+        let queued = self.offer.queued.take().filter(|(seq, expires)| {
+            Instant::now() < *expires && *seq == unsafe { GetClipboardSequenceNumber() }
+        });
         if self.full || self.cfg.dnd || self.island.is_none() || !self.cfg.isle_shots {
             self.offer = Default::default();
+            if self.full && !self.cfg.dnd && self.island.is_some() && self.cfg.isle_shots {
+                self.offer.queued = queued;
+            }
             if self.island.as_ref().is_some_and(|i| i.offering()) {
                 self.untimer(crate::app::T_FLASH);
                 self.isle_flash_end();
             }
-            self.untimer(TIMER);
+            if self.offer.queued.is_some() {
+                self.timer(TIMER, 80);
+            } else {
+                self.untimer(TIMER);
+            }
             return;
+        }
+        if let Some((seq, deadline)) = queued {
+            if self.offer.pending.is_none() && !self.island.as_ref().unwrap().busy_for_offer() {
+                self.offer_read(seq);
+            } else {
+                self.offer.queued = Some((seq, deadline));
+            }
         }
         if let Some((seq, rx)) = self.offer.pending.take() {
             match rx.try_recv() {
@@ -347,7 +495,7 @@ impl App {
                 self.isle_flash_end();
             }
         }
-        if self.offer.pending.is_none() {
+        if self.offer.pending.is_none() && self.offer.queued.is_none() {
             self.untimer(TIMER)
         }
     }
@@ -357,7 +505,7 @@ impl App {
         };
         self.offer.flight = None;
         self.offer.until = None;
-        if self.offer.pending.is_none() {
+        if self.offer.pending.is_none() && self.offer.queued.is_none() {
             self.untimer(TIMER);
         }
         self.untimer(crate::app::T_FLASH);
@@ -378,6 +526,49 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_png_dibv5_and_invalid_png_fallback() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        }
+        let image = Bitmap {
+            w: 2,
+            h: 1,
+            px: vec![18, 50, 127, 255, 24, 120, 155, 255],
+        };
+        let png = unsafe { image.png().unwrap() };
+        let formats = image_formats();
+        for kind in &formats[..2] {
+            let mut padded = png.clone();
+            padded.extend_from_slice(&[0; 25]);
+            let got = first_image(|id| (id == *kind).then(|| padded.clone())).unwrap();
+            assert_eq!(got.png, png);
+            assert_eq!(got.thumb.px, image.px);
+        }
+        assert!(png_length(&png[..png.len() - 1]).is_none());
+        for kind in &formats[2..] {
+            let header = if *kind == CF_DIBV5.0 as u32 { 124 } else { 40 };
+            let mut dib = vec![0; header + 8];
+            dib[0] = header as u8;
+            dib[4] = 2;
+            dib[8] = 1;
+            dib[12] = 1;
+            dib[14] = 32;
+            dib[header..].copy_from_slice(&image.px);
+            let got = first_image(|id| {
+                if id == formats[0] {
+                    Some(vec![0; 40])
+                } else {
+                    (id == *kind).then(|| dib.clone())
+                }
+            })
+            .unwrap();
+            assert_eq!(got.thumb.px, image.px);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
     #[test]
     fn top_down_bgra_bitfields() {
         let mut data = vec![0; 56];
