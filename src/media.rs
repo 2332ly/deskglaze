@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
+type Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 #[derive(Clone, Default)]
 pub struct Now {
@@ -50,6 +51,75 @@ pub struct Now {
 }
 /// 在播放却没有标题，等这么久才拿应用名顶上：有的播放器换歌时会先清空标题，马上顶上会闪一下
 const BLANK: Duration = Duration::from_millis(1500);
+const TRACK_GRACE: Duration = Duration::from_millis(800);
+// 从播放器或系统媒体键切歌时拿不到操作指令，只对 QQ 音乐短暂的 Stopped 做一次复查。
+const QQ_STOP_RECHECK: Duration = Duration::from_millis(120);
+
+/// 只在媒体线程里计时。切歌期间保留上一首完整的标题、封面和歌词。
+#[derive(Default)]
+struct TrackWait {
+    /// 无标题直播的原有计时，和切歌保护同时开始。
+    blank: Option<(String, Instant)>,
+    /// 上一首 / 下一首指令的目标应用和有效期。
+    skip: Option<(String, Instant)>,
+    /// 首次发现加载中时确定的截止时间。
+    until: Option<Instant>,
+}
+
+impl TrackWait {
+    fn blank_for(&mut self, app: &str, now: Instant) -> Duration {
+        let (source, since) = self.blank.get_or_insert_with(|| (app.to_owned(), now));
+        if source != app { *source = app.to_owned(); *since = now; }
+        now.duration_since(*since)
+    }
+
+    // 进度、歌词、重复的空标题事件都不能延长等待时间。
+    fn hold_until(&mut self, now: Instant, deadline: Instant) -> Option<Instant> {
+        let end = self.until.unwrap_or(deadline).min(deadline);
+        self.until = (now < end).then_some(end);
+        self.until
+    }
+
+    fn transport(&mut self, app: String, command: u8, now: Instant) {
+        if matches!(command, 0 | 2) {
+            self.skip = Some((app, now + TRACK_GRACE));
+        } else if self.skip.as_ref().is_some_and(|(target, _)| *target == app) {
+            // 切歌后马上点暂停，不能把这次暂停也当成加载过程。
+            self.skip = None;
+        }
+    }
+
+    // 会话消失通常是播放器已退出。只有刚向这个播放器发过切歌指令才等它重建会话。
+    fn hold_skip(&mut self, old: &Now, now: Instant) -> Option<Instant> {
+        let (app, until) = self.skip.as_ref()?;
+        if old.app != *app || old.video || old.plain || old.local.is_some() || now >= *until { return None; }
+        self.hold_until(now, *until)
+    }
+
+    fn smtc(&mut self, old: &Now, status: Option<Status>, title: Option<&str>, now: Instant) -> Option<Instant> {
+        // QQ 音乐在托盘中一旦不再播放就会被岛隐藏。换歌时它先上报 Stopped，
+        // 接着才换标题，随后还可能在 Changing 和 Playing 之间来回切换。
+        if old.playing && !old.video && !old.plain && !matches!(status, Some(Status::Playing | Status::Closed))
+            && player_id(&old.app) == "qqmusic" {
+            if let Some(end) = self.hold_skip(old, now) { return Some(end); }
+            if status == Some(Status::Stopped) { return self.hold_until(now, now + QQ_STOP_RECHECK); }
+        }
+        // 新的暂停、停止和关闭立即生效。已暂停时主动切歌，可以保留暂停的快照。
+        let can_wait = matches!(status, Some(Status::Playing | Status::Changing | Status::Opened))
+            || status == Some(Status::Paused) && !old.playing;
+        if !can_wait || self.skip.as_ref().is_some_and(|(app, until)| *app != old.app || now >= *until)
+            || title.is_some_and(|s| !s.is_empty() && s != old.title) {
+            self.skip = None;
+        }
+        if title == Some("") { self.blank_for(&old.app, now); }
+        let loading = title == Some("") || status == Some(Status::Changing) || title.is_none() && self.until.is_some();
+        if can_wait && loading && (old.playing || self.skip.is_some()) && !old.title.is_empty() && !old.plain && !old.video {
+            return self.hold_until(now, now + TRACK_GRACE);
+        }
+        self.until = None;
+        None
+    }
+}
 /// 没有标题时怎么办
 #[derive(PartialEq, Debug)]
 enum Stand { Show, Wait(Duration), Hide }
@@ -88,7 +158,7 @@ static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
+enum Msg { Session, Props, State, Poll, Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -272,12 +342,15 @@ pub fn win_cmd(exe: &str, aumid: &str, c: u8) {
 }
 
 pub fn command(s: &Session, c: u8) -> bool {
+    if let Ok(app) = s.SourceAppUserModelId() {
+        if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Transport(app.to_string(), c, Instant::now())); }
+    }
     match c {
         0 => s.TrySkipPreviousAsync(),
         1 => {
             let info = s.GetPlaybackInfo().ok();
             let controls = info.as_ref().and_then(|i| i.Controls().ok());
-            let playing = info.and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            let playing = info.and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing);
             match controls {
                 Some(c) if playing && c.IsPauseEnabled().unwrap_or(false) => s.TryPauseAsync(),
                 Some(c) if !playing && c.IsPlayEnabled().unwrap_or(false) => s.TryPlayAsync(),
@@ -302,7 +375,7 @@ fn refresh_list(m: &Manager, full: bool, gen: u64) -> bool {
         let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
         let prev = old.get(i as usize).filter(|o| o.app == app);
         let info = s.GetPlaybackInfo().ok();
-        let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing);
         let skip = info.as_ref().and_then(|i| i.Controls().ok()).is_some_and(|c| c.IsPreviousEnabled().unwrap_or(false) || c.IsNextEnabled().unwrap_or(false));
         let cover = if full { has_cover(&s) } else { prev.map(|o| o.cover).unwrap_or_else(|| has_cover(&s)) };
         let exe = prev.map(|o| o.exe.clone()).unwrap_or_else(|| {
@@ -329,8 +402,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let mut list_watch: Vec<Watch> = Vec::new();
     let mut song = String::new();
     let installed = crate::ncm::installed();
-    // 哪个应用的标题空着、从什么时候开始
-    let mut blank: Option<(String, Instant)> = None;
+    let mut wait = TrackWait::default();
     let mut msg = Msg::Session;
     #[allow(unused_assignments)]
     'work: loop {
@@ -346,6 +418,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Msg::Props => props = true,
                 Msg::State => state = true,
                 Msg::Poll => poll = true,
+                Msg::Transport(app, command, at) => wait.transport(app, command, at),
                 Msg::Lyric(k, v) => results.push((k, v)),
                 Msg::Seek(k) => if let Some(w) = &watch { let d = get(|n| n.dur).unwrap_or(0.0); let _ = w.s.TryChangePlaybackPositionAsync((k * d * 1e7) as i64).and_then(|o| o.join()); },
             }
@@ -383,14 +456,24 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         // 系统已有播放中的会话时不抢占。仅预览窗口需要媒体信息时也不读本地日志。
         let probe = installed && PLUG_ON.load(Relaxed) && !LIST.lock().unwrap().iter().any(|e| e.playing || crate::ncm::is(&e.app));
         let local = probe.then(crate::ncm::fallback).flatten();
-        let was_local = get(Now::local_pid).flatten().is_some();
-        let due = if let Some(local) = local {
-            blank = None;
+        let was_local = get(Now::local_pid).flatten();
+        let local_wait = match local {
+            Some(crate::ncm::Fallback::Loading(pid)) if was_local == Some(pid) => {
+                let now = Instant::now();
+                wait.hold_until(now, now + TRACK_GRACE)
+            }
+            _ => None,
+        };
+        let due = if let Some(crate::ncm::Fallback::Ready(local)) = local {
+            wait = TrackWait::default();
             update_local(local, &mut song, &tx, gen);
             None
-        } else if !poll_only || was_local {
-            if was_local { song.clear(); props = true; }
-            update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut blank, &tx, gen).map(|d| Instant::now() + d)
+        } else if let Some(end) = local_wait {
+            // 本地模式没有系统事件，短暂加快检查，下一首就绪就替换。
+            Some(end.min(Instant::now() + Duration::from_millis(120)))
+        } else if !poll_only || was_local.is_some() {
+            if was_local.is_some() { song.clear(); props = true; wait = TrackWait::default(); }
+            update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut wait, &tx, gen)
         } else { None };
         let now = face();
         // 切歌时多个查询可能在同一批次完成。不要让上一首的结果挤掉当前这首。
@@ -417,6 +500,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             match if let Some(d) = rest { rx.recv_timeout(d) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break 'work,
                 Ok(n) => break n,
+                Err(RecvTimeoutError::Timeout) if local_wait.is_some() => break Msg::Poll,
                 Err(RecvTimeoutError::Timeout) if due.is_some() => break Msg::Props,
                 Err(RecvTimeoutError::Timeout) if probe => break Msg::Poll,
                 Err(RecvTimeoutError::Timeout) => if crate::ncm::sync() { break Msg::State; },
@@ -476,11 +560,17 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
     }
 }
 
-/// 返回还要等多久再来看一次标题
-fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Option<(String, Instant)>, tx: &Sender<Msg>, gen: u64) -> Option<Duration> {
+/// 返回下一次主动检查标题的时间
+fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackWait, tx: &Sender<Msg>, gen: u64) -> Option<Instant> {
     #[cfg(feature = "shot")]
     if FAKE.load(Relaxed) { return None; }
-    let Some(s) = s else { *blank = None; let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; } return None };
+    let Some(s) = s else {
+        if let Some(end) = get(|old| wait.hold_skip(old, Instant::now())).flatten() { return Some(end); }
+        *wait = TrackWait::default();
+        let _g = GEN_LOCK.lock().unwrap();
+        if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; }
+        return None;
+    };
     let app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     let mut n = NOW.lock().unwrap().clone().unwrap_or_default();
     // 换了播放器就从头来：新的可能什么都不报，不能留着上一个的歌名和封面
@@ -489,7 +579,15 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
     let (here, mut moved) = (n.position(), false);
     let was_playing = n.playing;
     let info = s.GetPlaybackInfo();
-    n.playing = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    let status = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok());
+    // 等待期间 NOW 仍是上一首。即使只收到进度事件也要重新读标题，不能把旧标题当成恢复。
+    let retry = wait.until.is_some();
+    let properties = if props || retry {
+        s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok())
+    } else { None };
+    let title = properties.as_ref().map(|p| p.Title().unwrap_or_default().to_string().trim().to_owned());
+    if let Some(end) = wait.smtc(&n, status, title.as_deref(), Instant::now()) { return Some(end); }
+    n.playing = status == Some(Status::Playing);
     n.video = info.as_ref().ok().and_then(|i| i.PlaybackType().ok()).and_then(|t| t.Value().ok()) == Some(windows::Media::MediaPlaybackType::Video);
     let controls = info.and_then(|i| i.Controls()).ok();
     n.controls = controls.as_ref().map(|c| [
@@ -521,9 +619,9 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
         n.pos = here;
     }
     n.at = Some(Instant::now());
-    if props {
-        if let Some(p) = s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok()) {
-            n.title = p.Title().unwrap_or_default().to_string().trim().to_owned();
+    match properties.zip(title) {
+        Some((p, title)) => {
+            n.title = title;
             let mut artist = p.Artist().unwrap_or_default().to_string();
             if artist.trim().is_empty() { artist = p.AlbumArtist().unwrap_or_default().to_string(); }
             n.artist = players::artist(&n.app, &artist, &p.AlbumTitle().unwrap_or_default().to_string()).to_owned();
@@ -564,6 +662,9 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
                 n.lyrics_pending = start_lyrics(&n, song, tx);
             }
         }
+        // 超时重读失败时不能把上一首的标题重新发布为正在播放的歌曲。
+        None if retry && n.playing => n.title.clear(),
+        None => {}
     }
     // 网易云不报进度和时长，从它的日志里算
     if crate::ncm::is(&n.app) {
@@ -571,10 +672,10 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
     }
     n.seek &= n.dur > 0.;
     // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
-    let mut wait = None;
+    let mut due = None;
     if n.title.is_empty() {
-        if blank.as_ref().is_none_or(|b| b.0 != n.app) { *blank = Some((n.app.clone(), Instant::now())); }
-        match stand(n.playing, n.plain, blank.as_ref().map_or(Duration::ZERO, |b| b.1.elapsed())) {
+        let now = Instant::now();
+        match stand(n.playing, n.plain, wait.blank_for(&n.app, now)) {
             Stand::Show => {
                 n.title = label(&n.app);
                 if !std::mem::replace(&mut n.plain, true) && n.cover.is_none() {
@@ -582,12 +683,12 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
                     n.rev += 1;
                 }
             }
-            Stand::Wait(d) => wait = Some(d),
+            Stand::Wait(d) => due = Some(now + d),
             Stand::Hide => {}
         }
-    } else if !n.plain { *blank = None; }
+    } else if !n.plain { wait.blank = None; }
     { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = (!n.title.is_empty()).then_some(n); } }
-    wait
+    due
 }
 
 fn now_filetime() -> i64 {
@@ -774,6 +875,132 @@ mod tests {
         assert!(priority(true, false, false, false) > priority(false, true, true, true));
         assert!(priority(true, true, false, false) > priority(true, false, true, true));
         assert!(priority(false, true, false, false) > priority(false, false, true, true));
+    }
+    fn current_track() -> Now {
+        Now { app: "Player.exe".into(), title: "第一首".into(), playing: true, ..Default::default() }
+    }
+
+    #[test]
+    fn track_change_keeps_one_deadline_until_the_title_returns() {
+        let mut wait = TrackWait::default();
+        let old = current_track();
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        assert_eq!(wait.smtc(&old, Some(Status::Changing), None, t), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), t + Duration::from_millis(100)), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), None, t + Duration::from_millis(200)), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), t + Duration::from_millis(300)), None);
+        assert!(wait.until.is_none());
+    }
+
+    #[test]
+    fn track_change_times_out_without_extending_the_untitled_fallback() {
+        let mut wait = TrackWait::default();
+        let old = current_track();
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), t), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), end - Duration::from_millis(1)), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), end), None);
+        assert!(wait.until.is_none());
+        assert_eq!(stand(true, false, wait.blank_for(&old.app, end)), Stand::Wait(BLANK - TRACK_GRACE));
+    }
+
+    #[test]
+    fn qq_skip_in_tray_keeps_music_even_when_the_title_is_present() {
+        let t = Instant::now();
+        for from_island in [true, false] {
+            let mut track = Now { app: "Tencent.QQMusic".into(), ..current_track() };
+            let mut wait = TrackWait::default();
+            if from_island { wait.transport(track.app.clone(), 2, t); }
+            // 在同一个媒体会话中手动切歌的实测序列，标题没有清空过。
+            for (ms, state, title) in [
+                (45, Status::Stopped, "第一首"),
+                (60, Status::Stopped, "第二首"),
+                (76, Status::Changing, "第二首"),
+                (107, Status::Playing, "第二首"),
+                (137, Status::Changing, "第二首"),
+                (153, Status::Playing, "第二首"),
+            ] {
+                let keep = wait.smtc(&track, Some(state), Some(title), t + Duration::from_millis(ms));
+                if keep.is_none() {
+                    track.playing = state == Status::Playing;
+                    track.title = title.into();
+                }
+                assert!(crate::island::player_visible(&track.app, track.playing, &[]), "hidden at {ms}ms");
+                if ms >= 107 { assert_eq!(track.title, "第二首"); }
+            }
+            assert!(wait.skip.is_none() && wait.until.is_none());
+        }
+    }
+
+    #[test]
+    fn qq_skip_ends_on_user_pause_close_or_timeout() {
+        let old = Now { app: "Tencent.QQMusic".into(), ..current_track() };
+        let mut wait = TrackWait::default();
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t), Some(t + QQ_STOP_RECHECK));
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t + QQ_STOP_RECHECK), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
+        wait.transport(old.app.clone(), 0, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), Some(end));
+        wait.transport(old.app.clone(), 1, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        wait.transport(old.app.clone(), 2, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Closed), None, t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
+        wait.transport(old.app.clone(), 2, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, end), None);
+    }
+
+    #[test]
+    fn track_change_does_not_mask_pause_stop_or_close() {
+        let old = current_track();
+        let t = Instant::now();
+        for status in [Status::Paused, Status::Stopped, Status::Closed] {
+            let mut wait = TrackWait { skip: Some((old.app.clone(), t + TRACK_GRACE)), ..Default::default() };
+            assert!(wait.smtc(&old, Some(Status::Changing), None, t).is_some());
+            assert_eq!(wait.smtc(&old, Some(status), Some(""), t), None);
+            assert_eq!(wait.hold_skip(&old, t), None);
+        }
+        for n in [Now::default(), Now { playing: false, ..current_track() },
+                  Now { plain: true, ..current_track() }, Now { video: true, ..current_track() }] {
+            assert_eq!(TrackWait::default().smtc(&n, Some(Status::Playing), Some(""), t), None);
+        }
+    }
+
+    #[test]
+    fn skipping_while_paused_keeps_the_paused_track_only_for_an_explicit_skip() {
+        let old = Now { playing: false, ..current_track() };
+        let mut wait = TrackWait::default();
+        let t = Instant::now();
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), Some(""), t), None);
+        wait.skip = Some((old.app.clone(), t + TRACK_GRACE));
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), Some(""), t), Some(t + TRACK_GRACE));
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), Some("第二首"), t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
+    }
+
+    #[test]
+    fn missing_session_needs_a_recent_skip_for_the_same_player() {
+        let old = current_track();
+        let mut wait = TrackWait::default();
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        assert_eq!(wait.hold_skip(&old, t), None);
+        wait.skip = Some(("Other.exe".into(), end));
+        assert_eq!(wait.hold_skip(&old, t), None);
+        wait.skip = Some((old.app.clone(), end));
+        assert_eq!(wait.hold_skip(&old, t), Some(end));
+        let resumed = t + Duration::from_millis(500);
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), resumed), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), resumed), None);
+        assert_eq!(wait.hold_skip(&old, resumed), None);
+        wait.skip = Some((old.app.clone(), end));
+        assert_eq!(wait.hold_skip(&old, end), None);
     }
     #[test]
     fn own_lyrics_first() {

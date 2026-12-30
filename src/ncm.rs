@@ -23,6 +23,8 @@ pub struct Local {
     pub cover: Option<PathBuf>,
 }
 
+pub enum Fallback { Ready(Local), Loading(u32) }
+
 #[derive(Default)]
 struct Log {
     /// 日志读到了哪里；最后半行留到下次
@@ -35,6 +37,8 @@ struct Log {
     since: Option<u32>,
     /// 加载、停止和暂停时都没有 since，只有明确的暂停允许继续播放。
     paused: bool,
+    /// 开始换歌，尚未收到播放、暂停或停止状态。
+    loading: bool,
     /// 刚开始加载下一首：此后的「续播位置」属于新歌
     fresh: bool,
     /// 最近一次取播放地址时返回的 (歌曲编号, 时长)
@@ -75,13 +79,13 @@ pub fn command(expected_pid: u32, c: u8) -> bool {
 }
 
 /// 关闭系统媒体控制时，标题栏仍有歌名和全部歌手。收在托盘时仍能续播，退出进程后撤掉。
-pub fn fallback() -> Option<Local> {
+pub fn fallback() -> Option<Fallback> {
     let (h, pid) = window()?;
     let caption = crate::tasks::title_of(h);
     let mut g = LOG.lock().unwrap();
     let l = g.get_or_insert_with(Default::default);
     l.sync();
-    l.local(pid, &caption)
+    l.fallback(pid, &caption)
 }
 
 /// 日志有没有新的播放记录
@@ -121,6 +125,12 @@ impl Log {
         let dur = if self.dur > 0.0 { self.dur } else { *duration };
         let pos = self.pos + self.since.map(|t| (unsafe { GetTickCount64() } as u32).wrapping_sub(t) as f64 / 1000.0).unwrap_or(0.0);
         Some(Song { id: self.id.clone(), dur, pos })
+    }
+
+    fn fallback(&mut self, pid: u32, caption: &str) -> Option<Fallback> {
+        if let Some(n) = self.local(pid, caption) { return Some(Fallback::Ready(n)); }
+        // 切歌时窗口标题和日志可能先后更新。退出、进程更换、暂停和停止不等待。
+        (pid != 0 && pid == self.pid && (self.loading || self.since.is_some())).then_some(Fallback::Loading(pid))
     }
 
     fn local(&mut self, pid: u32, caption: &str) -> Option<Local> {
@@ -171,6 +181,7 @@ impl Log {
         if e.starts_with("setPlaying\",\"enter nativePlay") {
             self.pid = pid().unwrap_or_default();
             self.paused = false;
+            self.loading = true;
             self.cover = None;
             (self.pos, self.since, self.fresh, self.dur) = (0.0, None, true, 0.0);
             self.id.clear();
@@ -182,6 +193,7 @@ impl Log {
             if !self.fresh { self.pos = 0.0; self.cover = None; }
             self.pid = pid().unwrap_or_default();
             self.paused = false;
+            self.loading = true;
             (self.fresh, self.since) = (false, None);
             self.dur = if self.link.0 == id { self.link.1 } else { 0.0 };
             self.id = id;
@@ -194,6 +206,7 @@ impl Log {
             if self.since.is_some() { self.since = Some(tick); }
         } else if let Some(s) = e.strip_prefix("native播放state\",") {
             if pid() != Some(self.pid) { return false; }
+            self.loading = false;
             self.paused = s.starts_with("2,");
             if s.starts_with('1') { self.since.get_or_insert(tick); } else if let Some(t) = self.since.take() { self.pos += tick.wrapping_sub(t) as f64 / 1000.0; }
         } else {
@@ -206,6 +219,27 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_transition_requires_the_same_live_player_and_ends_on_pause_or_stop() {
+        let mut l = Log::default();
+        let tick = unsafe { GetTickCount64() } as u32;
+        let line = |event: &str| format!("[42:1:1229/135838:{tick}:INFO:app.cpp] 【playing】,{event}");
+        l.feed(&line(r#""setPlaying","enter nativePlay""#));
+        assert!(matches!(l.fallback(42, ""), Some(Fallback::Loading(42))));
+        assert!(l.fallback(43, "").is_none());
+        l.feed(&line(r#""native播放资源开始load",{"songId":"7"}"#));
+        l.meta = Some(("7".into(), "新歌".into(), 250.0));
+        assert!(matches!(l.fallback(42, ""), Some(Fallback::Loading(42))));
+        l.feed(&line(r#""native播放state",1,"7_A""#));
+        assert!(matches!(l.fallback(42, "上首 - 歌手"), Some(Fallback::Loading(42))));
+        assert!(matches!(l.fallback(42, "新歌 - 歌手"), Some(Fallback::Ready(n)) if n.playing));
+        l.feed(&line(r#""native播放state",2,"7_A""#));
+        assert!(matches!(l.fallback(42, "新歌 - 歌手"), Some(Fallback::Ready(n)) if !n.playing));
+        assert!(l.fallback(42, "").is_none());
+        l.feed(&line(r#""native播放state",0,"7_A""#));
+        assert!(l.fallback(42, "新歌 - 歌手").is_none());
+    }
+
     #[test]
     fn local_playback_requires_live_matching_player() {
         let mut l = Log::default();
