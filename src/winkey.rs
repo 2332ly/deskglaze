@@ -27,6 +27,8 @@ const DOUBLE_MS: u64 = 400;
 
 /// 钩子线程的编号，0 表示没开
 static THREAD: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(test, not(feature = "shot")))]
+pub(crate) fn test_hook_ready() -> bool { THREAD.load(SeqCst) != 0 }
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static NUMBERS: AtomicU32 = AtomicU32::new(0);
 static DOCK_SLOTS: std::sync::Mutex<Vec<(RECT, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -650,7 +652,11 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let on = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let held = down && on(vk);
-            let alt_on = ALTTAB_ON.load(SeqCst);
+            // 普通按键在没有 Alt 会话时不必查询其他按键状态。遗留的 Tab 仍成对处理。
+            let alt_on = ALTTAB_ON.load(SeqCst) && (
+                matches!(vk, VK_TAB | VK_ESCAPE | VK_LMENU | VK_RMENU)
+                    || ALT_SEEN_DOWN.get() || ALT_MODE.get() != AltMode::Idle || TAB_KEY.get() != TabKey::Idle
+            );
             let gen = ALT_GEN.load(SeqCst);
             let mut tab_down_now = false;
             let mut alt_down = false;
@@ -730,7 +736,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         ENDED_SESSION.set(old);
                     }
                 }
-                let ctrl_or_win = [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN].into_iter().any(on);
+                let ctrl_or_win = vk == VK_TAB && down && [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN].into_iter().any(on);
                 let cur_local = CUR_SESSION.get();
                 let (rm, rc, re) = reset_finished_custom(
                     ALT_MODE.get(),

@@ -100,6 +100,8 @@ pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
 /// 藏着备用的 Alt+Tab 窗口放久了就不留了
 pub const T_SWITCH_OLD: usize = 96;
+/// 常规切换器的交换链比 T_TRIM 晚释放。等合成器用完最后一帧再清理 GPU。
+const T_SWITCH_GPU: usize = 99;
 pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
 // 旧版管理员助手仍在 Win 松开前发送 TAP。
@@ -1052,6 +1054,11 @@ fn chain_coverage(nodes: impl Iterator<Item = Coverage>) -> Coverage {
     result
 }
 
+#[cfg(all(test, not(feature = "shot")))]
+mod switcher_bench;
+#[cfg(all(test, not(feature = "shot")))]
+mod switcher_live;
+
 impl App {
     pub fn new(ctl: HWND, top: HWND, bot: HWND) -> windows::core::Result<App> {
         // 上次导入到一半就断了的，先放回原来的再读设置
@@ -1073,23 +1080,7 @@ impl App {
         crate::lang::terms(plugins.terms(&cfg.plugins, crate::lang::code()));
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
-        let mut g = Gfx::new(cfg.render)?;
-        look(&mut g, &cfg, &mut []);
-        let all = view::displays();
-        let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
-        let mut a = App {
-            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
-            bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
-            pending_overlays: RefCell::default(),
-            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
-            prefs_motion: None,
-            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
-            pending_wake: None,
-            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
-        };
-        a.rebuild_rest(&all);
+        let mut a = Self::build_views(ctl, top, bot, cfg, plugins)?;
         a.wall();
         crate::desk::remember();
         // 守护进程先就位，才允许隐藏任务栏
@@ -1143,6 +1134,28 @@ impl App {
         Ok(a)
     }
 
+    // 只构建视图，不注册快捷键、接管桌面或启动后台刷新，供离屏基准复用。
+    fn build_views(ctl: HWND, top: HWND, bot: HWND, cfg: Config, plugins: crate::plugin::Host) -> windows::core::Result<Self> {
+        let mut g = Gfx::new(cfg.render)?;
+        look(&mut g, &cfg, &mut []);
+        let all = view::displays();
+        let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
+        let mut a = App {
+            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
+            bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
+            pending_overlays: RefCell::default(),
+            top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
+            prefs_motion: None,
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
+            pending_wake: None,
+            g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
+        };
+        a.rebuild_rest(&all);
+        Ok(a)
+    }
+
     /// 核对中英文状态，ask 时连同是哪个输入法。在后台问，问到了走 ime_got
     fn ime_poll(&mut self, ask: bool) {
         // 没显示输入法状态就不去询问
@@ -1167,6 +1180,14 @@ impl App {
     fn ime_show(&mut self, (s, pic, name): (String, String, String)) {
         if s != self.st.ime || pic != self.st.ime_pic || name != self.st.ime_name { (self.st.ime, self.st.ime_pic, self.st.ime_name) = (s, pic, name); self.draw_bars(); }
     }
+    fn release_switcher_cache(&mut self) {
+        self.untimer(T_SWITCH_OLD);
+        // 等窗口和交换链都销毁后再清理。大面板第 3 秒释放，第 5 秒的常规清理可以合并本次请求。
+        if self.switcher_cache.take().is_some_and(|p| p.surf.direct()) {
+            self.timer(T_SWITCH_GPU, 2250);
+        }
+    }
+
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
 
@@ -1520,7 +1541,7 @@ impl App {
             self.timer(T_RESERVE, 1200);
         }
         if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab || n.dock_numbers != old.dock_numbers {
-            if !n.alt_tab { self.switcher_cancel_any(0); self.switcher_cache = None; }
+            if !n.alt_tab { self.switcher_cancel_any(0); self.release_switcher_cache(); }
             self.hotkeys();
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
@@ -1550,7 +1571,7 @@ impl App {
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
-            self.switcher_cache = None;
+            self.release_switcher_cache();
             if let Ok(i) = crate::island::Island::new(self.scale) { if self.island.is_some() { self.island = Some(i); self.island_update(); } }
             (self.eq, self.eq2) = (None, None);
             // 毛玻璃开关需要重建窗口，设置面板也一起重开
@@ -2671,22 +2692,28 @@ impl App {
             Ev::Timer(T_TOAST) => { self.untimer(T_TOAST); self.toast = None; self.next_toast(); }
             Ev::Timer(T_DISPLAY) => { self.untimer(T_DISPLAY); self.relocate(); }
             Ev::Timer(T_RESERVE) => { self.untimer(T_RESERVE); taskbar::keep_hidden(); if self.look_under() { self.arrange(); } self.each(|a| a.check_reserve()); }
-            Ev::Timer(T_TRIM) => {
-                // 启动期加载的、面板开着时用过的临时内存归还系统：启动后一次，之后每次面板关掉几秒后一次
-                self.untimer(T_TRIM);
-                // 归还时要停顿二十来毫秒，之后还得重新读回来：画面正动着就再等等
-                if sys::moved_ago() < 1500 { return self.timer(T_TRIM, 2000); }
-                // 面板、设置窗口还开着就等它关了再说，否则刚还回去马上又要用
-                if self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()) { return self.timer(T_TRIM, 5000); }
+            Ev::Timer(id @ (T_TRIM | T_SWITCH_GPU)) => {
+                self.untimer(id);
+                // 已经又用过切换器，等新缓存到期。设备由所有屏幕共用，绘制和切换期间不清理。
+                if id == T_SWITCH_GPU && self.switcher_cache.is_some() { return; }
+                if sys::moved_ago() < 1500 || self.switcher.pending_show { return self.timer(id, 2000); }
+                if self.pop.is_some() || self.sub.is_some() || self.prefs.is_some()
+                    || self.rest.iter().any(|v| v.pop.is_some() || v.sub.is_some()) {
+                    return self.timer(id, 5000);
+                }
                 self.g.relax();
-                trim();
+                // 只有常规清理才压缩堆和工作集，避免窗口缓存过期时再次换出页面。
+                if id == T_TRIM {
+                    self.untimer(T_SWITCH_GPU);
+                    trim();
+                }
             }
             Ev::Timer(T_SLIM) => {
                 // 画面正动着就再等等
                 if sys::moved_ago() < 1500 { return self.timer(T_SLIM, 2000); }
                 if self.g.slim() { self.timer(T_SLIM, SLIM_MS); } else { self.untimer(T_SLIM); }
             }
-            Ev::Timer(T_SWITCH_OLD) => { self.untimer(T_SWITCH_OLD); self.switcher_cache = None; }
+            Ev::Timer(T_SWITCH_OLD) => self.release_switcher_cache(),
             Ev::Timer(T_STATUS) => {
                 self.untimer(T_STATUS);
                 self.status_due = false;
@@ -2880,7 +2907,7 @@ impl App {
         let (s, k) = (i.rect, i.scale);
         self.switcher_cancel_any(0);
         self.each(|a| a.close_pop());
-        self.switcher_cache = None;
+        self.release_switcher_cache();
         self.toast = None;
         let stale = self.stale(&all);
         if k != self.scale {

@@ -1617,7 +1617,8 @@ fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 /// 「窗口预览」开关状态；关闭时所有路径（含动画线程与后台抓帧线程）禁止截图、入库与落盘
 static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 留下来的预览帧：窗口 → (宽, 高, 像素)
-static SHOTS: std::sync::Mutex<Option<HashMap<isize, (u32, u32, Vec<u8>)>>> = std::sync::Mutex::new(None);
+type Shot = (u32, u32, std::sync::Arc<Vec<u8>>);
+static SHOTS: std::sync::Mutex<Option<HashMap<isize, Shot>>> = std::sync::Mutex::new(None);
 
 /// 「窗口预览」开关变过几次。抓一帧期间开关动过，抓到的就不要了
 static SHOTS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1626,7 +1627,7 @@ fn shots_gen() -> u32 { SHOTS_GEN.load(std::sync::atomic::Ordering::SeqCst) }
 fn put_shot(h: isize, gen: u32, s: (u32, u32, Vec<u8>)) -> bool {
     let mut g = SHOTS.lock().unwrap();
     if !shots_enabled() || gen != shots_gen() { return false; }
-    g.get_or_insert_with(HashMap::new).insert(h, s);
+    g.get_or_insert_with(HashMap::new).insert(h, (s.0, s.1, s.2.into()));
     true
 }
 
@@ -1810,9 +1811,17 @@ pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32
     let px = scale_shot_pitch(src, row_pitch, crop, dw, dh, force_opaque);
     !near_black(&px) && put_shot(h, gen, (dw, dh, px))
 }
+#[cfg(test)]
+pub(crate) fn seed_preview(h: isize, w: u32, height: u32, pixels: Vec<u8>) {
+    SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, (w, height, pixels.into()));
+}
 pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
 pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
-pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }
+pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
+    // Direct2D 上传可能等驱动，不占用截图工作线程的锁。
+    let (w, height, pixels) = SHOTS.lock().unwrap().as_ref()?.get(&h)?.clone();
+    Some(f(w, height, &pixels))
+}
 pub fn keep_shots(live: impl Fn(isize) -> bool) {
     if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); }
     if let Some(s) = SHOOTER.get() { s.keep(live); }
@@ -1906,7 +1915,7 @@ fn load_shots_from(path: &std::path::Path) {
         let mut cur_pid = 0u32;
         unsafe { GetWindowThreadProcessId(wh, Some(&mut cur_pid)); }
         if cur_pid == pid && start_of(cur_pid) == st {
-            restored.insert(h, (w, ht, px));
+            restored.insert(h, (w, ht, px.into()));
         }
     }
     if !restored.is_empty() {
@@ -2348,6 +2357,17 @@ mod tests {
     }
 
     static SHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn shot_callback_releases_cache_lock_and_keeps_pixels_alive() {
+        let _guard = SHOT_TEST_LOCK.lock().unwrap();
+        seed_preview(-100, 1, 1, vec![42; 4]);
+        shot(-100, |w, h, px| {
+            SHOTS.try_lock().unwrap().as_mut().unwrap().remove(&-100);
+            assert_eq!((w, h, px), (1, 1, &[42u8; 4][..]));
+        }).unwrap();
+        assert!(!has_shot(-100));
+    }
 
     #[test]
     fn shots_disabled_leaves_no_frames_and_cleans_disk_cache() {

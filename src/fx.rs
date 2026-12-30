@@ -64,13 +64,14 @@ pub enum Cmd {
     /// 窗口已经最小化（Win+D、Win+↓、应用自己收起），替身正顶在原处
     Shrink(isize, Spot),
     /// 多半马上要用到：提前建好显卡资源；给了窗口的（鼠标正停在它的标题栏按钮上）顺便开始取它的画面
-    Warm(isize),
+    // 只有 Alt+F4 的预取带代数，确认进入 Alt+Tab 后即可安全取消。
+    Warm(isize, Option<u32>),
     /// 窗口动画全关了：手上的播完就放掉所有显卡资源，再打开时重新建
     Rest,
     Quit,
 }
 impl Cmd {
-    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Rest | Cmd::Quit => 0 } }
+    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h, _) => *h, Cmd::Rest | Cmd::Quit => 0 } }
     /// 种类编号：最小化、关闭排在 PRESS 之前
     fn kind(&self) -> u8 { match self { Cmd::Min(..) => 0, Cmd::Close(..) => 1, Cmd::Press(..) => PRESS, Cmd::Restore(..) => 3, Cmd::Open(..) => 4, Cmd::Drag(..) => 5, Cmd::Quit => 6, Cmd::Shrink(..) => 7, Cmd::TrayHide(..) => TRAY_HIDE, Cmd::Warm(..) => 9, Cmd::Rest => 10 } }
 }
@@ -89,7 +90,7 @@ const QUIET: PCWSTR = w!("DeskGlaze.Quiet");
 /// 交给动画线程；线程不可用时返回原命令，由调用者直接执行
 pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
     // 不拦截已经藏好或接管的窗口的收尾命令。
-    if matches!(c, Cmd::Min(..) | Cmd::Close(..) | Cmd::Press(..) | Cmd::TrayHide(..) | Cmd::Restore(..) | Cmd::Drag(..) | Cmd::Warm(_))
+    if matches!(c, Cmd::Min(..) | Cmd::Close(..) | Cmd::Press(..) | Cmd::TrayHide(..) | Cmd::Restore(..) | Cmd::Drag(..) | Cmd::Warm(..))
         && c.win() != 0 && !prepped(hw(c.win())) && crate::compat::native(hw(c.win())) { return Err(c); }
     let mut t = TX.lock().unwrap();
     if t.is_none() {
@@ -413,7 +414,7 @@ pub fn warm() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = unsafe { GetTickCount64() };
     if !ARMED.load(Ordering::Relaxed) || now.wrapping_sub(LAST.swap(now, Ordering::Relaxed)) < 1000 { return; }
-    let _ = send(Cmd::Warm(0));
+    let _ = send(Cmd::Warm(0, None));
 }
 /// 没做成动画的原因记进日志，反馈问题时一看便知
 fn skip(c: &Cmd, why: &str) -> Result<()> {
@@ -924,7 +925,7 @@ unsafe fn hover(p: POINT) {
     let (id, now) = (root.0 as isize, GetTickCount());
     if LAST.get().0 == id && now.wrapping_sub(LAST.get().1) < 400 { return; }
     LAST.set((id, now));
-    let _ = send(Cmd::Warm(id));
+    let _ = send(Cmd::Warm(id, None));
 }
 fn mouse_look() {
     let t = MOUSE_TID.load(Ordering::SeqCst);
@@ -1346,6 +1347,12 @@ fn keys(on: bool) {
     let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: if on { sink } else { HWND::default() } };
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { ON.store(on, Ordering::Relaxed); }
 }
+static ALT_PREVIEW: AtomicU32 = AtomicU32::new(0);
+pub fn cancel_alt_preview() { ALT_PREVIEW.fetch_add(1, Ordering::Relaxed); }
+fn obsolete_alt_preview(epoch: Option<u32>) -> bool {
+    epoch.is_some_and(|id| id != ALT_PREVIEW.load(Ordering::Relaxed))
+}
+
 /// 按下 Alt：前台窗口可能马上被 Alt+F4 关掉，也可能要切换窗口，先预热。接着按下 F4：等它消失
 unsafe fn typed(key: u16) {
     if !enabled(CLOSE) || !ARMED.load(Ordering::Relaxed) || !matches!(VIRTUAL_KEY(key), VK_MENU | VK_F4) { return; }
@@ -1359,7 +1366,7 @@ unsafe fn typed(key: u16) {
     let now = GetTickCount();
     if LAST.get().0 == id && now.wrapping_sub(LAST.get().1) < 400 { return; }
     LAST.set((id, now));
-    let _ = send(Cmd::Warm(id));
+    let _ = send(Cmd::Warm(id, Some(ALT_PREVIEW.load(Ordering::Relaxed))));
 }
 // ---------- 不经过我们的最小化 ----------
 // Win+D、Win+↓、应用自己收起：收到通知时窗口已经没了，系统动画也已开始。
@@ -3160,7 +3167,7 @@ impl Flight {
 }
 
 /// 鼠标停在标题栏按钮上时提前取着的画面
-struct Warm { h: HWND, cap: Cap, at: Instant }
+struct Warm { h: HWND, cap: Cap, at: Instant, alt: Option<u32> }
 
 /// queue：还没轮到的命令；cur：正在做的那条的（窗口, 种类）
 struct Fx {
@@ -3173,7 +3180,7 @@ struct Fx {
     haste: f32,
     warm: Option<Warm>,
     /// 要预热的窗口（0 = 只要显卡资源），等手上没有命令时办
-    want: Option<isize>,
+    want: Option<(isize, Option<u32>)>,
     /// 动画全关了，等手上没事时把显卡资源全放掉
     rest: bool,
     /// 闲了一阵，画布已经放掉
@@ -3328,8 +3335,10 @@ impl Fx {
         // 之后又来了别的命令，说明动画重新打开了
         self.rest = matches!(c, Cmd::Rest);
         if self.rest { self.want = None; self.retry = None; return None; }
-        if let Cmd::Warm(h) = c {
-            self.want = Some(match (self.want, h) { (Some(w), 0) => w, _ => h });
+        if let Cmd::Warm(h, alt) = c {
+            if !obsolete_alt_preview(alt) && (h != 0 || self.want.is_none()) {
+                self.want = Some((h, alt));
+            }
             return None;
         }
         self.sift(c)
@@ -3342,19 +3351,19 @@ impl Fx {
     }
     /// 手上没有命令、也没有画面在飞时：办预热，照看预先取着的画面，留预览
     fn serve(&mut self) {
-        if let Some(h) = self.want.take() {
+        if let Some((h,alt)) = self.want.take().filter(|(_, alt)| !obsolete_alt_preview(*alt)) {
             if self.gpu.as_ref().is_some_and(|g| g.desk != screen()) { self.reset(); }
             self.ensure_gpu(hw(h));
             (self.idle, self.slim) = (Instant::now(), false);
             if h != 0 && self.gpu.as_ref().is_some_and(|g| g.studio.is_some()) {
                 if self.warm.as_ref().is_some_and(|w| w.h.0 as isize == h) {
-                    if let Some(w) = &mut self.warm { w.at = Instant::now(); }
+                    if let Some(w) = &mut self.warm { w.at = Instant::now(); if w.alt.is_some() { w.alt = alt; } }
                 } else if let Some(g) = &self.gpu {
-                    self.warm = there(hw(h)).then(|| Warm { h: hw(h), cap: Cap::new(g, hw(h)), at: Instant::now() });
+                    self.warm = there(hw(h)).then(|| Warm { h: hw(h), cap: Cap::new(g, hw(h)), at: Instant::now(), alt });
                 }
             }
         }
-        if self.warm.as_ref().is_some_and(|w| w.at.elapsed() > WARM || !there(w.h)) { self.warm = None; }
+        if self.warm.as_ref().is_some_and(|w| obsolete_alt_preview(w.alt) || w.at.elapsed() > WARM || !there(w.h)) { self.warm = None; }
         if !self.shots.is_empty() {
             let v = std::mem::take(&mut self.shots);
             if let Some(g) = &self.gpu {
@@ -4293,11 +4302,14 @@ mod tests {
         assert!(f.sift(Cmd::Drag(0)).is_some() && f.sift(Cmd::Press(0, S)).is_some());
         // 预热不排队，记下来等空了再办；不带窗口的不顶掉带窗口的
         let mut f = f;
-        assert!(f.take_in(Cmd::Warm(9)).is_none() && f.take_in(Cmd::Warm(0)).is_none() && f.want == Some(9));
+        assert!(f.take_in(Cmd::Warm(9, None)).is_none() && f.take_in(Cmd::Warm(0, None)).is_none() && f.want == Some((9, None)));
+        let stale = ALT_PREVIEW.load(Ordering::Relaxed).wrapping_sub(1);
+        assert!(f.take_in(Cmd::Warm(10, Some(stale))).is_none());
+        assert_eq!(f.want, Some((9, None)));
         assert!(f.take_in(Cmd::Min(8, S)).is_some());
         // 动画全关了：不排队，预热作废；马上又打开的话不放
         assert!(f.take_in(Cmd::Rest).is_none() && f.rest && f.want.is_none());
-        assert!(f.take_in(Cmd::Warm(0)).is_none() && !f.rest && f.want == Some(0));
+        assert!(f.take_in(Cmd::Warm(0, None)).is_none() && !f.rest && f.want == Some((0, None)));
         f.want = None;
         assert!(f.take_in(Cmd::Rest).is_none());
         f.serve();

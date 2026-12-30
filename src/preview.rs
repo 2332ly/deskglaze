@@ -55,9 +55,12 @@ static WAKE: LazyLock<mpsc::SyncSender<()>> = LazyLock::new(|| {
 
 pub struct Live { id: u64, request: Request }
 impl Live {
-    pub fn new(dst: HWND, src: isize, slot: Slot, opacity: u8) -> Self {
+    fn next_id() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let live = Self { id: NEXT.fetch_add(1, Ordering::Relaxed),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    pub fn new(dst: HWND, src: isize, slot: Slot, opacity: u8) -> Self {
+        let live = Self { id: Self::next_id(),
             request: Request { dst: dst.0 as isize, src, slot, opacity } };
         live.publish();
         live
@@ -65,8 +68,31 @@ impl Live {
     fn publish(&self) {
         REQUESTS.set(self.id, Some(self.request), &WAKE);
     }
-    pub fn matches(&self, dst: HWND, src: isize) -> bool {
-        self.request.dst == dst.0 as isize && self.request.src == src
+    /// 一帧的移位、增加和移除一起发布，工作线程不会看到滚动一半的布局。
+    pub fn cards(live: &mut Vec<Self>, dst: HWND, cards: &[(isize, R, bool)], scale: f32, opacity: u8) {
+        if live.is_empty() && cards.is_empty() { return; }
+        let dst = dst.0 as isize;
+        let mut requests = REQUESTS.0.lock().unwrap();
+        for (i, &(src, r, iconic)) in cards.iter().enumerate() {
+            let request = Request { dst, src, slot: Slot::Card { r, scale, iconic }, opacity };
+            if let Some(n) = live[i..].iter().position(|t| t.request.dst == dst && t.request.src == src) {
+                live.swap(i, i + n);
+                live[i].request = request;
+            } else {
+                live.push(Self { id: Self::next_id(), request });
+                let last = live.len() - 1;
+                live.swap(i, last);
+            }
+            requests.insert(live[i].id, request);
+        }
+        // 先注销再放锁，Drop 不再重复发消息。
+        for t in &mut live[cards.len()..] {
+            requests.remove(&t.id);
+            t.id = 0;
+        }
+        drop(requests);
+        live.truncate(cards.len());
+        let _ = WAKE.try_send(());
     }
     pub fn layout(&mut self, slot: Slot, opacity: u8) {
         self.request.slot = slot;
@@ -83,7 +109,7 @@ impl Live {
 }
 impl Drop for Live {
     fn drop(&mut self) {
-        REQUESTS.set(self.id, None, &WAKE);
+        if self.id != 0 { REQUESTS.set(self.id, None, &WAKE); }
     }
 }
 
@@ -156,6 +182,20 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(q.snapshot().len(), 1);
         assert!(q.current(1).is_none());
+    }
+    #[test]
+    fn scrolling_reuses_live_cards_and_withdraws_old_slots() {
+        let dst = HWND::default();
+        let mut live = Vec::new();
+        let slot = |src| (src, R::new(0., 0., 12., 12.), false);
+        Live::cards(&mut live, dst, &[slot(1), slot(2)], 1., 255);
+        let (a, b) = (live[0].id, live[1].id);
+        Live::cards(&mut live, dst, &[slot(3), slot(2), slot(4)], 1.25, 128);
+        assert!(REQUESTS.current(a).is_none());
+        assert_eq!(live[1].id, b);
+        assert_eq!(REQUESTS.current(b).unwrap().opacity, 128);
+        Live::cards(&mut live, dst, &[], 1., 0);
+        assert!(REQUESTS.current(b).is_none() && live.is_empty());
     }
     #[test]
     fn card_preserves_aspect_at_fractional_scale() {

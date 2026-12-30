@@ -38,6 +38,9 @@ features = [
   "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging",
 ]
 
+[dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_Diagnostics_ProcessSnapshotting"] }
+
 [build-dependencies]
 embed-manifest = "1.4"
 
