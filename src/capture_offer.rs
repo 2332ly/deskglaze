@@ -36,7 +36,7 @@ struct Bitmap {
 }
 impl Bitmap {
     // Uncompressed, little-endian CF_DIB. Rows are padded to a DWORD.
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(mut bytes: Vec<u8>) -> Option<Self> {
         let get = |i: usize| Some(i32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
         let (hdr, w, h) = (get(0)?, get(4)?, get(8)?);
         if ![40, 52, 56, 108, 124].contains(&hdr)
@@ -67,18 +67,46 @@ impl Bitmap {
         if n > LIMIT {
             return None;
         }
-        let data = bytes.get(offset..)?.get(..stride * height)?;
-        let mut px = Vec::with_capacity(n);
-        for y in 0..height {
-            let start = stride * if h < 0 { y } else { height - 1 - y };
-            for p in data[start..start + width * bpp].chunks_exact(bpp) {
-                px.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        // The clipboard copy already belongs to this worker. Reuse it for BGRA
+        // instead of holding a second full-resolution bitmap during conversion.
+        let end = offset.checked_add(stride * height)?;
+        if end > bytes.len() {
+            return None;
+        }
+        // A 24-bit source can grow by up to one third. Avoid doubling its
+        // allocation (and exceeding the decoded image limit) on expansion.
+        if n > bytes.len() {
+            bytes.try_reserve_exact(n - bytes.len()).ok()?;
+        }
+        bytes.copy_within(offset..end, 0);
+        bytes.resize(n, 0);
+        if bpp == 4 {
+            for p in bytes.chunks_exact_mut(4) {
+                p[3] = 255;
+            }
+        } else {
+            // Padded BGR rows never exceed the BGRA stride. Expand backwards
+            // so writing a wider pixel cannot overwrite an unread source pixel.
+            for y in (0..height).rev() {
+                for x in (0..width).rev() {
+                    let src = y * stride + x * 3;
+                    let dst = (y * width + x) * 4;
+                    let pixel = [bytes[src], bytes[src + 1], bytes[src + 2], 255];
+                    bytes[dst..dst + 4].copy_from_slice(&pixel);
+                }
+            }
+        }
+        if h > 0 {
+            let row = width * 4;
+            for y in 0..height / 2 {
+                let (top, bottom) = bytes.split_at_mut((height - 1 - y) * row);
+                top[y * row..][..row].swap_with_slice(&mut bottom[..row]);
             }
         }
         Some(Self {
             w: w as u32,
             h: h.unsigned_abs(),
-            px,
+            px: bytes,
         })
     }
     fn thumb(&self) -> Self {
@@ -214,10 +242,21 @@ fn png_length(bytes: &[u8]) -> Option<usize> {
 }
 fn from_png(mut bytes: Vec<u8>) -> Option<Picture> {
     bytes.truncate(png_length(&bytes)?);
+    let (thumb, label) = png_thumbnail(&bytes)?;
+    Some(Picture {
+        thumb,
+        png: bytes,
+        label,
+    })
+}
+
+fn png_thumbnail(bytes: &[u8]) -> Option<(Bitmap, String)> {
     unsafe {
         let f: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = SHCreateMemStream(Some(&bytes))?;
+        // WIC borrows the PNG buffer until the frame and stream leave this scope.
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
         let decoder = f
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
@@ -252,11 +291,7 @@ fn from_png(mut bytes: Vec<u8>) -> Option<Picture> {
         converter
             .CopyPixels(std::ptr::null(), w * 4, &mut px)
             .ok()?;
-        Some(Picture {
-            thumb: Bitmap { w, h, px },
-            png: bytes,
-            label: format!("{width} × {height}"),
-        })
+        Some((Bitmap { w, h, px }, format!("{width} × {height}")))
     }
 }
 fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture> {
@@ -268,10 +303,9 @@ fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture>
             }
             continue;
         }
-        let Some(bitmap) = Bitmap::decode(&bytes) else {
+        let Some(bitmap) = Bitmap::decode(bytes) else {
             continue;
         };
-        drop(bytes);
         if let Ok(png) = unsafe { bitmap.png() } {
             return Some(Picture {
                 thumb: bitmap.thumb(),
@@ -526,6 +560,52 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One 4K clipboard bitmap, without touching the real clipboard or saving a file.
+    #[test]
+    #[ignore = "4K bitmap resource profile, run in a separate process"]
+    fn dib_offer_profile() {
+        use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let peak = || unsafe {
+            let mut m = PROCESS_MEMORY_COUNTERS::default();
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut m,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+            .unwrap();
+            m.PeakWorkingSetSize / 1024
+        };
+        let (w, h) = (3840i32, 2160i32);
+        let mut dib = vec![0; 40 + (w * h * 4) as usize];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&w.to_le_bytes());
+        dib[8..12].copy_from_slice(&h.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        for (i, p) in dib[40..].chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[(i / 3840) as u8, (i / 8) as u8, i as u8, 0]);
+        }
+        let mut data = Some(dib);
+        let start = peak();
+        let now = Instant::now();
+        let pic = first_image(|id| {
+            if id == CF_DIB.0 as u32 {
+                data.take()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        let elapsed = now.elapsed();
+        assert_eq!((pic.thumb.w, pic.thumb.h), (256, 144));
+        println!(
+            "PROFILE 4k_dib elapsed_us={} extra_peak_KiB={}",
+            elapsed.as_micros(),
+            peak().saturating_sub(start)
+        );
+        unsafe { CoUninitialize() };
+    }
     #[test]
     fn clipboard_png_dibv5_and_invalid_png_fallback() {
         unsafe {
@@ -570,6 +650,39 @@ mod tests {
         }
     }
     #[test]
+    fn dib_conversion_preserves_padding_orientation_and_reuses_bgra() {
+        for w in (1..=9usize).chain([63, 64, 65]) {
+            for h in [-5i32, 4, 5] {
+                for bpp in [3usize, 4] {
+                    let rows = h.unsigned_abs() as usize;
+                    let stride = (w * bpp).next_multiple_of(4);
+                    let mut data = vec![0; 40 + stride * rows];
+                    data[0] = 40;
+                    data[4] = w as u8;
+                    data[8..12].copy_from_slice(&h.to_le_bytes());
+                    data[12] = 1;
+                    data[14] = (bpp * 8) as u8;
+                    let mut expected = Vec::new();
+                    for y in 0..rows {
+                        for x in 0..w {
+                            let row = if h > 0 { rows - 1 - y } else { y };
+                            let p = 40 + row * stride + x * bpp;
+                            data[p..p + 3].copy_from_slice(&[x as u8, y as u8, 17]);
+                            expected.extend_from_slice(&[x as u8, y as u8, 17, 255]);
+                        }
+                    }
+                    let ptr = data.as_ptr();
+                    let image = Bitmap::decode(data).unwrap();
+                    assert_eq!(image.px, expected);
+                    if bpp == 4 {
+                        assert_eq!(image.px.as_ptr(), ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn top_down_bgra_bitfields() {
         let mut data = vec![0; 56];
         for (i, v) in [
@@ -585,9 +698,9 @@ mod tests {
             data[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
         data[52..].copy_from_slice(&[11, 33, 44, 0]);
-        assert_eq!(Bitmap::decode(&data).unwrap().px, [11, 33, 44, 255]);
+        assert_eq!(Bitmap::decode(data.clone()).unwrap().px, [11, 33, 44, 255]);
         data[48] = 0;
-        assert!(Bitmap::decode(&data).is_none());
+        assert!(Bitmap::decode(data.clone()).is_none());
     }
 
     #[test]
@@ -600,11 +713,11 @@ mod tests {
         data[14] = 24;
         data[40] = 255;
         data[46] = 255;
-        let b = Bitmap::decode(&data).unwrap();
+        let b = Bitmap::decode(data.clone()).unwrap();
         assert_eq!(b.px, [0, 0, 255, 255, 255, 0, 0, 255]);
-        assert!(Bitmap::decode(&data[..47]).is_none());
+        assert!(Bitmap::decode(data[..47].to_vec()).is_none());
         data[16] = 1;
-        assert!(Bitmap::decode(&data).is_none());
+        assert!(Bitmap::decode(data.clone()).is_none());
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             let png = b.png();

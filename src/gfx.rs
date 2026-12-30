@@ -56,7 +56,21 @@ const CRISP_MAX: f32 = 18.0;
 
 /// 分层窗口共用绘制和读回画布，不够大就扩容，闲置后缩小（见 slim）。
 /// 直接上屏的窗口画进交换链保留的纹理，两张公共画布都不占。
-struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, dc: ID2D1DeviceContext, pad: RefCell<Option<Pad>>, back: RefCell<Option<ID3D11Texture2D>>, room: std::cell::Cell<Room>, back_room: std::cell::Cell<Room>, grew: std::cell::Cell<bool> }
+struct Gpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    dc: ID2D1DeviceContext,
+    canvases: [Canvas; 3],
+    grew: std::cell::Cell<bool>,
+}
+/// 宽条、竖条、普通面板各自按需分配。避免把顶栏的宽与面板的高相乘。
+#[derive(Default)]
+struct Canvas {
+    pad: RefCell<Option<Pad>>,
+    back: RefCell<Option<ID3D11Texture2D>>,
+    room: std::cell::Cell<Room>,
+    back_room: std::cell::Cell<Room>,
+}
 struct Pad { tex: ID3D11Texture2D, bmp: ID2D1Bitmap1 }
 
 /// 公共画布和交换链保留的完整画面都能直接作为 D2D 的绘制目标。
@@ -72,8 +86,8 @@ struct Room { at: (u32, u32), peak: (u32, u32) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会儿再看 */ Keep, /** 放掉，下次按近期用到的大小建 */ Drop }
 impl Room {
-    /// 不超过这么多像素（8 MB）的画布不值得来回重建：4K 屏上顶栏、Dock 平时重画就要这么大
-    const SMALL: u64 = 2 << 20;
+    /// 每类画布按需创建；超过 4 MiB 的纹理在闲置时回收。
+    const SMALL: u64 = 1 << 20;
     /// 宽屏顶栏、Dock 的高度远小于宽度，避免给绘制和读回各留一整条 256 像素的带子。
     fn up((w, h): (u32, u32)) -> (u32, u32) {
         let align = |d: u32| if d < 256 { d.div_ceil(64) * 64 } else { d.div_ceil(256) * 256 };
@@ -105,7 +119,7 @@ impl Gpu {
         let who = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
         if !warp && (who.VendorId, who.DeviceId) == (0x1414, 0x8C) { return Err(windows::core::Error::empty()); }
         let dc = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, pad: Default::default(), back: Default::default(), room: Default::default(), back_room: Default::default(), grew: Default::default() })
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), grew: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         let mut t = None;
@@ -116,12 +130,19 @@ impl Gpu {
     fn desc((w, h): (u32, u32)) -> D3D11_TEXTURE2D_DESC {
         D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 }
     }
+    fn canvas(&self, w: u32, h: u32) -> &Canvas {
+        // 只分出长条。小块局部重绘和普通窗口仍共用一个缓存。
+        let strip = |long: u32, short: u32| long >= 768 && short <= 256 && long >= 4 * short;
+        let slot = if strip(w, h) { 1 } else if strip(h, w) { 2 } else { 0 };
+        &self.canvases[slot]
+    }
     /// 至少 w×h 的画布；不够大才重建
     unsafe fn pad(&self, w: u32, h: u32) -> Result<std::cell::RefMut<'_, Pad>> {
-        let mut p = self.pad.borrow_mut();
-        let mut room = self.room.get();
+        let c = self.canvas(w, h);
+        let mut p = c.pad.borrow_mut();
+        let mut room = c.room.get();
         let grow = room.need(w, h);
-        self.room.set(room);
+        c.room.set(room);
         if grow || p.is_none() {
             *p = None;
             let tex = self.tex(Self::desc(room.at))?;
@@ -132,10 +153,11 @@ impl Gpu {
     }
     /// 读回用的，至少 w×h；真要读回时才建
     unsafe fn back(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
-        let mut b = self.back.borrow_mut();
-        let mut room = self.back_room.get();
+        let c = self.canvas(w, h);
+        let mut b = c.back.borrow_mut();
+        let mut room = c.back_room.get();
         let grow = room.need(w, h);
-        self.back_room.set(room);
+        c.back_room.set(room);
         if grow { *b = None; }
         if let Some(b) = &*b { return Ok(b.clone()); }
         let t = self.tex(D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Self::desc(room.at) })?;
@@ -144,15 +166,21 @@ impl Gpu {
     }
     /// 近来用不着这么大的就放掉；返回过会儿还要不要再看
     fn slim(&self) -> bool {
-        let (mut a, mut b) = (self.room.get(), self.back_room.get());
-        let v = [a.slim(), b.slim()];
-        self.room.set(a);
-        self.back_room.set(b);
-        if v[0] == Slim::Drop { *self.pad.borrow_mut() = None; }
-        if v[1] == Slim::Drop { *self.back.borrow_mut() = None; }
+        let mut dropped = false;
+        let mut keep = false;
+        for c in &self.canvases {
+            let (mut a, mut b) = (c.room.get(), c.back_room.get());
+            let v = [a.slim(), b.slim()];
+            c.room.set(a);
+            c.back_room.set(b);
+            if v[0] == Slim::Drop { *c.pad.borrow_mut() = None; }
+            if v[1] == Slim::Drop { *c.back.borrow_mut() = None; }
+            dropped |= v.contains(&Slim::Drop);
+            keep |= v.contains(&Slim::Keep);
+        }
         // 显卡攒着的指令里还引用着它们，交出去才真的释放
-        if v.contains(&Slim::Drop) { unsafe { self.ctx.Flush(); } }
-        v.contains(&Slim::Keep)
+        if dropped { unsafe { self.ctx.Flush(); } }
+        keep
     }
 }
 
@@ -2317,7 +2345,7 @@ mod tests {
         s.swap.borrow().as_ref().unwrap().read(&mut pixels);
         assert_eq!(pixels[..4], [0, 255, 0, 255]);
         assert_eq!(pixels[(200*20+20)*4..][..4], [0, 0, 255, 255]);
-        assert!(g.gpu.as_ref().unwrap().back.borrow().is_none());
+        assert!(g.gpu.as_ref().unwrap().canvases.iter().all(|c| c.back.borrow().is_none()));
     }
     /// 单独运行，区分画布扩容、首次 Present、销毁交换链和驱动设备的成本。
     /// cargo test gpu_panel_lifetime -- --ignored --nocapture --test-threads=1
@@ -2368,7 +2396,8 @@ mod tests {
                 u.ctx.Flush();
                 if matches!(i, 1 | 2 | 5 | 10) { sample(&format!("closed-{i}")); }
             }
-            assert_eq!(u.room.get().at, (2560, 64), "直接上屏不能撑大公共画布");
+            assert_eq!(u.canvas(2560, 64).room.get().at, (2560, 64));
+            assert!(u.canvases[0].pad.borrow().is_none(), "直接上屏不能撑大公共画布");
             u.slim();
             drop(u.pad(2560, 64).unwrap());
             u.slim();
@@ -2376,6 +2405,82 @@ mod tests {
             sample("slim");
             drop(g);
             sample("device-dropped");
+        }
+    }
+    /// 固定输入，测分层窗口交替重绘时的 DXGI 用量和耗时。只创建隐藏窗口。
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn layered_canvas_profile() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        assert_eq!(g.kind, RENDER_GPU);
+        let usage = || {
+            let (local, other) = g.test_gpu_bytes().unwrap();
+            (local + other) / 1024
+        };
+        let start = usage();
+        let mut surfaces = Vec::new();
+        for (name, w, h) in [
+            ("bar", 2560, 58),
+            ("dock", 1560, 122),
+            ("island", 650, 460),
+            ("panel", 920, 1120),
+            ("bar4k", 3840, 96),
+        ] {
+            let mut surf = Surface::bare(w!("STATIC"), false, 1.).unwrap();
+            surf.place(0, 0, w, h);
+            surfaces.push(surf);
+            let mut samples = Vec::new();
+            for pass in 0..25 {
+                let color = if pass % 2 == 0 { 0x124578 } else { 0x783412 };
+                let now = std::time::Instant::now();
+                for s in &surfaces {
+                    let r = R::new(0., 0., s.w as f32, s.h as f32);
+                    assert!(s.draw_hidden(&g, 255, |g| g.fill(r, 0., rgba(color, 1.))));
+                }
+                if pass > 0 {
+                    samples.push(now.elapsed().as_micros());
+                    assert!(!g.grew(), "重复绘制分配了新纹理");
+                } else {
+                    g.grew();
+                }
+                for s in &surfaces {
+                    assert!(s.bits(|px, _| {
+                        let expected = if pass % 2 == 0 { [120,69,18,255] } else { [18,52,120,255] };
+                        assert_eq!(px[..4], expected);
+                        assert_eq!(px[px.len()-4..], expected);
+                    }));
+                }
+            }
+            samples.sort_unstable();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            println!("PROFILE {name} dxgi_KiB={} p50_us={} p95_us={}", usage().saturating_sub(start), samples[12], samples[22]);
+        }
+    }
+    #[test]
+    fn layered_strips_do_not_grow_to_panel_height() {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let u = Gpu::new(&d2d, true).unwrap();
+            assert!(u.canvases.iter().all(|c| c.pad.borrow().is_none() && c.back.borrow().is_none()));
+            for pass in 0..3 {
+                for (w, h) in [(3840, 80), (920, 1120), (80, 2160), (650, 460), (1560, 122)] {
+                    drop(u.pad(w, h).unwrap());
+                    drop(u.back(w, h).unwrap());
+                }
+                assert_eq!(u.grew.take(), pass == 0);
+            }
+            let sizes = |c: &Canvas| (c.room.get().at, c.back_room.get().at);
+            for (c, expected) in u.canvases.iter().zip([(1024, 1280), (3840, 128), (128, 2304)]) {
+                assert_eq!(sizes(c), (expected, expected));
+            }
+            // 面板闲置后，使用顶栏不会继续保留面板纹理。
+            assert!(u.slim());
+            drop(u.pad(3840, 80).unwrap());
+            drop(u.back(3840, 80).unwrap());
+            assert!(!u.slim());
+            assert!(u.canvases[0].pad.borrow().is_none() && u.canvases[0].back.borrow().is_none());
+            assert!(u.canvases[1].pad.borrow().is_some() && u.canvases[1].back.borrow().is_some());
         }
     }
     #[test]
@@ -2406,13 +2511,13 @@ mod tests {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
             let u = Gpu::new(&d2d, true).unwrap();
             drop(u.pad(2000, 1200).unwrap());
-            assert!(u.grew.take() && u.back.borrow().is_none());
+            assert!(u.grew.take() && u.canvases[0].back.borrow().is_none());
             let size = |t: &ID3D11Texture2D| { let mut d = D3D11_TEXTURE2D_DESC::default(); t.GetDesc(&mut d); (d.Width, d.Height) };
             // 读回的只有实际读的那么大
             assert_eq!((size(&u.back(300, 200).unwrap()), size(&u.pad(300, 200).unwrap().tex)), ((512, 256), (2048, 1280)));
             assert!(u.slim());
             drop(u.pad(300, 200).unwrap());
-            assert!(!u.slim() && u.pad.borrow().is_none() && u.back.borrow().is_some());
+            assert!(!u.slim() && u.canvases[0].pad.borrow().is_none() && u.canvases[0].back.borrow().is_some());
             assert_eq!(size(&u.pad(100, 100).unwrap().tex), (512, 256));
         }
     }
