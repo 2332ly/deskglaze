@@ -23,7 +23,8 @@ use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::{Matrix3x2, Vector2, Vector3};
+use crate::fade::{Curve, Transform};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
@@ -73,8 +74,11 @@ enum Slim { /** 本来就小，不用再看 */ Small, /** 还用得着，过会�
 impl Room {
     /// 不超过这么多像素（8 MB）的画布不值得来回重建：4K 屏上顶栏、Dock 平时重画就要这么大
     const SMALL: u64 = 2 << 20;
-    /// 留一点余量免得一点点涨
-    fn up((w, h): (u32, u32)) -> (u32, u32) { (w.div_ceil(256) * 256, h.div_ceil(256) * 256) }
+    /// 宽屏顶栏、Dock 的高度远小于宽度，避免给绘制和读回各留一整条 256 像素的带子。
+    fn up((w, h): (u32, u32)) -> (u32, u32) {
+        let align = |d: u32| if d < 256 { d.div_ceil(64) * 64 } else { d.div_ceil(256) * 256 };
+        (align(w), align(h))
+    }
     fn area((w, h): (u32, u32)) -> u64 { w as u64 * h as u64 }
     /// 要用 w×h；现在的不够大时返回真，at 换成新的大小
     fn need(&mut self, w: u32, h: u32) -> bool {
@@ -987,7 +991,70 @@ unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
     Ok(hwnd)
 }
 
-struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
+struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, cards: RefCell<Vec<GlassCard>> }
+
+/// 滚动中的大部分卡片只有上下边界改变。缓存上次提交的数值，不缓存像素。
+struct GlassCard {
+    visual: SpriteVisual, clip: RectangleClip,
+    bounds: R, radius: f32, opacity: f32,
+}
+
+impl GlassCard {
+    fn update(&mut self, r: R, radius: f32, opacity: f32) -> Result<()> {
+        let k = &self.clip;
+        if self.opacity != opacity { self.visual.SetOpacity(opacity)?; }
+        if self.radius < 0. || self.bounds.x != r.x { k.SetLeft(r.x)?; }
+        if self.radius < 0. || self.bounds.y != r.y { k.SetTop(r.y)?; }
+        if self.bounds.x + self.bounds.w != r.x + r.w { k.SetRight(r.x + r.w)?; }
+        if self.bounds.y + self.bounds.h != r.y + r.h { k.SetBottom(r.y + r.h)?; }
+        if self.radius != radius {
+            let q = Vector2 { X: radius, Y: radius };
+            k.SetTopLeftRadius(q)?;
+            k.SetTopRightRadius(q)?;
+            k.SetBottomLeftRadius(q)?;
+            k.SetBottomRightRadius(q)?;
+        }
+        (self.bounds, self.radius, self.opacity) = (r, radius, opacity);
+        Ok(())
+    }
+}
+
+impl Glass {
+    /// 与内容矩阵用同一条三次曲线。贝塞尔横坐标等分，参数就是时间。
+    fn animate(&self, c: Curve, opacity: Curve, transform: Transform, base: f32) -> Result<()> {
+        use windows::core::h;
+        let m = self.visual.Compositor()?;
+        let easing = |curve: Curve| m.CreateCubicBezierEasingFunction(
+            Vector2 { X: 1. / 3., Y: curve.slope / 3. }, Vector2 { X: 2. / 3., Y: 1. });
+        let duration = |curve: Curve| windows::Foundation::TimeSpan { Duration: (curve.seconds * 10_000_000.).round() as i64 };
+        let alpha = m.CreateScalarKeyFrameAnimation()?;
+        alpha.SetDuration(duration(opacity))?;
+        alpha.InsertKeyFrame(0., opacity.from * base)?;
+        alpha.InsertKeyFrameWithEasingFunction(1., opacity.to * base, &easing(opacity)?)?;
+        self.visual.StartAnimation(h!("Opacity"), &alpha)?;
+        let ease = easing(c)?;
+        let vector = |name: &HSTRING, from: Vector3, to: Vector3| -> Result<()> {
+            if from == to { return Ok(()); }
+            let a = m.CreateVector3KeyFrameAnimation()?;
+            a.SetDuration(duration(c))?;
+            a.InsertKeyFrame(0., from)?;
+            a.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+            self.visual.StartAnimation(name, &a)
+        };
+        let (x, y, k) = transform.at(c.from);
+        let (tx, ty, tk) = transform.at(c.to);
+        vector(h!("Offset"), Vector3 { X: x, Y: y, Z: 0. }, Vector3 { X: tx, Y: ty, Z: 0. })?;
+        vector(h!("Scale"), Vector3 { X: k, Y: k, Z: 1. }, Vector3 { X: tk, Y: tk, Z: 1. })
+    }
+    fn settle(&self, alpha: f32) {
+        use windows::core::h;
+        for key in [h!("Offset"), h!("Scale"), h!("Opacity")] { let _ = self.visual.StopAnimation(key); }
+        let _ = self.visual.SetOffset(Vector3::default());
+        let _ = self.visual.SetScale(Vector3 { X: 1., Y: 1., Z: 1. });
+        let _ = self.visual.SetOpacity(alpha);
+        self.opacity.set(alpha);
+    }
+}
 
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
 pub struct Surface {
@@ -1015,6 +1082,7 @@ pub struct Surface {
     pub shown: std::cell::Cell<bool>,
     /// 打开、关闭动画：(不透明度, 横向偏移, 纵向偏移)，见 fade.rs
     pub fx: std::cell::Cell<(f32, i32, i32)>,
+    motion: std::cell::Cell<Option<(Transform, f32)>>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
 }
@@ -1122,32 +1190,39 @@ pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option
     align_part_rect(part, surf_w, surf_h, scale).map(|(_, r)| r)
 }
 
-/// 从已提交的分层窗口位图截取消失的区域。只在删除时上传一次，
-/// 不再访问旧应用，也不再为旧内容注册点击区域。
+/// 仅在删除时截取旧卡片。直接合成时在显卡内复制，分层窗口才从位图取像素。
 #[derive(Default)]
 pub struct Departures(Vec<(String, R, ID2D1Bitmap)>);
 
 impl Departures {
     pub fn take(&mut self, surf: &Surface, g: &Gfx, go: &crate::glide::Glide, id: String, r: R) {
-        if go.still.get() || !surf.shown.get() || surf.direct() || self.0.len() >= 24 { return; }
+        if go.still.get() || !surf.shown.get() || self.0.len() >= 24 { return; }
         let s = surf.scale;
-        surf.bits(|px, (w, h)| {
-            let x = (r.x * s).round().max(0.0) as i32;
-            let y = (r.y * s).round().max(0.0) as i32;
-            let right = (((r.x + r.w) * s).round() as i32).min(w);
-            let bottom = (((r.y + r.h) * s).round() as i32).min(h);
-            if right <= x || bottom <= y { return; }
-            let mut part = Vec::with_capacity(((right - x) * (bottom - y) * 4) as usize);
-            for row in y..bottom {
-                part.extend_from_slice(&px[((row * w + x) * 4) as usize..((row * w + right) * 4) as usize]);
-            }
-            if let Some(image) = g.bitmap_wh((right - x) as u32, (bottom - y) as u32, &part) {
-                self.0.retain(|e| e.0 != id);
-                go.put(&id, 1.0);
-                go.at_len(&id, 0.0, crate::glide::QUICK);
-                self.0.push((id, R::new(x as f32 / s, y as f32 / s, (right-x) as f32 / s, (bottom-y) as f32 / s), image));
-            }
-        });
+        let x = (r.x * s).round().max(0.0) as i32;
+        let y = (r.y * s).round().max(0.0) as i32;
+        let right = (((r.x + r.w) * s).round() as i32).min(surf.w);
+        let bottom = (((r.y + r.h) * s).round() as i32).min(surf.h);
+        if right <= x || bottom <= y { return; }
+        let image = if let Some(swap) = surf.swap.borrow().as_ref() {
+            let rect = D2D_RECT_U { left: x as u32, top: y as u32, right: right as u32, bottom: bottom as u32 };
+            g.gpu.as_ref().and_then(|u| swap.snapshot(&u.dc, rect).ok())
+        } else {
+            let mut image = None;
+            surf.bits(|px, (w, _)| {
+                let mut part = Vec::with_capacity(((right - x) * (bottom - y) * 4) as usize);
+                for row in y..bottom {
+                    part.extend_from_slice(&px[((row * w + x) * 4) as usize..((row * w + right) * 4) as usize]);
+                }
+                image = g.bitmap_wh((right - x) as u32, (bottom - y) as u32, &part);
+            });
+            image
+        };
+        if let Some(image) = image {
+            self.0.retain(|e| e.0 != id);
+            go.put(&id, 1.0);
+            go.at_len(&id, 0.0, crate::glide::QUICK);
+            self.0.push((id, R::new(x as f32 / s, y as f32 / s, (right-x) as f32 / s, (bottom-y) as f32 / s), image));
+        }
     }
     pub fn draw(&mut self, g: &Gfx, go: &crate::glide::Glide) {
         self.0.retain(|(id, r, image)| {
@@ -1166,6 +1241,17 @@ impl Surface {
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
     pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, vivid) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
+    /// 交换链建窗后仍可能在分配、扩容或提交时失败。保留 HWND 和输入注册，
+    /// 释放合成目标，下次 place 会为分层窗口分配位图。
+    pub fn layered(&mut self) {
+        if self.swap.take().is_none() { return; }
+        self.motion.set(None);
+        if let Some(g) = &self.glass { g.settle(self.base.get()); }
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, ((ex & !WS_EX_NOREDIRECTIONBITMAP.0) | WS_EX_LAYERED.0) as i32);
+        }
+    }
     /// 不带毛玻璃的表面
     pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, false, vivid) }
     /// 鼠标穿透（只用于装饰性叠加层）
@@ -1383,7 +1469,7 @@ impl Surface {
     pub fn pixels(&self) -> Option<Vec<u8>> { let mut v = None; self.bits(|px, _| v = Some(px.to_vec())); v }
     /// 应用列表和通知卡片只用系统背景模糊，避免旧画面参与合成时反复增强饱和度。
     pub fn panel(g: &Gfx, class: PCWSTR, scale: f32, apps: bool) -> Result<Surface> {
-        Self::make(Some(g), class, apps, scale, apps, |c| c.CreateHostBackdropBrush()?.cast())
+        Self::make(Some(g), class, apps, scale, true, |c| c.CreateHostBackdropBrush()?.cast())
     }
 
     fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, direct: bool, brush: GlassBrush) -> Result<Surface> {
@@ -1410,7 +1496,7 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), motion: Default::default(), base: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -1494,23 +1580,15 @@ impl Surface {
         if let Some(a) = &self.acrylic { return self.frost(a, v, op); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
-        let clip = |k: &RectangleClip, r: R, rad: f32| -> Result<()> {
-            k.SetLeft(r.x * s)?;
-            k.SetTop(r.y * s)?;
-            k.SetRight((r.x + r.w) * s)?;
-            k.SetBottom((r.y + r.h) * s)?;
-            let q = Vector2 { X: rad * s, Y: rad * s };
-            k.SetTopLeftRadius(q)?;
-            k.SetTopRightRadius(q)?;
-            k.SetBottomLeftRadius(q)?;
-            k.SetBottomRightRadius(q)
-        };
         let set = || -> Result<()> {
             gl.visual.SetBrush(None)?;
-            clip(&gl.clip, R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s), 0.0)?;
+            gl.clip.SetLeft(0.)?;
+            gl.clip.SetTop(0.)?;
+            gl.clip.SetRight(self.w as f32)?;
+            gl.clip.SetBottom(self.h as f32)?;
             let kids = gl.visual.Children()?;
             let mut c = gl.cards.borrow_mut();
-            while c.len() > v.len() { if let Some(x) = c.pop() { kids.Remove(&x.0)?; } }
+            while c.len() > v.len() { if let Some(x) = c.pop() { kids.Remove(&x.visual)?; } }
             while c.len() < v.len() {
                 let m = gl.visual.Compositor()?;
                 let (x, k) = (m.CreateSpriteVisual()?, m.CreateRectangleClip()?);
@@ -1518,9 +1596,11 @@ impl Surface {
                 x.SetBrush(&gl.brush)?;
                 x.SetClip(&k)?;
                 kids.InsertAtTop(&x)?;
-                c.push((x, k));
+                c.push(GlassCard { visual: x, clip: k, bounds: R::default(), radius: -1., opacity: -1. });
             }
-            for ((x, k), (r, rad)) in c.iter().zip(v) { x.SetOpacity(op)?; clip(k, *r, *rad)?; }
+            for (card, (r, rad)) in c.iter_mut().zip(v) {
+                card.update(R::new(r.x * s, r.y * s, r.w * s, r.h * s), rad * s, op)?;
+            }
             Ok(())
         };
         if let Err(e) = set() { crate::config::log(&format!("卡片玻璃: {e}")); }
@@ -1529,6 +1609,7 @@ impl Surface {
         self.dim(gl);
     }
     fn dim(&self, gl: &Glass) {
+        if self.motion.get().is_some() { return; }
         let op = self.base.get() * self.fx.get().0;
         if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
     }
@@ -1539,7 +1620,7 @@ impl Surface {
     fn follow_swap(&self, alpha: u8) -> bool {
         let mut s = self.swap.borrow_mut();
         let Some(s) = s.as_mut() else { return false };
-        s.alpha(alpha as f32 / 255.0 * self.fx.get().0);
+        if self.motion.get().is_none() { s.alpha(alpha as f32 / 255.0 * self.fx.get().0); }
         let (at, mut r) = (self.pos(), RECT::default());
         unsafe {
             if GetWindowRect(self.hwnd, &mut r).is_err() || (r.left, r.top, r.right - r.left, r.bottom - r.top) != (at.x, at.y, self.w, self.h) {
@@ -1548,9 +1629,33 @@ impl Surface {
         }
         true
     }
+    /// 任何一层不支持系统动画时，两层一起退回逐帧透明度更新。
+    pub fn animate(&self, curve: Curve, opacity: Curve, transform: Transform) -> bool {
+        let mut swap = self.swap.borrow_mut();
+        let Some(s) = swap.as_mut() else { return false };
+        if s.animate(curve, opacity, transform).is_err()
+            || self.glass.as_ref().is_some_and(|g| g.animate(curve, opacity, transform, self.base.get()).is_err()) {
+            self.motion.set(None);
+            s.settle(opacity.from);
+            if let Some(g) = &self.glass { g.settle(self.base.get() * opacity.from); }
+            return false;
+        }
+        self.motion.set(Some((transform, curve.from)));
+        true
+    }
     /// 动画的一帧：整个表面（连同玻璃）变淡、挪开一点，内容不重画
-    pub fn pose(&self, a: f32, dx: i32, dy: i32) {
+    pub fn pose(&self, a: f32, dx: i32, dy: i32, progress: f32) {
         let was = self.fx.replace((a, dx, dy));
+        if let Some((transform, _)) = self.motion.get() {
+            if (progress == 1. || progress == 0.) && progress == a {
+                self.motion.set(None);
+                if let Some(s) = self.swap.borrow_mut().as_mut() { s.settle(a); }
+                if let Some(g) = &self.glass { g.settle(self.base.get() * a); }
+            } else {
+                self.motion.set(Some((transform, progress)));
+            }
+            return;
+        }
         if was == (a, dx, dy) || self.w <= 0 || self.h <= 0 { return; }
         let at = self.pos();
         unsafe {
@@ -1585,7 +1690,7 @@ impl Surface {
                 hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
                 glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
-                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), motion: self.motion.clone(), base: self.base.clone(),
             };
             if !g.follow_swap(255) { let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA); }
             #[cfg(feature = "shot")]
@@ -1642,7 +1747,7 @@ impl Surface {
             // 直接上屏已有完整画面，在原处裁剪重画。分层窗口才借公共画布，从左上角读回。
             let pad = if let Some(u) = &g.gpu {
                 if let Some(s) = self.swap.borrow_mut().as_mut() {
-                    if let Err(e) = s.bind(&u.dev, &u.dc, self.w, self.h) { g.lost(&e); return false; }
+                    if let Err(e) = s.bind(&u.dev, &u.dc, self.w, self.h, part.is_some()) { g.lost(&e); return false; }
                     None
                 } else {
                     let Ok(p) = u.pad(pw, ph) else { return false };
@@ -1673,7 +1778,7 @@ impl Surface {
                 u.dc.SetTarget(None);
                 if let Err(e) = &done { g.lost(e); return false; }
                 let Some(p) = pad else {
-                    let r = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| s.present(&u.ctx));
+                    let r = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| s.present());
                     if let Err(e) = &r { g.lost(e); return false; }
                     self.follow_swap(alpha);
                     if let Some(a) = self.acrylic.as_ref().filter(|a| a.lifted.get()) { a.clear(); }
@@ -1821,8 +1926,20 @@ impl Surface {
         }
     }
 
-    /// 供 DWM 缩略图使用的窗口（在内容之下）
-    pub fn to_logical(&self, x: i32, y: i32) -> (f32, f32) { (x as f32 / self.scale, y as f32 / self.scale) }
+    /// 直接合成时窗口不动，输入按此刻的视觉位置反算。
+    fn transform(&self) -> (f32, f32, f32) {
+        self.motion.get().map_or((0., 0., 1.), |(m, progress)| m.at(progress))
+    }
+    pub fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
+        let (dx, dy, k) = self.transform();
+        ((x as f32 - dx) / (k * self.scale), (y as f32 - dy) / (k * self.scale))
+    }
+    pub fn screen_rect(&self, margin: i32, height: i32) -> [i32; 4] {
+        let (dx, dy, k) = self.transform();
+        let x = |n: i32| self.x + (dx + n as f32 * k).round() as i32;
+        let y = |n: i32| self.y + (dy + n as f32 * k).round() as i32;
+        [x(margin), y(margin), x(self.w - margin), y(height - margin)]
+    }
 }
 
 impl Drop for Surface {
@@ -1967,6 +2084,91 @@ fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 隐藏窗口验证双缓冲直接绘制，换尺寸后不能引用旧的后缓冲。
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn gpu_full_frames_resize() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        let mut s = Surface::panel(&g, w!("STATIC"), 1., true).unwrap();
+        assert!(s.direct());
+        for (h, color, expected) in [(90, 0xff0000, [0, 0, 255, 255]), (90, 0x00ff00, [0, 255, 0, 255]), (210, 0x0000ff, [255, 0, 0, 255])] {
+            s.place(0, 0, 200, h);
+            assert!(s.draw_hidden(&g, 255, |g| g.fill(R::new(0., 0., 200., h as f32), 0., rgba(color, 1.))));
+            let mut pixels = vec![0; (200*h*4) as usize];
+            s.swap.borrow().as_ref().unwrap().read(&mut pixels);
+            assert_eq!(pixels[pixels.len()-4..], expected);
+        }
+        let hwnd = s.hwnd;
+        s.layered();
+        s.place(0, 0, 200, 210);
+        assert_eq!(s.hwnd, hwnd);
+        assert!(!s.direct());
+        assert!(s.draw_hidden(&g, 255, |g| g.fill(R::new(0., 0., 200., 210.), 0., rgba(0xff0000, 1.))));
+        assert_eq!(s.pixels().unwrap()[..4], [0, 0, 255, 255]);
+    }
+    #[test]
+    #[ignore = "需要 Windows 11 玻璃合成和硬件显卡，创建隐藏窗口"]
+    fn gpu_motion_glass_and_content() {
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+        }
+        let mut g = Gfx::new(RENDER_GPU).unwrap();
+        g.enable_glass(true);
+        let mut s = Surface::panel(&g, w!("STATIC"), 1., true).unwrap();
+        assert!(s.glass.is_some() && s.direct());
+        s.place(0, 0, 200, 100);
+        let rect = R::new(12., 12., 176., 76.);
+        s.glass(Some(rect), 8., 1.);
+        assert!(s.draw_hidden(&g, 255, |g| g.fill(rect, 8., rgba(0x303030, 0.5))));
+        let transform = Transform { x: 3., y: 3., shrink: 0.03 };
+        let enter = Curve { from: 0.2, to: 1., seconds: 0.15, slope: 2. };
+        assert!(s.animate(enter, Curve { seconds: 0.08, ..enter }, transform));
+        s.pose(1., 0, 0, 0.5);
+        assert!(s.motion.get().is_some());
+        assert_eq!(s.to_logical(100, 100), (100., 100.));
+        let exit = Curve { from: 0.5, to: 0., seconds: 0.12, slope: -0.45 };
+        assert!(s.animate(exit, Curve { from: 1., slope: 1.2, ..exit }, transform));
+        s.pose(0., 0, 0, 0.);
+        assert!(s.motion.get().is_none());
+    }
+    /// 隐藏窗口验证旧内容的 GPU 截取，以及合成过程中反算的点击坐标。
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn gpu_panel_motion() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        let mut s = Surface::panel(&g, w!("STATIC"), 1.25, false).unwrap();
+        assert!(s.direct());
+        s.place(100, 10, 200, 120);
+        let rect = R::new(0., 0., 160., 96.);
+        let draw = |color| assert!(s.draw_hidden(&g, 255, |g| g.fill(rect, 0., rgba(color, 1.))));
+        draw(0x0000ff);
+        draw(0xff0000);
+        let c = Curve { from: 0.25, to: 1., seconds: 0.15, slope: 3. };
+        assert!(s.animate(c, Curve { seconds: 0.08, ..c }, Transform { x: 20., y: 0., shrink: 0. }));
+        s.pose(1., 0, 0, 0.5);
+        assert_eq!(s.to_logical(60, 50), (40., 40.));
+        assert_eq!(s.screen_rect(15, 120), [125, 25, 295, 115]);
+        s.pose(1., 0, 0, 1.);
+        assert_eq!(s.to_logical(60, 50), (48., 40.));
+        let mut departures = Departures::default();
+        let go = crate::glide::Glide::default();
+        s.shown.set(true);
+        departures.take(&s, &g, &go, "test".into(), R::new(8., 8., 20., 20.));
+        s.shown.set(false);
+        assert_eq!(departures.0.len(), 1);
+        draw(0x00ff00);
+        assert!(s.draw_hidden(&g, 255, |g| {
+            g.fill(rect, 0., rgba(0x00ff00, 1.));
+            g.image(&departures.0[0].2, departures.0[0].1, 1.);
+        }));
+        let mut pixels = vec![0; 200*120*4];
+        s.swap.borrow().as_ref().unwrap().read(&mut pixels);
+        assert_eq!(pixels[..4], [0, 255, 0, 255]);
+        assert_eq!(pixels[(200*20+20)*4..][..4], [0, 0, 255, 255]);
+        assert!(g.gpu.as_ref().unwrap().back.borrow().is_none());
+    }
     /// 单独运行，区分画布扩容、首次 Present、销毁交换链和驱动设备的成本。
     /// cargo test gpu_panel_lifetime -- --ignored --nocapture --test-threads=1
     #[test]
@@ -2016,7 +2218,7 @@ mod tests {
                 u.ctx.Flush();
                 if matches!(i, 1 | 2 | 5 | 10) { sample(&format!("closed-{i}")); }
             }
-            assert_eq!(u.room.get().at, (2560, 256), "直接上屏不能撑大公共画布");
+            assert_eq!(u.room.get().at, (2560, 64), "直接上屏不能撑大公共画布");
             u.slim();
             drop(u.pad(2560, 64).unwrap());
             u.slim();
@@ -2029,8 +2231,8 @@ mod tests {
     #[test]
     fn canvas_slims_to_recent_size() {
         let mut r = Room::default();
-        // 先宽后高：各取最大，取整到 256
-        assert!(r.need(3840, 100) && r.at == (3840, 256));
+        // 先宽后高：短边只留 64 像素对齐余量
+        assert!(r.need(3840, 100) && r.at == (3840, 128));
         assert!(r.need(400, 2160) && r.at == (3840, 2304));
         assert!(!r.need(3840, 2160));
         // 这一阵还在用：留着，也不重建

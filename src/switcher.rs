@@ -108,8 +108,14 @@ pub fn wheel_scroll_row(cur_scroll: f32, max_scroll: f32, row_step: f32, wheel_d
     }
     let cur_row = (cur_scroll / row_step).round();
     let max_row = (max_scroll / row_step).ceil().max(0.0);
-    let next_row = (cur_row - wheel_delta.signum() as f32).clamp(0.0, max_row);
+    let next_row = (cur_row - (wheel_delta / 120) as f32).clamp(0.0, max_row);
     (next_row * row_step).clamp(0.0, max_scroll)
+}
+
+/// 同向从待到达的行继续累加，反向只退回眼前刚离开的那一行。
+fn wheel_origin(scroll: f32, target: f32, step: f32, rows: i32) -> f32 {
+    if step <= 0.0 || (target - scroll) * rows as f32 <= 0.0 { return target; }
+    if rows > 0 { (scroll / step).ceil() * step } else { (scroll / step).floor() * step }
 }
 
 /// 比较前后卡片列表：若 (Entry, iconic) 结构发生变化返回 None；否则返回标题或应用名发生变化的下标列表
@@ -971,6 +977,9 @@ impl App {
     pub fn switcher_wheel(&mut self, d: i32) {
         let len = self.switcher.items.len();
         if len == 0 { return; }
+        let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Switcher)) else { return };
+        let rows = p.go.wheel_notches(d);
+        if rows == 0 { return; }
         let (sw, sh) = (
             (self.screen.right - self.screen.left) as f32 / self.scale,
             (self.screen.bottom - self.screen.top) as f32 / self.scale,
@@ -978,19 +987,12 @@ impl App {
         let lay = Layout::from_opts(&self.cfg.o, sw, sh);
         let grid = grid_metrics(len, sw, sh, &lay);
         let row_step = lay.card_h + lay.gap;
-        let mut moved = false;
-        if let Some(p) = &mut self.pop {
-            if matches!(p.kind, Kind::Switcher) {
-                let from = p.go.wheel.get().unwrap_or(p.scroll);
-                let next = wheel_scroll_row(from, grid.max_scroll, row_step, d);
-                if (next - from).abs() > 0.01 {
-                    p.go.wheel_to(p.scroll, next);
-                    p.max = grid.max_scroll;
-                    moved = true;
-                }
-            }
-        }
-        if moved {
+        let target = p.go.wheel.get().unwrap_or(p.scroll);
+        let from = wheel_origin(p.scroll, target, row_step, rows);
+        let next = wheel_scroll_row(from, grid.max_scroll, row_step, rows * 120);
+        if (next - target).abs() > 0.01 {
+            p.go.wheel_to(p.scroll, next);
+            p.max = grid.max_scroll;
             *self.switcher.dirty_rects.borrow_mut() = None;
             self.pop_soon();
         }
@@ -1414,6 +1416,10 @@ mod tests {
         assert_eq!(wheel_scroll_row(154.0, max, step, 120), 0.0);
         // 即使原本处于半行偏移，滚轮后也会对齐到整行
         assert_eq!(wheel_scroll_row(80.0, max, step, -120), 308.0);
+        assert_eq!(wheel_scroll_row(0.0, max, step, -240), max);
+        assert_eq!(wheel_scroll_row(wheel_origin(45.0, max, step, 1), max, step, 120), 0.0);
+        assert_eq!(wheel_scroll_row(wheel_origin(180.0, 0.0, step, -1), max, step, -120), max);
+        assert_eq!(wheel_origin(45.0, step, step, -1), step);
         assert_eq!(sync_selection(&[Entry::Win(1), Entry::Win(3), Entry::Prefs], Some(Entry::Win(3))), 1);
         assert_eq!(sync_selection(&[Entry::Win(1), Entry::Prefs], Some(Entry::Win(2))), 0);
         assert_eq!(sync_selection(&[], Some(Entry::Win(1))), 0);

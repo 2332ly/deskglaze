@@ -353,6 +353,8 @@ pub struct Dock {
     last_x: f32,
     amp: f32,
     pub hide: f32,
+    /// 与 plate 和 rects 一起保存本帧真实位移，供命中测试和神奇动画反算。
+    slide: f32,
     pub dirty: bool,
     bounce: HashMap<String, Bounce>,
     /// 插件拨过的图标：(哪个, 往哪边拨多远, 何时)
@@ -444,11 +446,20 @@ impl Dock {
         }
         Ok(Dock {
             order: vec![],
-            surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
+            surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, slide: 0.0, dirty: true,
             bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
+    /// 底板上沿和相对停稳位置的位移。画布给名称气泡和放大图标留的空白
+    /// 不参与滑动。隐藏终点越过边缘 4 个逻辑像素，按实际绘制坐标计算位移。
+    fn slide_at(c: &Opts, h: f32, scale: f32, hide: f32) -> (f32, f32) {
+        let depth = c.margin + Self::plate_h(c);
+        let snap = |y: f32| (y * scale).round() / scale;
+        let home = h - depth;
+        let py = snap(home + hide * (depth + 4.0));
+        (py, py - snap(home))
+    }
     /// 需要向系统申请保留的高度
     pub fn reserve(&self, c: &Opts) -> f32 { Self::plate_h(c) + c.margin + c.margin.min(6.0) }
     fn size(k: K, c: &Opts) -> f32 { if k == K::Sep { SEP } else { c.icon + c.gap + if c.finish == TILES { 10.0 } else { 0.0 } } }
@@ -471,9 +482,10 @@ impl Dock {
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
-        let go = |v, to, t| if self.go.still.get() { to } else { crate::glide::approach(v, to, dt, t) };
-        self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
-        self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
+        let (amp, hide) = (self.amp_to(c), self.hide_to(c));
+        let still = self.go.still.get();
+        self.amp = if still { amp } else { amplify(self.amp, amp, dt, c.speed) };
+        self.hide = if !c.slide_fx || still { hide } else { crate::glide::auto_hide(self.hide, hide, dt, c.speed) };
         self.bounce.retain(|_, b| b.active(c, self.last));
         self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
         self.dirty = true;
@@ -503,7 +515,7 @@ impl Dock {
 
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
         // 底板外的透明空隙可维持展开，但不能触发图标预览或点击。
-        if y > self.plate.y + self.plate.h { return None; }
+        if self.hidden() || y > self.plate.y + self.plate.h { return None; }
         hit_at(&self.rects, |i| self.items.get(i).is_none_or(|it| it.k == K::Sep), self.plate.y, self.icon, self.gap, x, y)
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
@@ -518,7 +530,7 @@ impl Dock {
     pub fn cursor_on_dock(&self) -> Option<(f32, f32)> {
         let (x, y) = self.cursor_pos()?;
         let (w, h) = self.dim();
-        let over = over_range(self.plate, &self.rects, self.icon, w, h, self.hide, self.mouse.is_some() && !self.risen(), x, y);
+        let over = over_range(self.plate, &self.rects, self.icon, w, h, self.slide, self.mouse.is_some() && !self.risen(), x, y);
         (over || self.at(x, y).is_some()).then_some((x, y))
     }
     pub fn cursor_over(&self) -> bool { self.cursor_on_dock().is_some() }
@@ -565,6 +577,11 @@ pub fn presses(w: RECT, d: RECT, zoomed: impl Fn() -> bool, here: impl Fn() -> b
     meets(w, d) && if zoomed() { here() } else { meets(seen(), d) }
 }
 
+/// 只缓动放大幅度，横向中心始终跟着鼠标。移开时图标略慢地落回去。
+fn amplify(v: f32, to: f32, dt: f32, speed: f32) -> f32 {
+    crate::glide::approach(v, to, dt, (if to == 1.0 { 0.030 } else { 0.045 }) / speed)
+}
+
 fn bell_int(t: f32, range: f32) -> f32 {
     let t = t.clamp(-range, range);
     0.5 * t + range / (2.0 * std::f32::consts::PI) * (std::f32::consts::PI * t / range).sin()
@@ -576,14 +593,17 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
     let gain = amp * (mag - 1.0);
     if gain == 0.0 || range <= 0.0 || sizes.is_empty() { return (vec![1.0; sizes.len()], 0.0); }
     let mut x = 0.0;
+    let first = bell_int(-mx, range);
+    let mut prev = first;
     let mut out = Vec::with_capacity(sizes.len());
     for &s in sizes {
-        let k = if s > 0.0 { 1.0 + gain * (bell_int(x + s - mx, range) - bell_int(x - mx, range)) / s } else { 1.0 };
-        out.push(k);
         x += s;
+        let end = bell_int(x - mx, range);
+        out.push(if s > 0.0 { 1.0 + gain * (end - prev) / s } else { 1.0 });
+        prev = end;
     }
     // 鼠标下基准点映射后的位置；位于 [range, base - range] 内时 off 恒为 -gain * range / 2
-    let off = -gain * (bell_int(0.0, range) - bell_int(-mx, range));
+    let off = gain * first;
     (out, off)
 }
 
@@ -667,12 +687,12 @@ fn sensor_at(d: RECT, pos: u8, t: i32) -> (i32, i32, i32, i32) {
 
 /// 判断光标是否落在 Dock 有效区域内；正在滑出途中按完全露出后的目标上沿宽限，防止远程光标触底回弹时在半路被掐断收回
 #[allow(clippy::too_many_arguments)]
-fn over_range(plate: R, rects: &[R], icon: f32, w: f32, h: f32, hide: f32, waking: bool, x: f32, y: f32) -> bool {
+fn over_range(plate: R, rects: &[R], icon: f32, w: f32, h: f32, slide: f32, waking: bool, x: f32, y: f32) -> bool {
     let pad_x = icon * 0.5;
     let (lo, hi) = if plate.w > 0.0 { ((plate.x - pad_x).max(0.0), (plate.x + plate.w + pad_x).min(w)) } else { (0.0, w) };
     let cur_top = rects.iter().map(|r| r.y).fold(plate.y, f32::min).min(h - 8.0);
     let top = if waking && plate.w > 0.0 {
-        let risen_top = (plate.y - hide * (h + 4.0)).max(0.0);
+        let risen_top = (plate.y - slide).max(0.0);
         cur_top.min(risen_top)
     } else {
         cur_top
@@ -914,9 +934,8 @@ impl App {
         let out = move |r: R| Dock::out(pos, h, r);
         let (a0, span) = self.dock_span();
         let from = (if matches!(pos, 0 | 3) { self.screen.left - self.dock.surf.x } else { self.screen.top - self.dock.surf.y }) as f32 / s + a0;
-        let slide = self.dock.hide * (h + 4.0);
+        let (py, slide) = Dock::slide_at(&c, h, s, self.dock.hide);
         let ph = Dock::plate_h(&c);
-        let py = h - c.margin - ph + slide;
         let foot = FOOT + c.dock_h / 2.0;
         if let Some(m) = self.dock.mouse { self.dock.last_x = m.0; }
         let sizes: Vec<f32> = self.dock.items.iter().map(|i| Dock::size(i.k, &c)).collect();
@@ -932,7 +951,7 @@ impl App {
         let extra = if c.magnify { magnify_extra(&sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
         let (pl_raw, pr_raw) = plate_span(w, left, base, half, extra, c.align, from, span);
         let snap = |v: f32| (v * s).round() / s;
-        let (pl, pr, py) = ((pl_raw * s).floor() / s, (pr_raw * s).ceil() / s, snap(py));
+        let (pl, pr) = ((pl_raw * s).floor() / s, (pr_raw * s).ceil() / s);
         let plate_h = snap(py + ph) - py;
         // 图标落在稳定底板内边距内，且不超出屏幕左右边缘
         let mut x = (left + off).min(pr - PAD - total).max(pl + PAD);
@@ -1002,6 +1021,7 @@ impl App {
         let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
         self.dock.rects = rects.clone();
         self.dock.plate = plate;
+        self.dock.slide = slide;
         // 真正画出来的底板：半截的只到图标腰部
         let face = if c.finish == STAND { let cut = snap(plate_h * 0.46); R::new(plate.x, plate.y + cut, plate.w, plate_h - cut) } else { plate };
         let rad = (plate_h * c.radius).min(face.h / 2.0);
@@ -1044,6 +1064,7 @@ impl App {
             let d = &mut self.dock;
             if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
         } else { self.dock.cover = None; }
+        let hidden = self.dock.hidden();
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
@@ -1064,7 +1085,12 @@ impl App {
                 let eh = (sensor_thick(s) as f32 / s).min(h);
                 if py > h - eh { g.fill(out(R::new(plate.x, h - eh, plate.w, eh)), 0.0, rgba(0, 0.005)); }
             }
-            if slide > h { return tags; }
+            if hidden {
+                // 收起后连弹跳图标和上次的名称也要清干净，感应条仍然有效。
+                *last_tip = None;
+                go.lose("#tip");
+                return tags;
+            }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 && !*over_win { g.origin.set(Some((ox, oy, s))); }
             // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
@@ -1257,9 +1283,11 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
-        let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
         let cur_key = now.map(|i| self.dock.items[i].key.as_str());
-        let unmuted = should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), cur_key, cur_pt, true);
+        let unmuted = self.dock.hover_mute.as_ref().is_some_and(|(key, pt)| {
+            let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
+            should_clear_mute(Some((key.as_str(), *pt)), cur_key, cur_pt, true)
+        });
         if unmuted { self.dock.hover_mute = None; }
         let has_win = now.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty());
         let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
@@ -1801,7 +1829,7 @@ impl App {
         }
         let r = i.and_then(|i| self.dock.rects.get(i)).copied().unwrap_or(R::new(self.dock.plate.x + self.dock.plate.w / 2.0 - 20.0, self.dock.plate.y, 40.0, self.dock.plate.h));
         let (side, h) = (self.dock.pos, self.dock.dim().1);
-        let q = Dock::out(side, h, R::new(r.x, r.y - self.dock.hide * (h + 4.0), r.w, r.h));
+        let q = Dock::out(side, h, R::new(r.x, r.y - self.dock.slide, r.w, r.h));
         let (x, y) = (self.dock.surf.x as f32 + (q.x + q.w / 2.0) * s, self.dock.surf.y as f32 + (q.y + q.h / 2.0) * s);
         let edge = match side { 3 => y - self.screen.top as f32, 1 => x - self.screen.left as f32, 2 => self.screen.right as f32 - x, _ => self.screen.bottom as f32 - y };
         let p = crate::fx::Spot { x, y, w: r.w * s * 0.8, side, off: if self.dock.hide > 0.02 { edge } else { 0.0 } };
@@ -2094,6 +2122,22 @@ mod tests {
         assert!(tag_of("甲") == tag_of("甲") && tag_of("甲") != tag_of("乙"));
     }
     #[test]
+    fn magnification_tracks_across_refresh_rates() {
+        for hz in [60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            // 第一帧只按一个短步起动，不能把之前闲置的时间也算进去。
+            let mut x = amplify(0.0, 1.0, 1.0, 1.0);
+            assert!(x > 0.0 && x < 0.25);
+            for _ in 0..(hz / 12) { x = amplify(x, 1.0, dt, 1.0); }
+            assert!(x > 0.9 && x < 1.0);
+            let back = amplify(x, 0.0, dt, 1.0);
+            assert!(back > 0.0 && back < x && amplify(back, 1.0, dt, 1.0) > back);
+            assert!(amplify(back, 1.0, dt, 0.5) < amplify(back, 1.0, dt, 2.0));
+            for _ in 0..(hz / 3) { x = amplify(x, 0.0, dt, 1.0); }
+            assert_eq!(x, 0.0);
+        }
+    }
+    #[test]
     fn magnify_keeps_point_under_mouse() {
         let s = [54.0; 8];
         for mx in [0.0, 27.0, 100.0, 216.0, 431.0] {
@@ -2221,19 +2265,51 @@ mod tests {
         assert!(!over(200.0, 72.0));
     }
     #[test]
+    fn dock_slide_excludes_label_canvas_and_preserves_the_raised_spot() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for pos in 0..=3 {
+                for (icon, mag, margin, extra) in [(24., 1., 0., 0.), (48., 1.6, 7., 0.), (80., 2.2, 40., 40.)] {
+                    let c = Opts { icon, mag_scale: mag, margin, dock_h: extra, dock_pos: pos, ..Default::default() };
+                    let depth = Dock::plate_h(&c) + c.margin;
+                    for tip in [20., 44., 250.] {
+                        let h = ((depth + icon * (mag - 1.) + tip) * scale).round() / scale;
+                        let (home, offset) = Dock::slide_at(&c, h, scale, 0.);
+                        assert_eq!(offset, 0.);
+                        assert!(((h - home) - depth).abs() <= 0.51 / scale);
+                        let (hidden, travel) = Dock::slide_at(&c, h, scale, 1.);
+                        assert!(hidden > h && (travel - depth - 4.).abs() <= 0.51 / scale);
+                        // 120 Hz 唤出的第一步即使有侧边长标签，底板也应该已经进入屏幕。
+                        let start = (-0.008_f32 / 0.05).exp();
+                        assert!(Dock::slide_at(&c, h, scale, start).0 < h);
+                        let mut last = home;
+                        for hide in [0., 0.15, 0.5, 0.9, 1.] {
+                            let (py, slide) = Dock::slide_at(&c, h, scale, hide);
+                            assert!(py >= last && py <= hidden);
+                            last = py;
+                            let rect = |top| Dock::out(pos, h, R::new(35., top + PAD, icon, icon));
+                            let (q, target) = (rect(py - slide), rect(home));
+                            assert!((q.x - target.x).abs() < 0.001 && (q.y - target.y).abs() < 0.001);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn cursor_over_allows_target_area_while_rising() {
-        let (w, h, icon, hide) = (700.0, 144.0, 48.0, 0.75);
-        let slide = hide * (h + 4.0); // 111.0
-        let risen_py = 73.0;
-        let plate = R::new(90.0, risen_py + slide, 520.0, 64.0);
-        let rects = [R::new(100.0, risen_py + slide + 8.0, 48.0, 48.0)];
-        // 尚在滑出半路（plate.y=184 > h=144）时，远程光标触底回弹到 Dock 即将到达的目标区 y=100 仍应算在 Dock 内
-        assert!(over_range(plate, &rects, icon, w, h, hide, true, 350.0, 100.0));
+        let (w, h, icon) = (700.0, 144.0, 48.0);
+        let c = Opts { icon, margin: 7., dock_h: 0., ..Default::default() };
+        let (py, slide) = Dock::slide_at(&c, h, 1.0, 0.96);
+        let plate = R::new(90.0, py, 520.0, 64.0);
+        let rects = [R::new(100.0, py + 8.0, 48.0, 48.0)];
+        // 尚未滑出屏幕时，光标触底回弹到目标区 y=100 仍应保持唤醒，不能点到隐藏的图标。
+        assert!(py > h && over_range(plate, &rects, icon, w, h, slide, true, 350.0, 100.0));
+        assert_eq!(hit_at(&rects, |_| false, py, icon, 6., 120., 100.), None);
         // 移到目标底板上方（屏幕中央）或左右边界外则返回 false，正常收起
-        assert!(!over_range(plate, &rects, icon, w, h, hide, true, 350.0, 50.0));
-        assert!(!over_range(plate, &rects, icon, w, h, hide, true, 10.0, 100.0));
+        assert!(!over_range(plate, &rects, icon, w, h, slide, true, 350.0, 50.0));
+        assert!(!over_range(plate, &rects, icon, w, h, slide, true, 10.0, 100.0));
         // 非唤醒态（正在收起）不享受滑出宽限
-        assert!(!over_range(plate, &rects, icon, w, h, hide, false, 350.0, 100.0));
+        assert!(!over_range(plate, &rects, icon, w, h, slide, false, 350.0, 100.0));
     }
     #[test]
     fn stays_a_while_after_mouse_leaves() {

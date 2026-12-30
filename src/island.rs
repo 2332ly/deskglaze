@@ -164,7 +164,7 @@ pub struct Island {
     slide: bool,
     resources: chrome::Resources,
     tween: Option<motion::Tween>,
-    last: Instant,
+    last: Option<Instant>,
     /// 尺寸变化的速度（弹簧）与是否回弹
     vel: (f32, f32),
     springy: bool,
@@ -173,8 +173,10 @@ pub struct Island {
     /// The plugin prepares the destination immediately. Keep the departing
     /// layout for painting only, never for input or after a provider change.
     requested: Option<(A, bool)>,
-    // Preserve the last presented surface until the new page supplies its real size.
+    // Only an already expanded page waits for its replacement. At open time
+    // animate the shell immediately using the last measured size of this page.
     pending_layout: Option<Instant>,
+    measured: Option<(A, f32)>,
     resizing_page: bool,
     outgoing: Option<std::sync::Arc<plugin::Frame>>,
     line_motion: bool,
@@ -201,7 +203,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -221,13 +223,13 @@ impl Island {
         !self.open && !self.moving() && matches!(hit, Some(Do::Page(_)))
     }
     fn step(&mut self) {
-        let elapsed = self.last.elapsed().as_secs_f32();
-        self.last = Instant::now();
+        let now = Instant::now();
+        let elapsed = self.last.replace(now).map_or_else(glide::first_dt, |t| now.duration_since(t).as_secs_f32());
         if let Some(tween) = &mut self.tween {
             // A late frame should not skip the steepest part of the opening curve.
             let dt = elapsed.min(glide::first_dt().max(0.012) * 1.5);
-            self.cur = tween.advance(self.to, dt * glide::speed());
-            if !self.moving() { self.tween = None; }
+            (self.cur, self.vel) = tween.advance(self.to, dt * glide::speed());
+            if !self.moving() { self.tween = None; self.vel = (0., 0.); }
             return;
         }
         let dt = elapsed.min(0.04);
@@ -759,6 +761,7 @@ impl App {
                 i.acts.clear();
                 i.requested = None;
                 i.pending_layout = None;
+                i.measured = None;
                 i.resizing_page = false;
                 i.go = motion::Fade::new();
                 i.outgoing = None;
@@ -828,7 +831,7 @@ impl App {
                 let was_open = i.requested.is_some_and(|(_, open)| open);
                 i.resizing_page = was_open && i.open && i.cur.1 > LINE_BOX.1;
                 // No stale hit targets while waiting. Never delay native drop feedback.
-                i.pending_layout = (!calm && i.open && i.flash.is_none() && page != A::Drop
+                i.pending_layout = (!calm && was_open && i.open && i.flash.is_none() && page != A::Drop
                     && (i.pending_layout.is_some() || self.plugins.island_frame().is_some())
                     && !matches!(page, A::Plug(_))).then(Instant::now);
                 i.outgoing = if !calm && i.flash.is_none() && i.requested == Some((page, !i.open)) {
@@ -852,7 +855,7 @@ impl App {
                     return;
                 }
                 i.pending_layout = None;
-                i.last = Instant::now();
+                i.last = None;
             }
         }
         let big = match page {
@@ -863,6 +866,16 @@ impl App {
         let motion = Motion::read(self.isle_option("motion"));
         let incoming = self.plugins.island_frame().map(AsRef::as_ref);
         let Some(i) = &mut self.island else { return };
+        // Retain dimensions only. Input, controls and artwork must still come from
+        // the correct provider revision. A late reply retargets the active tween.
+        let big = if !i.open || matches!(page, A::Plug(_) | A::Drop) || i.flash.is_some() {
+            big
+        } else if incoming.is_some() {
+            i.measured = Some((page, big));
+            big
+        } else {
+            i.measured.filter(|(a, _)| *a == page).map_or(big, |(_, h)| h)
+        };
         // A refresh may change the height while the same page stays open.
         if i.open && i.outgoing.is_none() && !i.moving() && i.cur == i.full && i.full.1 > 0. {
             i.resizing_page = true;
@@ -889,11 +902,10 @@ impl App {
             i.tween = transition.map(|spec| {
                 let timing = if i.outgoing.is_none() { spec.resize }
                     else if i.open { spec.open } else { spec.close };
-                i.vel = (0.,0.);
                 if timing.ms == 0. { i.cur = i.to; }
-                motion::Tween::new(i.cur, timing)
+                motion::Tween::new(i.cur, timing, (going && i.last.is_some()).then_some(i.vel))
             }).filter(|_| i.cur != i.to);
-            if i.tween.is_some() { i.last = Instant::now(); }
+            if !i.moving() { i.vel = (0., 0.); }
         }
         // 给回弹留一点余量
         let room = |a: f32, b: f32| a.max(b) + (a - b).abs() * 0.08 + 2.0;
@@ -904,7 +916,7 @@ impl App {
             (i.canvas.0.max(needed.0), i.canvas.1.max(needed.1))
         } else { needed };
         // 正在动的时候只是换了内容：计时接着走，否则这一段时间就凭空丢了，看着像顿了一下
-        if !going { i.last = Instant::now(); }
+        if !going { i.last = None; }
         // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
         if !i.moving() { self.island_draw(); }
         if self.island_gap() != was { self.draw_bar(); }
@@ -969,13 +981,9 @@ impl App {
         if let Some(at) = self.island.as_ref().and_then(|i| i.pending_layout) {
             if at.elapsed().as_millis() < 40 && self.plugins.island_frame().is_none() { return; }
             self.island_update();
-            return;
+            if !self.island.as_ref().is_some_and(Island::moving) { return; }
         }
         if let Some(i) = &mut self.island {
-            // Keep the last composited frame until both endpoints arrive. Never block the UI
-            // thread or let an unresponsive provider hold up the native window.
-            if !i.open && i.outgoing.is_some() && self.plugins.island_frame().is_none()
-                && i.last.elapsed().as_millis() < 40 { return; }
             i.step();
         }
         self.island_draw();
@@ -1422,7 +1430,7 @@ impl App {
 
         if (full && !full_line) || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             i.go = motion::Fade::new();
-            i.resources = Default::default();
+            i.forget_resources();
             if i.surf.shown.get() { i.surf.show(false); }
             return;
         }
@@ -1467,7 +1475,7 @@ impl App {
                 g.fill(q, 1.2, line_color(ink, hot));
             });
             i.go = motion::Fade::new();
-            i.resources = Default::default();
+            i.forget_resources();
             i.hits.clear();
             i.acts.clear();
             let stop = i.eq.take().is_some();
@@ -1584,7 +1592,7 @@ impl App {
         let bounds = r;
         let r = if big {
             let left = if shared { r.x } else { (w - i.full.0) / 2.0 };
-            R::new(left, r.y - (1.0 - show) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
+            R::new(left, r.y - motion::lift(p, split) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
         let words = big && i.open && matches!(act, A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
