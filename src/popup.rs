@@ -48,12 +48,14 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
     if icon != 0 { g.glyph(icon, R::new(x, y, 22.0, 26.0), 14.0, g.fg()); }
     let r = R::new(x + lead, y, w - lead, 26.0);
     let k = (r.w - 26.0) * v.clamp(0.0, 1.0);
-    let t = R::new(r.x, y + 10.5, r.w, 5.0);
-    g.fill(t, 2.5, g.track());
+    let settings = matches!(a, Act::Slide(_) | Act::PlugSlide(_));
+    let radius = if settings { 2.0 } else { 2.5 };
+    let t = R::new(r.x, y + 13.0 - radius, r.w, radius * 2.0);
+    g.fill(t, radius, g.track());
     // 在最左边时不露出一截
-    if k > 0.5 { g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent); }
-    if matches!(a, Act::Slide(_) | Act::PlugSlide(_)) {
-        g.knob(R::new(r.x + k + 4.0, y + 4.0, 18.0, 18.0));
+    if k > 0.5 { g.fill(R { w: k + 13.0, ..t }, radius, g.accent); }
+    if settings {
+        g.knob(R::new(r.x + k + 5.0, y + 5.0, 16.0, 16.0));
     } else {
         g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
     }

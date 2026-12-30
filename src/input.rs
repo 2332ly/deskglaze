@@ -224,8 +224,8 @@ impl Cursor {
     }
 
     /// 反馈框保留空行和尾随空格，按视觉行处理上下移动与点击。
-    pub fn multiline(&self, g: &Gfx, text: &str, lines: &[(usize, &str)], r: R, step: f32, active: bool) {
-        let width = |s: &str| g.width(s, 13.0, false);
+    pub fn multiline(&self, g: &Gfx, text: &str, lines: &[(usize, &str)], r: R, (size, step): (f32, f32), active: bool) {
+        let width = |s: &str| g.width(s, size, false);
         let len = text.chars().count();
         let count = (r.h / step).round() as usize;
         let mut pos = if active { self.pos(len) } else { len };
@@ -274,7 +274,7 @@ impl Cursor {
                 let w = right - left + if newline { 5.0 } else { 0.0 };
                 if w > 0.0 { g.fill(R::new(r.x + left, r.y + n as f32 * step, w, step), 2.0, rgba(0x0A84FF, 0.30)); }
             }
-            g.text(line, R::new(r.x, r.y + n as f32 * step, r.w + 4.0, step), 13.0, false, Al::L, g.fg());
+            g.text(line, R::new(r.x, r.y + n as f32 * step, r.w + 4.0, step), size, false, Al::L, g.fg());
         }
         if active {
             g.fill(R::new(r.x + column(i, pos) + 1.0, r.y + (i - first) as f32 * step + 1.5, 1.5, 16.0), 0.0, g.accent);
@@ -372,7 +372,7 @@ mod tests {
         let lines = lines(s, 100.0, |t| g.width(t, 13.0, false));
         let go = |motion, extend| {
             c.move_to(motion, extend);
-            c.multiline(&g, s, &lines, R::new(10.0, 20.0, 100.0, 95.0), 19.0, true);
+            c.multiline(&g, s, &lines, R::new(10.0, 20.0, 100.0, 95.0), (13.0, 19.0), true);
         };
         go(Motion::Click(10.0, 62.0), false);
         go(Motion::Click(120.0, 22.0), true);
@@ -404,7 +404,7 @@ mod tests {
         let area = R::new(10.0, 20.0, 100.0, 95.0);
         for motion in [Motion::Click(10.0, 65.0), Motion::Key(VK_UP), Motion::Key(VK_RIGHT)] {
             c.motion.set(Some(motion));
-            c.multiline(&g, &s, &lines(&s, area.w, |t| g.width(t, 13.0, false)), area, 19.0, true);
+            c.multiline(&g, &s, &lines(&s, area.w, |t| g.width(t, 12.5, false)), area, (12.5, 19.0), true);
         }
         c.edit(&mut s, Edit::Insert("!"), 100);
         assert_eq!(s, "one\n汉!字\nabc");
