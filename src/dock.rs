@@ -471,9 +471,10 @@ impl Dock {
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
-        let go = |v, to, t| if self.go.still.get() { to } else { crate::glide::approach(v, to, dt, t) };
-        self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
-        self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
+        let (amp, hide) = (self.amp_to(c), self.hide_to(c));
+        let still = self.go.still.get();
+        self.amp = if still { amp } else { amplify(self.amp, amp, dt, c.speed) };
+        self.hide = if !c.slide_fx || still { hide } else { crate::glide::auto_hide(self.hide, hide, dt, c.speed) };
         self.bounce.retain(|_, b| b.active(c, self.last));
         self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
         self.dirty = true;
@@ -565,6 +566,11 @@ pub fn presses(w: RECT, d: RECT, zoomed: impl Fn() -> bool, here: impl Fn() -> b
     meets(w, d) && if zoomed() { here() } else { meets(seen(), d) }
 }
 
+/// 只缓动放大幅度，横向中心始终跟着鼠标。移开时图标略慢地落回去。
+fn amplify(v: f32, to: f32, dt: f32, speed: f32) -> f32 {
+    crate::glide::approach(v, to, dt, (if to == 1.0 { 0.030 } else { 0.045 }) / speed)
+}
+
 fn bell_int(t: f32, range: f32) -> f32 {
     let t = t.clamp(-range, range);
     0.5 * t + range / (2.0 * std::f32::consts::PI) * (std::f32::consts::PI * t / range).sin()
@@ -576,14 +582,17 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
     let gain = amp * (mag - 1.0);
     if gain == 0.0 || range <= 0.0 || sizes.is_empty() { return (vec![1.0; sizes.len()], 0.0); }
     let mut x = 0.0;
+    let first = bell_int(-mx, range);
+    let mut prev = first;
     let mut out = Vec::with_capacity(sizes.len());
     for &s in sizes {
-        let k = if s > 0.0 { 1.0 + gain * (bell_int(x + s - mx, range) - bell_int(x - mx, range)) / s } else { 1.0 };
-        out.push(k);
         x += s;
+        let end = bell_int(x - mx, range);
+        out.push(if s > 0.0 { 1.0 + gain * (end - prev) / s } else { 1.0 });
+        prev = end;
     }
     // 鼠标下基准点映射后的位置；位于 [range, base - range] 内时 off 恒为 -gain * range / 2
-    let off = -gain * (bell_int(0.0, range) - bell_int(-mx, range));
+    let off = gain * first;
     (out, off)
 }
 
@@ -1257,9 +1266,11 @@ impl App {
             }
         }
         let now = self.dock.at(p.0, p.1);
-        let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
         let cur_key = now.map(|i| self.dock.items[i].key.as_str());
-        let unmuted = should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), cur_key, cur_pt, true);
+        let unmuted = self.dock.hover_mute.as_ref().is_some_and(|(key, pt)| {
+            let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
+            should_clear_mute(Some((key.as_str(), *pt)), cur_key, cur_pt, true)
+        });
         if unmuted { self.dock.hover_mute = None; }
         let has_win = now.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty());
         let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
@@ -2090,6 +2101,22 @@ mod tests {
             assert_eq!((q.x - p.x, q.y - p.y), (3.0, 5.0));
         }
         assert!(tag_of("甲") == tag_of("甲") && tag_of("甲") != tag_of("乙"));
+    }
+    #[test]
+    fn magnification_tracks_across_refresh_rates() {
+        for hz in [60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            // 第一帧只按一个短步起动，不能把之前闲置的时间也算进去。
+            let mut x = amplify(0.0, 1.0, 1.0, 1.0);
+            assert!(x > 0.0 && x < 0.25);
+            for _ in 0..(hz / 12) { x = amplify(x, 1.0, dt, 1.0); }
+            assert!(x > 0.9 && x < 1.0);
+            let back = amplify(x, 0.0, dt, 1.0);
+            assert!(back > 0.0 && back < x && amplify(back, 1.0, dt, 1.0) > back);
+            assert!(amplify(back, 1.0, dt, 0.5) < amplify(back, 1.0, dt, 2.0));
+            for _ in 0..(hz / 3) { x = amplify(x, 0.0, dt, 1.0); }
+            assert_eq!(x, 0.0);
+        }
     }
     #[test]
     fn magnify_keeps_point_under_mouse() {

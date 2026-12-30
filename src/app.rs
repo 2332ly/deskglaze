@@ -4,7 +4,7 @@ use crate::config::{log, Config, Pin};
 use crate::dock::Dock;
 use crate::fx;
 use crate::gfx::*;
-use crate::launcher::{Cache, Item, Used};
+use crate::launcher::{Cache, Item, Usage};
 use crate::popup::*;
 use crate::taskbar::AppBar;
 use crate::tasks::{self, Tasks, Win};
@@ -168,6 +168,23 @@ fn card_look(k: &str) -> Option<(u32, bool)> {
 pub const TIP: &str = "tip:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
+/// 仅让刚画过的应用及当前可见项占用显存。滚回去时从内存里的 Cache 或 FRESH 上传。
+#[derive(Default)]
+struct AppFrames(HashMap<String, bool>);
+impl AppFrames {
+    fn begin(&mut self, mut release: impl FnMut(&str)) {
+        self.0.retain(|k, visible| {
+            let keep = std::mem::take(visible);
+            if !keep { release(k); }
+            keep
+        });
+    }
+    fn touch(&mut self, key: &str) {
+        if let Some(v) = self.0.get_mut(key) { *v = true; }
+        else { self.0.insert(key.into(), true); }
+    }
+}
+
 pub struct Icons {
     ctl: HWND,
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
@@ -191,6 +208,7 @@ pub struct Icons {
     stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
     apps_tile: std::cell::Cell<bool>,
+    app_frames: RefCell<AppFrames>,
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
@@ -220,7 +238,7 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
+        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default(), app_frames: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -331,23 +349,33 @@ impl Icons {
         }
         if self.warming.get() { unsafe { let _ = KillTimer(Some(self.ctl), T_WARM); } }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
+        self.app_frames.take();
         self.asked.borrow_mut().clear();
         self.none.borrow_mut().retain(|k| k.starts_with(TIP));
         self.warming.set(false);
     }
-    /// 应用面板的图标：内存 → 磁盘缓存 → 向子进程要
+    pub fn apps_frame(&self) {
+        let mut map = self.map.borrow_mut();
+        self.app_frames.borrow_mut().begin(|k| { map.remove(k); });
+    }
+    /// 应用面板的图标：已经上传的位图、内存中的像素、向子进程要。
     pub fn app(&self, g: &Gfx, target: &str) -> AppIcon {
         let k = format!("{APP}{target}");
+        self.app_frames.borrow_mut().touch(&k);
         if let Some(Some(b)) = self.map.borrow().get(&k) { return AppIcon::Ready(b.clone()); }
         if self.none.borrow().contains(target) { return AppIcon::Missing; }
-        if let Some((n, px)) = self.cache.borrow().as_ref().and_then(|c| c.get(target)) {
-            if let Some(b) = g.bitmap(n, &crate::tile::tone(px)) { self.map.borrow_mut().insert(k, Some(b.clone())); return AppIcon::Ready(b); }
+        let cache = self.cache.borrow();
+        let pixels = cache.as_ref().and_then(|c| c.get(target));
+        // 过旧的缓存已由子进程更新。滚回时优先用新像素，避免图标变回旧版。
+        if pixels.is_none() || cache.as_ref().is_some_and(|c| c.old) {
+            if let Some((_, p)) = FRESH.lock().unwrap().iter().find(|f| f.0 == target) {
+                let Some(b) = p.as_ref().and_then(|(n, px)| g.bitmap(*n, &crate::tile::tone(px))) else { self.none.borrow_mut().insert(target.into()); return AppIcon::Missing };
+                self.map.borrow_mut().insert(k, Some(b.clone()));
+                return AppIcon::Ready(b);
+            }
         }
-        // 已经到货、但到的时候这一格还没显示过：从暂存里取
-        if let Some((_, p)) = FRESH.lock().unwrap().iter().find(|f| f.0 == target) {
-            let Some(b) = p.as_ref().and_then(|(n, px)| g.bitmap(*n, &crate::tile::tone(px))) else { self.none.borrow_mut().insert(target.into()); return AppIcon::Missing };
-            self.map.borrow_mut().insert(k, Some(b.clone()));
-            return AppIcon::Ready(b);
+        if let Some((n, px)) = pixels {
+            if let Some(b) = g.bitmap(n, &crate::tile::tone(px)) { self.map.borrow_mut().insert(k, Some(b.clone())); return AppIcon::Ready(b); }
         }
         self.map.borrow_mut().entry(k).or_insert(None);
         self.ask(target);
@@ -472,11 +500,11 @@ impl Icons {
         };
         Some((take("wall", &w.mini)?, take("fog", &w.fog)?))
     }
-    pub fn clear(&self) { self.map.borrow_mut().clear(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
+    pub fn clear(&self) { self.map.borrow_mut().clear(); self.app_frames.take(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
     fn spare_drop(&self) { self.spare.borrow_mut().take(); unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); } }
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
-    /// 应用面板的图标由 apps_close 释放
+    /// 应用面板的图标由 apps_frame 与 apps_close 释放
     pub fn retain(&self, f: impl Fn(&str) -> bool) {
         let mut map = self.map.borrow_mut();
         map.retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k));
@@ -629,8 +657,8 @@ pub struct App {
     eat: bool,
     /// 分组里的文件，以及算出它们时的分组
     pub extra: RefCell<(Vec<crate::config::Group>, Vec<crate::launcher::Item>)>,
-    /// 应用使用统计，打开应用面板时更新
-    pub used: Used,
+    /// 应用使用统计，后台读取，打开面板直接使用最近一次结果
+    pub used: Usage,
     /// 搜索框光标的位置
     pub caret: std::cell::Cell<(f32, f32)>,
     /// 刚画的这一帧里有图片在加载或淡入
@@ -1033,6 +1061,7 @@ impl App {
         a.timer(T_TIPS, 250);
         a.timer(T_TRIM, 8000);
         a.timer(T_RESERVE, 1200);
+        a.used.refresh(ctl);
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
@@ -3058,7 +3087,21 @@ impl App {
                 if self.toast.is_some() { self.draw_toast(); }
                 if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher, .. })) { a.pop_soon(); }); }
             }
-            NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.pop_soon(); }); self.icons.apps_fill(); }
+            NOTE_USAGE => {
+                // 首次预读还没赶上面板时补画一次。后续刷新留到下次打开，避免改动鼠标下的排序。
+                if self.used.first_ready() {
+                    self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.pop_soon(); });
+                }
+            }
+            NOTE_APPS => {
+                self.on_pop(|a| {
+                    let Some(p) = a.pop.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) else { return };
+                    // 系统固定的快捷方式也会发来更新，并不包含在 APPS 里。
+                    if a.cfg.start_pins == 1 { p.apps_catalog = None; }
+                    a.pop_soon();
+                });
+                self.icons.apps_fill();
+            }
             NOTE_AWAY => self.each(|a| {
                 if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
             }),
@@ -3286,6 +3329,22 @@ mod tests {
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn app_icon_frames_bound_long_scroll_and_keep_dragged_items() {
+        let mut frames = super::AppFrames::default();
+        for row in (0..200).chain((0..200).rev()) {
+            frames.begin(|k| assert_ne!(k, "app:drag"));
+            frames.touch("app:drag");
+            for i in row..row + 20 { frames.touch(&format!("app:{i}")); }
+            assert!(frames.0.len() <= 22);
+            assert!(frames.0["app:drag"]);
+        }
+        frames.begin(|_| {});
+        assert_eq!(frames.0.len(), 21);
+        frames.begin(|_| {});
+        assert!(frames.0.is_empty());
+    }
 
     #[test]
     fn pictures_within_budget() {

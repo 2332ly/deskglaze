@@ -4,39 +4,68 @@ use super::{
     R,
 };
 
+type Size = (f32, f32);
+
 pub(super) struct Tween {
-    from: (f32, f32),
+    from: Size,
+    velocity: Option<Size>,
     timing: Timing,
     elapsed: f32,
 }
 
 impl Tween {
-    pub fn new(from: (f32, f32), timing: Timing) -> Self {
+    pub fn new(from: Size, timing: Timing, velocity: Option<Size>) -> Self {
         Self {
             from,
+            velocity,
             timing,
             elapsed: 0.,
         }
     }
-    pub fn advance(&mut self, to: (f32, f32), dt: f32) -> (f32, f32) {
+    /// Return size and logical pixels per second on the animation clock.
+    pub fn advance(&mut self, to: Size, dt: f32) -> (Size, Size) {
         self.elapsed += dt * 1000.;
         if self.elapsed >= self.timing.ms {
-            return to;
+            return (to, (0., 0.));
         }
         let t = self.elapsed / self.timing.ms;
-        let k = sample(self.timing.curve, t);
-        let f = |x: f32, y: f32| (x + (y - x) * k).max(0.);
-        (f(self.from.0, to.0), f(self.from.1, to.1))
+        let (k, slope) = sample(self.timing.curve, t);
+        let initial = sample(self.timing.curve, 0.).1;
+        let axis = |x: f32, y: f32, v: Option<f32>| {
+            let span = y - x;
+            let rate = span / self.timing.ms;
+            let (mut pos, mut speed) = (x + span * k, rate * slope);
+            if let Some(v) = v {
+                // Match the old tangent, then merge into the provider's curve with
+                // zero residual displacement and velocity. The correction peaks at
+                // 4/27 of dv * duration. Bound it to the breathing room of the canvas.
+                let dv = v / 1000. - rate * initial;
+                let limit = (2. + span.abs() * 0.08) * 6.75 / dv.abs().max(0.001);
+                let duration = (self.timing.ms * 0.3).min(38.).min(limit);
+                let u = (1. - self.elapsed / duration).max(0.);
+                pos += dv * self.elapsed * u * u;
+                speed += dv * u * (3. * u - 2.);
+            }
+            (pos.max(0.), speed * 1000.)
+        };
+        let (w, vx) = axis(self.from.0, to.0, self.velocity.map(|v| v.0));
+        let (h, vy) = axis(self.from.1, to.1, self.velocity.map(|v| v.1));
+        ((w, h), (vx, vy))
     }
 }
 
-fn sample(curve: Curve, t: f32) -> f32 {
+/// Position and derivative with respect to normalized time.
+fn sample(curve: Curve, t: f32) -> (f32, f32) {
     let u = 1. - t;
     match curve {
-        Curve::Linear => t,
-        Curve::Smooth => smooth(t),
-        Curve::Out => 1. - u.powi(3),
-        Curve::Spring => 1. + u * u * (0.9 - 1.9 * u),
+        Curve::Linear => (t, 1.),
+        Curve::Smooth => (smooth(t), 6. * t * u),
+        Curve::Out => (1. - u.powi(3), 3. * u * u),
+        // Start at unit speed, accelerate, then settle with a small overshoot.
+        Curve::Spring => {
+            let q = 1. + t * (2. - 7. * t);
+            (1. - u.powi(3) * q, u * u * (3. * q - u * (2. - 14. * t)))
+        }
     }
 }
 
@@ -64,7 +93,7 @@ impl<T: PartialEq> Fade<T> {
             self.start = None;
             return 1.;
         }
-        0.35 + 0.65 * sample(timing.curve, elapsed / timing.ms).clamp(0., 1.)
+        0.35 + 0.65 * sample(timing.curve, elapsed / timing.ms).0.clamp(0., 1.)
     }
 }
 
@@ -160,14 +189,52 @@ mod tests {
     #[test]
     fn bounded_curves_retarget_and_finish() {
         for curve in [Curve::Linear, Curve::Smooth, Curve::Out, Curve::Spring] {
-            let mut t = Tween::new((64., 32.), Timing { ms: 240., curve });
-            let mid = t.advance((500., 160.), 0.06);
+            let mut t = Tween::new((64., 32.), Timing { ms: 240., curve }, None);
+            let (mid, velocity) = t.advance((500., 160.), 0.06);
             assert!(mid.0 > 64. && mid.0 < 500.);
-            let mut reverse = Tween::new(mid, Timing { ms: 150., curve });
-            assert!((reverse.advance((64., 32.), 0.).0 - mid.0).abs() < 0.001);
-            assert_eq!(reverse.advance((64., 32.), 0.2), (64., 32.));
-            assert_eq!(t.advance((500., 160.), 0.2), (500., 160.));
+            let mut reverse = Tween::new(mid, Timing { ms: 150., curve }, Some(velocity));
+            let (at, v) = reverse.advance((64., 32.), 0.);
+            assert_eq!(at, mid);
+            assert!((v.0 - velocity.0).abs() < 0.01 && (v.1 - velocity.1).abs() < 0.01);
+            let (returning, _) = reverse.advance((64., 32.), 0.04);
+            assert!(returning.0 < mid.0);
+            assert_eq!(reverse.advance((64., 32.), 0.2), ((64., 32.), (0., 0.)));
+            assert_eq!(t.advance((500., 160.), 0.2), ((500., 160.), (0., 0.)));
         }
+    }
+
+    #[test]
+    fn shell_moves_on_the_first_frame_with_bounded_overshoot() {
+        for hz in [60., 120., 144., 240.] {
+            let timing = Timing {
+                ms: 270.,
+                curve: Curve::Spring,
+            };
+            let mut t = Tween::new((80., 6.), timing, None);
+            let (mut at, _) = t.advance((520., 240.), 1. / hz);
+            assert!(
+                (8.0..32.0).contains(&at.1),
+                "hz {hz}, first height {}",
+                at.1
+            );
+            let mut peak = at.1;
+            for _ in 0..(hz as u32) {
+                at = t.advance((520., 240.), 1. / hz).0;
+                peak = peak.max(at.1);
+            }
+            assert!((240.0..250.0).contains(&peak));
+            assert_eq!(at, (520., 240.));
+        }
+    }
+
+    #[test]
+    fn instant_provider_response_can_cancel_a_moving_shell() {
+        let timing = Timing {
+            ms: 0.,
+            curve: Curve::Spring,
+        };
+        let mut t = Tween::new((120., 40.), timing, Some((-300., 125.)));
+        assert_eq!(t.advance((80., 6.), 0.), ((80., 6.), (0., 0.)));
     }
     #[test]
     fn two_independent_visuals_reverse_without_hit_regions() {

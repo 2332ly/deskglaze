@@ -163,10 +163,11 @@ pub fn genie(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
 }
 /// 沿流动的方向切得密
 fn mesh(s: Spot) -> (usize, usize) { if matches!(s.side, 0 | 3) { (3, 100) } else { (100, 3) } }
-/// 先是两侧向图标弯曲、底边伸向图标，然后整个画面沿着弯曲的通道滑进去
+/// 弯曲起步后很快带动整张画面，避免远端长时间停在窗口原处。
 fn flow(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
     let bend = smooth(t / 0.5);
-    let k = ((t - 0.2) / 0.8).clamp(0.0, 1.0);
+    const LEAD: f32 = 0.075;
+    let k = ((t - LEAD) / (1.0 - LEAD)).clamp(0.0, 1.0);
     let slide = k * k * (2.0 - k);
     // 图标不在窗口下方时，仍留一段通道
     let end = s.y.max(w.t + 40.0);
@@ -3021,7 +3022,16 @@ const LINGER: Duration = Duration::from_millis(50);
 const LINGER_MAX: Duration = Duration::from_millis(180);
 
 /// 一次动画要多少毫秒
-fn span(back: bool) -> f32 { (if back { 400.0 } else { 430.0 }) * 100.0 / SPEED.load(Ordering::Relaxed).clamp(50, 200) as f32 }
+fn span(back: bool) -> f32 { (if back { 315.0 } else { 350.0 }) / crate::glide::speed() }
+
+// 收起、展开共用同一形变坐标。换向时反解进度，并在一小段时间内消掉速度差。
+fn exponent(back: bool) -> f32 { if back { 1.45 } else { 1.08 } }
+fn progress(back: bool, k: f32) -> (f32, f32) {
+    let x = (if back { 1.0 - k } else { k }).clamp(0.0, 1.0);
+    let n = exponent(back);
+    (x.powf(n), n * x.powf(n - 1.0) * if back { -1.0 } else { 1.0 })
+}
+struct Turn { at: f32, len: f32, slope: f32 }
 
 /// 展开途中真窗口一直藏着：这些守卫跟着画面走，画面怎么结束（播完、出错、退出）真窗口都会恢复
 struct Hold { fade: Option<Fade>, shield: ShieldGuard, _quiet: Quiet }
@@ -3035,6 +3045,7 @@ struct Flight {
     /// 时间进度，0 到 1
     k: f32,
     ms: f32,
+    turn: Option<Turn>,
     last: Option<Instant>,
     hold: Option<Hold>,
     shielded: bool, faded: bool, marked: bool,
@@ -3060,10 +3071,39 @@ impl Drop for Flight {
 struct Wait { since: Instant, seen: Option<Instant>, tried: Option<Instant>, kind: &'static str, /** 我们还原它之前谁在前台 */ was: Option<HWND>, /** 什么时候请求的 */ asked: u32 }
 impl Flight {
     fn new(h: HWND, cap: Cap, b: Box4, s: Spot, rad: f32, back: bool) -> Flight {
-        Flight { h, cap, b, s, rad, back, k: 0.0, ms: span(back), last: None, hold: None, shielded: false, faded: false, marked: false, tail: None, iconic: false, pause: false, dead: false, wait: None, stand: None }
+        Flight { h, cap, b, s, rad, back, k: 0.0, ms: span(back), turn: None, last: None, hold: None, shielded: false, faded: false, marked: false, tail: None, iconic: false, pause: false, dead: false, wait: None, stand: None }
     }
-    /// 变形进度：0 是原样，1 是完全收进图标。收起由慢到快，展开由快到慢
-    fn t(&self) -> f32 { if self.back { (1.0 - self.k).max(0.0).powf(1.6) } else { self.k.clamp(0.0, 1.0).powf(1.25) } }
+    /// 变形进度（0 是原样，1 是完全收进图标）和每毫秒的变化量。
+    fn pose(&self) -> (f32, f32) {
+        let (mut t, mut slope) = progress(self.back, self.k);
+        if let Some(r) = &self.turn {
+            let dt = self.k - r.at;
+            let u = (1.0 - dt / r.len).max(0.0);
+            t += r.slope * dt * u * u;
+            slope += r.slope * u * (3.0 * u - 2.0);
+        }
+        (t.clamp(0.0, 1.0), slope / self.ms)
+    }
+    fn reverse(&mut self, back: bool, (t, speed): (f32, f32)) {
+        let x = t.powf(1.0 / exponent(back));
+        self.k = if back { 1.0 - x } else { x };
+        self.back = back;
+        self.ms = span(back);
+        self.last = None;
+        let slope = speed * self.ms - progress(back, self.k).1;
+        // 修正项最大为 4/27 × slope × len。靠近端点时缩短过渡，防止冲出画布。
+        let room = (if slope > 0.0 { 1.0 - t } else { t }).min(0.025);
+        let len = (1.0 - self.k).min(0.12).min(6.75 * room / slope.abs().max(0.001));
+        self.turn = (len > 0.0).then_some(Turn { at: self.k, len, slope });
+    }
+    fn advance(&mut self, now: Instant, haste: f32) {
+        // 收起已有静止帧，展开从全透明开始，首帧直接走一小步。限制交换链首次
+        // 提交和偶发调度停顿带来的时间跳跃，不把等待取景的时间算进运动。
+        let period = crate::glide::first_dt();
+        let dt = self.last.replace(now).map_or(period.min(0.008), |l|
+            now.saturating_duration_since(l).as_secs_f32().min(period.max(0.012) * 1.5));
+        self.k = (self.k + dt * 1000.0 / self.ms * haste).min(1.0);
+    }
     /// 推进到现在
     /// alone：只有它一个在飞。应用正忙时问一声要等上十几毫秒，会让别的画面掉帧，所以有伴时不问、按最长的时间盖
     fn step(&mut self, g: &Gpu, now: Instant, haste: f32, alone: bool) {
@@ -3081,9 +3121,7 @@ impl Flight {
             if el >= LINGER_MAX || el >= LINGER && *n >= 3 && alone && awake(self.h, 1) { self.dead = true; }
             return;
         }
-        let dt = self.last.map_or(0.0, |l| now.saturating_duration_since(l).as_secs_f32());
-        self.last = Some(now);
-        self.k = (self.k + dt * 1000.0 / self.ms * haste).min(1.0);
+        self.advance(now, haste);
         if !self.back {
             // 收到一半它又露面了，而且不是我们藏着等还原的：真窗口已经在屏幕上，马上让开
             if self.iconic && !unsafe { IsIconic(self.h) }.as_bool() && !is_faded(self.h) { self.dead = true; }
@@ -3107,7 +3145,7 @@ impl Flight {
         }
     }
     fn lay(&self, g: &Gpu) -> Result<()> {
-        let t = self.t();
+        let t = self.pose().0;
         g.lay(&self.cap, mesh(self.s), 2.0, self.rad, 0.0, ((1.0 - t) / 0.08).min(1.0), |u, v| genie(self.b, self.s, t, u, v))
     }
 }
@@ -3308,17 +3346,18 @@ impl Fx {
             }
         }
         if self.warm.as_ref().is_some_and(|w| w.at.elapsed() > WARM || !there(w.h)) { self.warm = None; }
-        if let (Some(w), Some(g)) = (&mut self.warm, &self.gpu) { let _ = w.cap.poll(g); }
         if !self.shots.is_empty() {
             let v = std::mem::take(&mut self.shots);
             if let Some(g) = &self.gpu {
                 // 画布已隐藏，先让出大交换链再分配读回缓冲。设备、捕获会话和预取帧仍可复用。
-                if g.studio.is_some() && self.warm.is_none() { g.slim(); }
+                if g.studio.is_some() { g.slim(); }
                 for (h, cap) in v { g.save_shot(h, &cap); }
                 unsafe { g.ctx.Flush(); }
                 crate::gfx::relax(&g.dev);
             }
         }
+        // 读回和缩略图纹理释放后再预取下一扇窗口。预取只使用取景池，无需全尺寸交换链。
+        if let (Some(w), Some(g)) = (&mut self.warm, &self.gpu) { let _ = w.cap.poll(g); }
         if std::mem::take(&mut self.rest) { self.reset(); }
     }
 
@@ -3380,9 +3419,12 @@ impl Fx {
             if let Some(j) = self.flights.iter().position(|x| !x.back && x.h == h && !x.dead && x.wait.is_none()) {
                 self.flights[j].dead = true;
                 self.flights[j].iconic = false;
-                let t = self.flights[j].t();
+                let pose = self.flights[j].pose();
                 if let Some((host, _)) = self.flights[j].stand.take() { leave_host(host); }
-                self.flights[i].k = 1.0 - t.clamp(0.0, 1.0).powf(1.0 / 1.6);
+                // Dock 可能刚探出来，旧图标坐标与新命令不同。还原的终点与图标
+                // 无关，直接沿用收起时的通道，避免反向第一帧横跳。
+                self.flights[i].s = self.flights[j].s;
+                self.flights[i].reverse(true, pose);
             }
         }
     }
@@ -3446,14 +3488,19 @@ impl Fx {
                     } else if !tasks::has_shot(h.0 as isize) {
                         let mut cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
                         cap.live = None;
-                        self.shots.push((h, cap));
+                        self.queue_shot(h, cap);
                     }
                 }
             } else if iconic && tasks::shots_enabled() && unsafe { IsIconic(h) }.as_bool() {
                 let cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
-                self.shots.push((h, cap));
+                self.queue_shot(h, cap);
             }
         }
+    }
+    /// 多扇窗口连着操作时，同一窗口只保留最新的一张待缩图纹理。
+    fn queue_shot(&mut self, h: HWND, cap: Cap) {
+        self.shots.retain(|(old, _)| *old != h);
+        self.shots.push((h, cap));
     }
     fn launch(&mut self, mut f: Flight) -> Result<()> {
         // 往图标里收的画面已经定格，停掉实时捕获，把显卡让给动画
@@ -3506,6 +3553,10 @@ impl Fx {
     }
 
     fn play(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
+        // 只有同一窗口的收起操作能复用预取帧。其他操作先把取景窗口让出来，
+        // 避免在悬停预取的首帧后面排队（Studio::take 最多会让出 150 毫秒）。
+        if !matches!(c, Cmd::Min(..) | Cmd::Close(..) | Cmd::Press(..) | Cmd::TrayHide(..))
+            || self.warm.as_ref().is_some_and(|w| w.h.0 as isize != c.win()) { self.warm = None; }
         // 单缓冲帧池在前一张帧归还前不会出新帧。并行动画及快速反向先保留原图。
         if let Some(g) = &self.gpu {
             for f in &mut self.flights { f.cap.unpin(g)?; }
@@ -3729,12 +3780,13 @@ impl Fx {
         let minimized = unsafe { IsIconic(h) }.as_bool();
         if !minimized { claim(None); }
         let Some(f) = self.flights.iter_mut().find(|f| f.h == h && f.pause) else { return Ok(()) };
-        let t = f.t();
+        let pose = f.pose();
         // 真窗口已经看不见了，这时恢复它的透明度不会露出来
         f.hold = None;
         // 画面还没到手就又收起了：屏幕上什么都没有，不必再等
         if f.wait.is_some() { f.dead = true; return Ok(()); }
-        (f.back, f.k, f.ms, f.pause, f.last, f.iconic) = (false, t.powf(1.0 / 1.25), span(false), false, None, minimized);
+        f.reverse(false, pose);
+        (f.pause, f.iconic) = (false, minimized);
         f.s = if minimized { peek(h.0 as isize); s } else { s.sunk() };
         Ok(())
     }
@@ -3951,6 +4003,41 @@ mod tests {
         }
     }
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
+    #[test]
+    fn genie_first_frame_moves_and_a_slow_handoff_is_bounded() {
+        let now = Instant::now();
+        for back in [false, true] {
+            let mut f = Flight::new(HWND::default(), Cap::blank(HWND::default()), W, S, 0., back);
+            f.advance(now, 1.);
+            assert!(f.k > 0. && f.k <= 8.01 / f.ms);
+            assert!(f.pose().0 > 0. && f.pose().0 < 1.);
+            let prev = f.k;
+            f.advance(now + Duration::from_millis(170), 1.);
+            assert!(f.k > prev && f.k - prev <= 25.01 / f.ms);
+        }
+        // 顶边在前 15% 时间内就应开始下移。
+        let (t, _) = progress(false, 0.15);
+        assert!(genie(W, S, t, 0.5, 0.).1 > W.t + 1.);
+    }
+    #[test]
+    fn genie_reverses_at_the_present_shape_and_velocity() {
+        for back in [false, true] {
+            for k in [0.01, 0.2, 0.5, 0.92, 0.99] {
+                let mut f = Flight::new(HWND::default(), Cap::blank(HWND::default()), W, S, 0., back);
+                f.k = k;
+                for _ in 0..3 {
+                    let before = f.pose();
+                    f.reverse(!f.back, before);
+                    let after = f.pose();
+                    assert!((after.0 - before.0).abs() < 0.00001);
+                    assert!((after.1 - before.1).abs() < 0.00001);
+                    f.k += (1. - f.k).min(0.01) * 0.5;
+                }
+                f.k = 1.;
+                assert_eq!(f.pose().0, if f.back { 0. } else { 1. });
+            }
+        }
+    }
     #[test]
     fn genie_top_edge() {
         let s = Spot { side: 3, y: 50.0, off: 50.0, ..S };
@@ -4171,6 +4258,18 @@ mod tests {
         assert!(idle_limit(true) > LINGER);
         assert!(idle_limit(true) < idle_limit(false));
         assert_eq!(idle_limit(false), Duration::from_secs(12));
+    }
+    #[test]
+    fn pending_previews_keep_only_latest_capture_per_window() {
+        let mut fx = Fx::new(channel().1);
+        for (win, revision) in [(1, 1), (2, 1), (1, 2)] {
+            let mut cap = Cap::blank(hw(win));
+            cap.fresh = revision;
+            fx.queue_shot(hw(win), cap);
+        }
+        assert_eq!(fx.shots.len(), 2);
+        assert_eq!(fx.shots[0].0, hw(2));
+        assert_eq!((fx.shots[1].0, fx.shots[1].1.fresh), (hw(1), 2));
     }
     #[test]
     fn sifts_repeats() {

@@ -22,6 +22,10 @@ pub struct Glide {
     turn: Cell<Option<Instant>>,
     /// 滚动的目的地
     pub wheel: Cell<Option<f32>>,
+    /// 细分滚轮事件只合并到下一帧，避免触控板已有的惯性又被平滑一次。
+    precise: Cell<bool>,
+    /// 只能整行或整月翻动的面板积攒不足一格的输入。
+    remainder: Cell<i32>,
     beat: Cell<Option<Instant>>,
     /// 面板外框和行的高度共用同一个时钟。
     resize: Cell<Option<Instant>>,
@@ -54,6 +58,11 @@ pub fn approach(v: f32, to: f32, elapsed: f32, tau: f32) -> f32 {
     let dt = if v == 0.0 || v == 1.0 { first_dt().min(0.008) } else { elapsed.min(0.034) };
     let n = v + (to - v) * (1.0 - (-dt / tau).exp());
     if (n - to).abs() < 0.004 { to } else { n }
+}
+
+/// 顶栏和 Dock 同速进出，唤出比收起更快。等待收起时间仍由各自的感应逻辑决定。
+pub fn auto_hide(v: f32, to: f32, dt: f32, speed: f32) -> f32 {
+    approach(v, to, dt, (if to == 0.0 { 0.050 } else { 0.060 }) / speed)
 }
 
 pub fn speed() -> f32 { crate::fx::SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32 / 100.0 }
@@ -170,26 +179,56 @@ impl Glide {
     }
     pub fn cancel_wheel(&self) {
         self.wheel.set(None);
+        self.precise.set(false);
         self.beat.set(None);
         self.rolled.set(None);
     }
+    pub fn wheel_notches(&self, delta: i32) -> i32 {
+        let prev = self.remainder.get();
+        let total = if delta.signum() == prev.signum() { prev.saturating_add(delta) } else { delta };
+        self.remainder.set(total % 120);
+        total / 120
+    }
     /// 从 now 出发，平滑滚到 to
-    pub fn wheel_to(&self, now: f32, to: f32) { self.rolled.set(Some(now)); self.wheel.set(Some(to)); }
+    pub fn wheel_to(&self, now: f32, to: f32) {
+        if self.wheel.get().is_some_and(|old| (old - now) * (to - now) <= 0.0) { self.beat.set(None); }
+        self.precise.set(false);
+        self.rolled.set(Some(now));
+        self.wheel.set(Some(to));
+    }
+    /// 整格同向连滚时累加，反向则从眼前的位置走。细分事件在同一帧内按有符号增量相加。
+    pub fn wheel_input(&self, now: f32, max: f32, delta: i32) {
+        if delta == 0 { return; }
+        let dy = -delta as f32 / 120.0 * 80.0;
+        if !self.on_path(now, max) { self.cancel_wheel(); }
+        let fine = delta % 120 != 0 || self.precise.get();
+        // 同帧收到整格和细分消息时都计入位移。切换到细分输入时丢弃上一帧的惯性。
+        let from = self.wheel.get().filter(|to| {
+            if fine { self.beat.get().is_none() } else { (*to - now) * dy > 0.0 }
+        }).unwrap_or(now);
+        let to = (from + dy).clamp(0.0, max);
+        if to == now { return self.cancel_wheel(); }
+        self.wheel_to(now, to);
+        if fine { self.beat.set(None); }
+        self.precise.set(fine);
+    }
+    fn on_path(&self, now: f32, max: f32) -> bool {
+        self.rolled.get().is_none_or(|r| (r.min(max) - now).abs() <= 0.01)
+    }
     /// 面板滚一帧。滚的途中别处改了位置，就以那里为准
     pub fn wheel_step(&self, now: f32, max: f32) -> f32 {
         if self.wheel.get().is_none() { return now; }
-        if self.rolled.get().is_some_and(|r| (r.min(max) - now).abs() > 0.01) { self.cancel_wheel(); return now; }
-        let x = self.roll(now, max);
-        if self.wheel.get().is_some() { self.rolled.set(Some(x)); }
-        x
+        if !self.on_path(now, max) { self.cancel_wheel(); return now; }
+        self.roll(now, max)
     }
     /// 往目的地滚一帧，返回新的位置
     pub fn roll(&self, now: f32, max: f32) -> f32 {
         let Some(to) = self.wheel.get().map(|t| t.clamp(0.0, max)) else { self.beat.set(None); return now };
-        if self.still.get() || self.held.get() { self.cancel_wheel(); return to; }
-        let dt = self.beat.replace(Some(Instant::now())).map_or(0.008, |t| t.elapsed().as_secs_f32().min(0.05));
-        let x = now + (to - now) * (1.0 - (-dt * speed() / 0.055).exp());
+        if self.still.get() || self.held.get() || self.precise.get() { self.cancel_wheel(); return to; }
+        let dt = self.beat.replace(Some(Instant::now())).map_or_else(first_dt, |t| t.elapsed().as_secs_f32().min(0.05));
+        let x = now + (to - now) * (1.0 - (-dt * speed() / 0.032).exp());
         if (to - x).abs() < 0.4 { self.cancel_wheel(); return to; }
+        self.rolled.set(Some(x));
         x
     }
 }
@@ -282,6 +321,48 @@ mod tests {
         assert_eq!((g.page("1"), g.page("2"), g.moving()), (1.0, 1.0, false));
         g.wheel_to(0.0, 80.0);
         assert_eq!((g.wheel_step(0.0, 500.0), g.wheel.get()), (80.0, None));
+    }
+    #[test]
+    fn discrete_wheel_accumulates_by_direction() {
+        let g = Glide::default();
+        assert_eq!([30, 30, 30, 30].map(|d| g.wheel_notches(d)), [0, 0, 0, 1]);
+        assert_eq!([-90, 60, 180, -240].map(|d| g.wheel_notches(d)), [0, 0, 2, -2]);
+    }
+    #[test]
+    fn wheel_reverses_from_drawn_position() {
+        let g = Glide::default();
+        // 同向整格在一帧里累加，反向以刚刚显示的位置为准。
+        g.wheel_input(200.0, 800.0, -240);
+        g.wheel_input(200.0, 800.0, -120);
+        assert_eq!(g.wheel.get(), Some(440.0));
+        let x = g.wheel_step(200.0, 800.0);
+        assert!(x > 200.0 && x < 440.0);
+        g.wheel_input(x, 800.0, 120);
+        assert_eq!(g.wheel.get(), Some(x - 80.0));
+        assert!(g.wheel_step(x, 800.0) < x);
+        // 键盘或搜索已经改了位置，继续滚轮也不要从旧目标算。
+        g.wheel_input(600.0, 800.0, 120);
+        assert_eq!(g.wheel.get(), Some(520.0));
+        g.held.set(true);
+        assert_eq!((g.roll(600.0, 800.0), g.moving()), (520.0, false));
+    }
+    #[test]
+    fn fine_wheel_coalesces_without_a_tail() {
+        let g = Glide::default();
+        for d in [-30, -15, 15, -60] { g.wheel_input(30.0, 500.0, d); }
+        assert_eq!((g.wheel_step(30.0, 500.0), g.moving()), (90.0, false));
+        // 同一帧的细分和整格混合，设置页也不能丢增量。
+        for d in [-120, -30] { g.wheel_input(90.0, 500.0, d); }
+        assert_eq!((g.roll(90.0, 500.0), g.moving()), (190.0, false));
+        g.wheel_input(190.0, 500.0, -120);
+        let x = g.roll(190.0, 500.0);
+        assert!(x > 190.0 && x < 270.0);
+        for d in [-6, -3] { g.wheel_input(x, 500.0, d); }
+        assert_eq!((g.roll(x, 500.0), g.moving()), (x + 6.0, false));
+        g.wheel_input(1.0, 500.0, 30);
+        assert_eq!(g.wheel_step(1.0, 500.0), 0.0);
+        g.wheel_input(0.0, 500.0, 120);
+        assert!(!g.moving());
     }
     #[test]
     fn wheel_gives_way() {

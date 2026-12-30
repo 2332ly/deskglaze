@@ -155,7 +155,7 @@ impl Bar {
         let dt = self.last.elapsed().as_secs_f32();
         self.last = std::time::Instant::now();
         let to = self.hide_to(c, busy);
-        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::approach(self.hide, to, dt, 0.07 / c.speed) };
+        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::auto_hide(self.hide, to, dt, c.speed) };
         self.dirty = false;
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }

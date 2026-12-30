@@ -265,6 +265,8 @@ impl MotionLayer {
             scale.to_bits(),
         );
         if cache.as_ref().is_none_or(|c| c.key != key) {
+            // Release the previous page before allocating the next raster.
+            *cache = None;
             let external = f.body.iter().chain(&f.shell.nav).any(|op| {
                 matches!(
                     op,
