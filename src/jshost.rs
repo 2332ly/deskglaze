@@ -227,12 +227,14 @@ fn host_pid() -> Option<u32> {
 fn is_self_pid_with(tpid: u32, self_pid: u32, parent_pid: Option<u32>) -> bool {
     tpid != 0 && (tpid == self_pid || parent_pid == Some(tpid))
 }
-fn copy_data(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool) -> Answer {
+type CopyReply = (bool, usize, u32, Option<(u64, Vec<u8>, bool)>);
+
+fn copy_data_raw(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, expect_reply: bool) -> Result<Option<CopyReply>, String> {
     let cw = wide_z(class);
     let tw = title.map(wide_z);
     let target = unsafe { FindWindowW(PCWSTR(cw.as_ptr()), tw.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()))) }.ok().filter(|h| !h.0.is_null());
     let Some(target) = target else {
-        return Ok((0, r#"{"found":false,"sent":false,"replied":false,"result":0,"error":0,"dwData":0,"text":"","b64":"","truncated":false}"#.into()));
+        return Ok(None);
     };
     let mut tpid = 0u32;
     unsafe { GetWindowThreadProcessId(target, Some(&mut tpid)); }
@@ -276,6 +278,20 @@ fn copy_data(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, 
     }
     let reply = IPC_WAIT.with(|cell| cell.borrow_mut().take()).and_then(|s| s.got);
     unsafe { let _ = DestroyWindow(hwnd); }
+    Ok(Some((sent, res, err, reply)))
+}
+
+/// 与插件共用带超时的本机 IPC，原生调用者不必把二进制结果转成 JSON。
+pub(crate) fn query_bytes(class: &str, request: u64, data: Vec<u8>, reply_dw: u64) -> Option<Vec<u8>> {
+    if data.len() < 4 { return None; }
+    let (true, _, _, Some((_, bytes, false))) = copy_data_raw(class, None, request, data, Some(0), Some(reply_dw), 700, true).ok()?? else { return None };
+    Some(bytes)
+}
+
+fn copy_data(class: &str, title: Option<&str>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool) -> Answer {
+    let Some((sent, res, err, reply)) = copy_data_raw(class, title, dw_data, data, reply_at, reply_dw, timeout_ms, expect_reply)? else {
+        return Ok((0, r#"{"found":false,"sent":false,"replied":false,"result":0,"error":0,"dwData":0,"text":"","b64":"","truncated":false}"#.into()));
+    };
     let (replied, rdw, text, b64, truncated) = match reply {
         Some((dw, bytes, trc)) if want_bytes => (true, dw, String::new(), b64_encode(&bytes), trc),
         Some((dw, bytes, trc)) => (true, dw, String::from_utf8_lossy(&bytes).into_owned(), String::new(), trc),
@@ -1762,6 +1778,8 @@ mod tests {
             let _ = DestroyWindow(h);
         });
         let tid = rx.recv().unwrap();
+        let data = vec![0, 0, 0, 0, 42, 0, 0, 0, 10, 20];
+        assert_eq!(query_bytes(&cls, 18, data, 42), Some(vec![11, 21]));
         let mut t = T::new("ipc_echo");
         t.load("a", &format!(r#"
             (async () => {{

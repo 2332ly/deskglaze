@@ -1717,6 +1717,8 @@ impl App {
             r.head(t!("set.apps.view"));
             r.seen(t!("set.apps.view"), &crate::launcher::VIEWS.map(tr).join(" "));
             r.tiles(4, &crate::launcher::VIEWS.map(|v| tr(v).to_string()), Some(self.cfg.apps_view as usize), |i| Act::Pick("apps_view", i as u8));
+            r.dropdown(t!("set.apps.files"), "apps_files", &["set.off", "set.auto", "set.apps.everything", "set.apps.windows"]);
+            if self.cfg.apps_files != 0 { r.note(t!("set.apps.files.note")); }
             r.shut();
             r.note(t!("set.apps.switch"));
             if self.cfg.apps_view == 3 || !self.cfg.hotkey_of(":apps:3").is_empty() { r.pick(t!("set.apps.start"), "start_pins", &[t!("set.apps.start.dock"), t!("set.apps.start.menu")]); }
@@ -2260,6 +2262,7 @@ impl App {
         r.head(t!("set.hotkeys"));
         // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
+        r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
             r.head(t!("set.hotkey.plugins"));

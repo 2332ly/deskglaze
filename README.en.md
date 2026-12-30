@@ -68,6 +68,8 @@ Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras o
 | Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
 | System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
+| App panel → File search in Spotlight | Off by default. Type two or more characters to look up local files and folders by name. Auto tries a running Everything instance first, then Windows Search. Select a result with the arrow keys and press Enter to open it |
+| Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
 | Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
 | System → Animations | Adjust animation speed, toggle the Genie effect for minimizing and restoring windows, or make windows wobble as you drag them |

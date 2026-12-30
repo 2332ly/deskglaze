@@ -550,9 +550,11 @@ impl App {
             3 => {
                 let city = self.isle_option("city");
                 match crate::weather::get(city) {
-                    Some(w) => format!("{}° {}", w.temp, crate::weather::name(w.code)),
-                    None if city.trim().is_empty() => t!("island.city").into(),
-                    None => t!("island.weather.wait").into(),
+                    Ok(Some(w)) => format!("{}° {}", w.temp, crate::weather::name(w.code)),
+                    Ok(None) if city.trim().is_empty() => t!("island.city").into(),
+                    Ok(None) => t!("island.weather.wait").into(),
+                    Err(crate::weather::Error::City) => t!("island.weather.city").into(),
+                    Err(crate::weather::Error::Offline) => t!("island.weather.offline").into(),
                 }
             }
             4 => format!("CPU {}%", load.0),

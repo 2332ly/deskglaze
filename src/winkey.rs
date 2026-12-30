@@ -28,6 +28,42 @@ const DOUBLE_MS: u64 = 400;
 /// 钩子线程的编号，0 表示没开
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
+static NUMBERS: AtomicU32 = AtomicU32::new(0);
+static DOCK_SLOTS: std::sync::Mutex<Vec<(RECT, usize)>> = std::sync::Mutex::new(Vec::new());
+thread_local! { static OWNED_DIGITS: Cell<u32> = const { Cell::new(0) }; }
+
+pub fn dock_slots(slots: Vec<(RECT, usize)>) { *DOCK_SLOTS.lock().unwrap() = slots; }
+
+pub fn number_slot(vk: u32) -> Option<usize> {
+    match vk { 0x31..=0x39 => Some((vk - 0x31) as usize), 0x30 => Some(9), _ => None }
+}
+
+fn has_slot(slot: usize, pt: POINT, slots: &[(RECT, usize)]) -> bool {
+    slots.iter().any(|(r, n)| slot < *n && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+}
+
+// 钩子只读取屏幕和条目数量的快照，窗口切换留在 UI 线程。
+fn dock_key(slot: usize, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    let bit = 1 << slot;
+    let owned = OWNED_DIGITS.get();
+    if owned & bit != 0 {
+        if !down { OWNED_DIGITS.set(owned & !bit); }
+        return true;
+    }
+    if !down || held || NUMBERS.load(SeqCst) & bit == 0 || !(on(VK_LWIN) ^ on(VK_RWIN))
+        || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(on) || is_ui_hung_now() { return false; }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err()
+        || !DOCK_SLOTS.try_lock().is_ok_and(|slots| has_slot(slot, pt, &slots)) { return false; }
+    let ui = HWND(TARGET.load(SeqCst) as _);
+    if unsafe { PostMessageW(Some(ui), WM_HOTKEY, WPARAM(crate::app::HOT_DOCK_FIRST + slot), LPARAM(0)) }.is_err() { return false; }
+    OWNED_DIGITS.set(owned | bit);
+    // 数字已拦截，系统只看到了 Win。打断单按，松手时不弹开始菜单。
+    let mask = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT { r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() } } });
+    unsafe { SendInput(&mask, size_of::<INPUT>() as i32); }
+    true
+}
 static DOUBLE_UI: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_IDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static DOUBLE_SIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -682,6 +718,9 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // 没能补发时放行原来的松开，绝不让 Win 键卡在按下状态
                 if tap && release(vk) { return LRESULT(1); }
             }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 && number_slot(k.vkCode).is_some_and(|slot| dock_key(slot, down, held, on)) {
+                return LRESULT(1);
+            }
             if alt_on || TAB_KEY.get() != TabKey::Idle {
                 // 新一轮物理 Alt 从松开变为按下时同步复位遗留模式并清理残留周期，避免丢 Alt Up 后跨轮串号或误退让
                 if (vk == VK_LMENU || vk == VK_RMENU) && down && !alt_down {
@@ -870,7 +909,7 @@ fn alt_tap() -> bool {
 }
 
 fn sync_hook(quiet: bool) {
-    let want = WIN_SOLO.load(SeqCst) || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
+    let want = WIN_SOLO.load(SeqCst) || NUMBERS.load(SeqCst) != 0 || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
     let id = THREAD.load(SeqCst);
     if want == (id != 0) { return; }
     if !want {
@@ -912,8 +951,9 @@ pub fn set(on: bool, quiet: bool) {
     sync_hook(quiet);
 }
 /// 配置单按 Win 与双击修饰键监听（主程序使用）；sig 用于识别原位改绑 target/args
-pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], quiet: bool) {
+pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], numbers: u32, quiet: bool) {
     WIN_SOLO.store(win, SeqCst);
+    NUMBERS.store(numbers, SeqCst);
     DOUBLE_UI.store(ui, SeqCst);
     let mut ids = [0usize; 4];
     let mut sigs = [0u64; 4];
@@ -945,6 +985,7 @@ pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
 /// 退出前关闭所有监听并结束钩子线程
 pub fn stop() {
     clear_alttab_queue();
+    NUMBERS.store(0, SeqCst);
     WIN_SOLO.store(false, SeqCst);
     for i in 0..4 {
         DOUBLE_IDS[i].store(0, SeqCst);
@@ -969,6 +1010,20 @@ mod tests {
     const UP: (bool, bool, bool, bool) = (true, false, false, false);
     const KEY: (bool, bool, bool, bool) = (false, true, false, false);
     const KEY_UP: (bool, bool, bool, bool) = (false, false, false, false);
+
+    #[test]
+    fn dock_shortcuts_use_number_row_and_only_existing_slots() {
+        assert_eq!((number_slot(0x31), number_slot(0x39), number_slot(0x30)), (Some(0), Some(8), Some(9)));
+        assert_eq!(number_slot(VK_NUMPAD1.0 as u32), None);
+        let slots = [(RECT { left: -100, top: 0, right: 0, bottom: 99 }, 3)];
+        assert!(has_slot(2, POINT { x: -5, y: 9 }, &slots));
+        assert!(!has_slot(3, POINT { x: -5, y: 9 }, &slots));
+        assert!(!has_slot(0, POINT { x: 0, y: 9 }, &slots));
+        OWNED_DIGITS.set(2);
+        assert!(dock_key(1, true, false, |_| false));
+        assert!(dock_key(1, false, false, |_| false));
+        assert!(!dock_key(1, false, false, |_| false));
+    }
 
     #[test]
     fn only_a_lone_win_counts() {

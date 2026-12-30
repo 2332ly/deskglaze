@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Now { pub temp: i32, pub code: u32, pub day: bool }
-struct State { city: String, spot: Option<(f64, f64)>, now: Option<Now>, next: Instant }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Error { City, Offline }
+struct State { city: String, spot: Option<(f64, f64)>, now: Result<Option<Now>, Error>, next: Instant }
 static S: Mutex<Option<State>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 取当前天气；到时间了就在后台更新：成功后半小时一次，失败两分钟后再试
-pub fn get(city: &str) -> Option<Now> {
+pub fn get(city: &str) -> Result<Option<Now>, Error> {
     let city = city.trim();
-    if city.is_empty() { return None; }
+    if city.is_empty() { return Ok(None); }
     let mut s = S.lock().unwrap();
-    if s.as_ref().is_none_or(|s| s.city != city) { *s = Some(State { city: city.into(), spot: None, now: None, next: Instant::now() }); }
+    if s.as_ref().is_none_or(|s| s.city != city) { *s = Some(State { city: city.into(), spot: None, now: Ok(None), next: Instant::now() }); }
     let st = s.as_mut().unwrap();
     if Instant::now() >= st.next && !BUSY.swap(true, SeqCst) {
         st.next = Instant::now() + Duration::from_secs(120);
@@ -23,22 +25,42 @@ pub fn get(city: &str) -> Option<Now> {
         let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             let r = fetch(&city, spot);
             if let Some(st) = S.lock().unwrap().as_mut().filter(|s| s.city == city) {
-                if let Some((spot, now)) = r { (st.spot, st.now, st.next) = (Some(spot), Some(now), Instant::now() + Duration::from_secs(1800)); }
+                match r {
+                    Ok((spot, now)) => (st.spot, st.now, st.next) = (Some(spot), Ok(Some(now)), Instant::now() + Duration::from_secs(1800)),
+                    Err(e) if !matches!(st.now, Ok(Some(_))) => st.now = Err(e),
+                    Err(_) => {} // 网络短暂不可用时保留上次天气
+                }
             }
             BUSY.store(false, SeqCst);
         }).is_ok();
-        if !ok { BUSY.store(false, SeqCst); }
+        if !ok {
+            BUSY.store(false, SeqCst);
+            if !matches!(st.now, Ok(Some(_))) { st.now = Err(Error::Offline); }
+        }
     }
     st.now.clone()
 }
 
-fn fetch(city: &str, spot: Option<(f64, f64)>) -> Option<((f64, f64), Now)> {
+fn locate(city: &str, mut search: impl FnMut(&str) -> Option<String>) -> Result<(f64, f64), Error> {
+    // 先尊重原名。Open-Meteo 的城市名常不含「市」，没有匹配时才试简称。
+    let short = city.strip_suffix('市').map(str::trim_end).filter(|s| s.chars().count() >= 2);
+    for name in std::iter::once(city).chain(short) {
+        let j: serde_json::Value = serde_json::from_str(&search(name).ok_or(Error::Offline)?).map_err(|_| Error::Offline)?;
+        if !j.is_object() || j.get("error").is_some() { return Err(Error::Offline); }
+        if let Some(r) = j["results"].get(0) {
+            return Ok((r["latitude"].as_f64().ok_or(Error::Offline)?, r["longitude"].as_f64().ok_or(Error::Offline)?));
+        }
+    }
+    Err(Error::City)
+}
+
+fn fetch(city: &str, spot: Option<(f64, f64)>) -> Result<((f64, f64), Now), Error> {
     let spot = match spot {
         Some(s) => s,
-        None => { let j = crate::net::text(&format!("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name={}", crate::media::enc(city)), 1 << 20, 10, &[])?; (num(&j, "latitude")?, num(&j, "longitude")?) }
+        None => locate(city, |name| crate::net::text(&format!("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name={}", crate::media::enc(name)), 1 << 20, 10, &[]))?,
     };
-    let j = crate::net::text(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code,is_day", spot.0, spot.1), 1 << 20, 10, &[])?;
-    Some((spot, parse(&j)?))
+    let j = crate::net::text(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code,is_day", spot.0, spot.1), 1 << 20, 10, &[]).ok_or(Error::Offline)?;
+    Ok((spot, parse(&j).ok_or(Error::Offline)?))
 }
 fn parse(j: &str) -> Option<Now> {
     // 前面还有一段同名的单位说明，从真正的数值那段开始找
@@ -84,6 +106,19 @@ pub fn icon(g: &Gfx, q: R, n: &Now, ink: C) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn city_suffix_is_only_a_fallback() {
+        let hit = r#"{"results":[{"latitude":30.58,"longitude":114.27}]}"#;
+        let mut names = vec![];
+        assert_eq!(locate("武汉市", |name| {
+            names.push(name.to_owned());
+            Some(if name == "武汉" { hit } else { "{}" }.into())
+        }), Ok((30.58, 114.27)));
+        assert_eq!(names, ["武汉市", "武汉"]);
+        assert!(locate("武汉市", |name| { assert_eq!(name, "武汉市"); Some(hit.into()) }).is_ok());
+        assert_eq!(locate("沙市", |name| { assert_eq!(name, "沙市"); Some("{}".into()) }), Err(Error::City));
+        assert_eq!(locate("武汉市", |name| { assert_eq!(name, "武汉市"); None }), Err(Error::Offline));
+    }
     #[test]
     fn reply() {
         // 取自真实返回

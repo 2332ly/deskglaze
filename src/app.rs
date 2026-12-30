@@ -104,6 +104,7 @@ pub const HOT_ALTTAB_NEXT: usize = 0x4001;
 pub const HOT_ALTTAB_PREV: usize = 0x4002;
 // 旧版管理员助手仍在 Win 松开前发送 TAP。
 const HOT_WIN_LEGACY: usize = 0x4003;
+pub(crate) const HOT_DOCK_FIRST: usize = 0x4010;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -1245,7 +1246,16 @@ impl App {
         // 离屏自检不碰键盘
         let shot = cfg!(feature = "shot");
         if shot { doubles.clear(); }
-        crate::winkey::configure(win && !shot, self.ctl.0 as isize, &doubles, false);
+        let mut numbers = if self.cfg.dock_numbers && !shot { 0x3ff } else { 0 };
+        // 显式绑定的 Win+数字始终优先。
+        for h in &self.cfg.hotkeys {
+            if let Some((m, vk)) = sys::parse_hotkey(&h.keys) {
+                if m == MOD_WIN.0 {
+                    if let Some(k) = crate::winkey::number_slot(vk) { numbers &= !(1 << k); }
+                }
+            }
+        }
+        crate::winkey::configure(win && !shot, self.ctl.0 as isize, &doubles, numbers, false);
         if win && !shot {
             unsafe { let _ = RegisterHotKey(Some(self.ctl), HOT_WIN_LEGACY as i32, MOD_WIN | MOD_NOREPEAT, crate::winkey::TAP.0 as u32); }
         }
@@ -1267,6 +1277,10 @@ impl App {
         }
     }
     fn hotkey(&mut self, i: usize) {
+        if (HOT_DOCK_FIRST..HOT_DOCK_FIRST + 10).contains(&i) {
+            if self.cfg.dock_numbers && self.cfg.dock_on() { self.dock_number(i - HOT_DOCK_FIRST); }
+            return;
+        }
         // Alt+Tab 步进由 WM_ALTTAB 唤醒进程内队列严格按 FIFO 驱动，WM_HOTKEY 仅负责获取 Win32 前台切换锁豁免
         if i == HOT_ALTTAB_NEXT || i == HOT_ALTTAB_PREV {
             if let Some(v) = self.switcher_open_view() {
@@ -1500,7 +1514,7 @@ impl App {
             self.look_under();
             self.timer(T_RESERVE, 1200);
         }
-        if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab {
+        if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab || n.dock_numbers != old.dock_numbers {
             if !n.alt_tab { self.switcher_cancel_any(0); self.switcher_cache = None; }
             self.hotkeys();
         }
@@ -3126,6 +3140,7 @@ impl App {
                 if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
             }
+            NOTE_FILE_SEARCH => self.files_ready(),
             NOTE_MIXER => self.on_pop(|a| if a.pop.as_ref().is_some_and(|p| p.mixer.is_some() && p.drag.is_none()) { a.pop_soon(); }),
             NOTE_AUDIODEV => {
                 self.on_pop(|a| {

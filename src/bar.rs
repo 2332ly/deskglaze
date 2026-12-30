@@ -382,15 +382,18 @@ impl App {
                 v.into_iter().map(|i| Piece { w: c.bar_h.min(room.max(26.0)), hit: Hit::Task(self.dock.items[i].key.clone()), d: D::Task(i) }).collect()
             }
             // 够高时分两行：时间在上，日期在下
-            "clock" if c.bar_h >= 40.0 && c.clock.contains("  ") => {
+            "clock" if c.clock.contains("  ") => {
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 let (d, h) = c.clock.split_once("  ").unwrap();
                 let (d, h) = (crate::config::fmt_time(d.trim(), &t), crate::config::fmt_time(h.trim(), &t));
-                vec![Piece { w: g.width(&d, f - 1.0, false).max(g.width(&h, f - 1.0, false)) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }]
+                let w = if c.bar_h >= 40.0 {
+                    g.width(&d, f - 1.0, c.bar_bold).max(g.width(&h, f, true))
+                } else { g.width(&d, f - 0.5, c.bar_bold) + 9.0 + g.width(&h, f, true) };
+                vec![Piece { w: w.min(500.0) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }]
             }
             "clock" => {
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-                vec![text(crate::config::fmt_time(&c.clock, &t), false, 500.0, Hit::Clock)]
+                vec![text(crate::config::fmt_time(&c.clock, &t), true, 500.0, Hit::Clock)]
             }
             _ => vec![],
         }
@@ -674,7 +677,17 @@ impl App {
                             let n = (bh - 16.0).clamp(16.0, 30.0);
                             match &pics[1] { Some(b) => g.image(b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0), None => logo(g, c.logo, x + p.w / 2.0, mid, g.accent, n / 15.0) }
                         }
-                        D::Clock(a, d) => for (i, s) in [a, d].into_iter().enumerate() { g.text(s, R::new(x, mid - 17.0 + i as f32 * 17.0, p.w - 11.0, 17.0), f - 1.0, false, Al::R, fg); },
+                        D::Clock(time, date) => {
+                            let (left, width) = (x + 10.0, p.w - 20.0);
+                            if c.bar_h >= 40.0 {
+                                g.text(time, R::new(left, mid - 17.0, width, 18.0), f, true, Al::R, fg);
+                                g.text(date, R::new(left, mid + 1.0, width, 16.0), f - 1.0, c.bar_bold, Al::R, opacity(fg, 0.86));
+                            } else {
+                                let tw = (g.width(time, f, true) + 1.0).min(width);
+                                g.text(date, R::new(left, y, (width - tw - 8.0).max(0.0), bh), f - 0.5, c.bar_bold, Al::L, opacity(fg, 0.9));
+                                g.text(time, R::new(left + width - tw, y, tw, bh), f, true, Al::R, fg);
+                            }
+                        }
                         D::Task(i) => {
                             let it = &self.dock.items[*i];
                             // 按窗口列出时，这里只是启动图标，状态由窗口按钮表示
@@ -775,10 +788,14 @@ impl App {
                                     g.text(&t, R::new(k + 4.0, y, w + 1.0, bh), f - 1.0, false, Al::L, fg);
                                     k += w + 6.0;
                                 }
-                                battery(g, k + 6.0, mid, p, ac);
+                                battery(g, k + 6.0, mid, p, ac, fg);
                                 k += 40.0;
                             }
-                            for (on, gl) in [(c.st_net, wifi_glyph(st.net)), (c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
+                            if c.st_net {
+                                network(g, k + (c.bar_icon + 11.0) * 0.5, mid, c.bar_icon, st.net, fg);
+                                k += c.bar_icon + 11.0;
+                            }
+                            for (on, gl) in [(c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
                                 if !on { continue; }
                                 if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
                                 k += c.bar_icon + 11.0;
@@ -1443,13 +1460,40 @@ pub fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C, k: f32) {
     }
 }
 
-pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
-    let r = R::new(x, cy - 6.0, 24.0, 12.0);
-    g.stroke(r, 3.5, g.fg2(), 1.0);
-    g.fill(R::new(x + 25.2, cy - 2.0, 1.8, 4.0), 0.9, g.fg2());
-    let c = if ac { rgba(0x30D158, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { g.fg() };
-    g.fill(R::new(x + 2.0, cy - 4.0, 20.0 * p as f32 / 100.0, 8.0), 2.0, c);
-    if ac { g.glyph(0xE945, r, 9.0, g.fg()); }
+fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool, fg: C) {
+    let case = opacity(fg, 0.55);
+    g.stroke(R::new(x + 0.5, cy - 5.75, 23.5, 11.5), 3.4, case, 1.15);
+    g.fill(R::new(x + 25.3, cy - 2.1, 1.8, 4.2), 0.9, case);
+    let charge = if ac { rgba(0x31C95B, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { fg };
+    let w = (20.5 * p.min(100) as f32 / 100.0).max(1.5);
+    if p > 0 { g.fill(R::new(x + 2.0, cy - 4.25, w, 8.5), 1.95f32.min(w * 0.5), charge); }
+    if ac {
+        let bolt = [(x + 13.6, cy - 4.6), (x + 10.1, cy + 0.5), (x + 14.4, cy - 0.5), (x + 10.9, cy + 4.6)];
+        g.poly(&bolt, rgba(0xFFFFFF, 0.96), 2.8);
+        g.poly(&bolt, rgba(0x14221A, 1.0), 1.45);
+    }
+}
+
+fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
+    let s = size / 16.0;
+    if net == sys::Net::Wired {
+        g.stroke(R::new(x - 7.5*s, y - 5.8*s, 15.0*s, 9.3*s), 1.7*s, fg, 1.5*s);
+        g.fill(R::new(x - 1.2*s, y + 3.5*s, 2.4*s, 2.5*s), 0.4*s, fg);
+        g.fill(R::new(x - 4.5*s, y + 5.5*s, 9.0*s, 1.5*s), 0.75*s, fg);
+        return;
+    }
+    let ink = if net == sys::Net::Off { opacity(fg, 0.45) } else { fg };
+    let cy = y + 5.3*s;
+    g.circle(x, cy, 1.45*s, ink);
+    for radius in [4.3, 7.9, 11.5] {
+        let arc: [_; 13] = std::array::from_fn(|i| {
+            let a = (i as f32 - 6.0) * 0.128;
+            (x + a.sin()*radius*s, cy - a.cos()*radius*s)
+        });
+        g.poly(&arc, ink, 2.05*s);
+        for (px, py) in [arc[0], arc[12]] { g.circle(px, py, 1.025*s, ink); }
+    }
+    if net == sys::Net::Off { g.poly(&[(x - 6.6*s, y - 6.6*s), (x + 6.6*s, y + 6.6*s)], fg, 1.65*s); }
 }
 
 #[cfg(test)]
