@@ -14,7 +14,7 @@ fn taskbar(c: &mut Config, h: f32, view: u8) {
     c.bar_icon = 16.0;
 }
 
-pub const LAYOUTS: [Layout; 13] = [
+pub const LAYOUTS: [Layout; 14] = [
     Layout { name: "macOS", note: "layout.macos.note", put: |_| {} },
     Layout { name: "Windows 11", note: "layout.win11.note", put: |c| { taskbar(c, 48.0, 3); zones(c, "", "start,tasks", "plugins,tray,ime,status,clock,notif"); } },
     Layout { name: "Windows 10", note: "layout.win10.note", put: |c| { taskbar(c, 40.0, 4); zones(c, "start,tasks", "", "plugins,tray,ime,status,clock,notif"); } },
@@ -39,6 +39,11 @@ pub const LAYOUTS: [Layout; 13] = [
         (c.icon, c.gap, c.margin, c.magnify, c.bar_h, c.bar_font, c.bar_icon, c.apps_view, c.apps_icon) = (64.0, 14.0, 10.0, false, 38.0, 14.0, 18.0, 2, 72.0);
     } },
     Layout { name: "layout.compact", note: "layout.compact.note", put: |c| { taskbar(c, 30.0, 5); c.bar_icon = 14.0; zones(c, "start,tasks", "", RIGHT); } },
+    Layout { name: "layout.islands", note: "layout.islands.note", put: |c| {
+        c.float_islands = true;
+        c.bar_h = 38.0;
+        zones(c, "start,app", "clock", "plugins,tray,ime,status,notif");
+    } },
     // 留着 Windows 自己的任务栏，不要我们的顶栏，Dock 叠在它上面
     Layout { name: "layout.system", note: "layout.system.note", put: |c| (c.bar, c.hide_taskbar) = (false, false) },
 ];
@@ -54,6 +59,7 @@ impl Layout {
         (c.bar, c.bar_pos, c.bar_h, c.bar_w, c.bar_font, c.bar_icon, c.logo) = (true, 0, d.bar_h, 100.0, d.bar_font, d.bar_icon, 0);
         (c.dock, c.dock_pos, c.dock_w, c.dock_h, c.align, c.icon, c.gap, c.magnify, c.autohide, c.hide_when) = (true, 0, 0.0, 0.0, 1, d.icon, d.gap, true, false, 0);
         c.dock_float = false;
+        c.float_islands = false;
         (c.margin, c.apps_button, c.show_running, c.task_names, c.apps_view, c.apps_icon) = (d.margin, true, true, false, 0, d.apps_icon);
         zones(c, "logo,app,menu", "", RIGHT);
         (self.put)(c);
@@ -94,13 +100,20 @@ impl Layout {
         // 栏
         let y = if c.low() { b.y + b.h - h } else { b.y };
         let bar = R::new(b.x, y, b.w, h);
-        back.frost(g, bar, 0.0, 1.0);
-        g.fill(bar, 0.0, plate);
-        g.fill(R::new(b.x, if c.low() { y } else { y + h - 0.6 }, b.w, 0.6), 0.0, g.line());
+        if !c.float_islands {
+            back.frost(g, bar, 0.0, 1.0);
+            g.fill(bar, 0.0, plate);
+            g.fill(R::new(b.x, if c.low() { y } else { y + h - 0.6 }, b.w, 0.6), 0.0, g.line());
+        }
         let task = h * 0.92;
         let z = |k: &Vec<u8>| k.iter().map(|m| match crate::config::mod_id(*m) { "tasks" => 5.0 * if c.task_names { 22.0 } else { task }, "start" => h, "clock" => 15.0, "app" | "menu" => 12.0, _ => 5.5 }).sum::<f32>();
         for (n, v) in c.zones.iter().enumerate() {
             let mut x = match n { 0 => b.x + 7.0, 1 => b.x + (b.w - z(v)) / 2.0, _ => b.x + b.w - z(v) - 6.0 };
+            if c.float_islands && !v.is_empty() {
+                let q = R::new(x - 2.0, y + 0.8, z(v) + 4.0, h - 1.6);
+                back.frost(g, q, q.h / 2.0, 1.0);
+                g.fill(q, q.h / 2.0, plate);
+            }
             for m in v {
                 let mid = y + h / 2.0;
                 match crate::config::mod_id(*m) {

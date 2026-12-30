@@ -372,6 +372,17 @@ pub fn run() {
                 for d in 0..40 { let p = at(d % 3); emit(Ev::Move(h, p.0, p.1)); pump(30); }
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
+            // A generated screenshot must be actionable for five seconds, then leave no preview.
+            "isleshot" => {
+                with(|a| a.offer_fixture());
+                pump(800);
+                with(|a| assert!(a.island.as_ref().is_some_and(|i| i.offering())));
+                save("image-offer");
+                pump(4700);
+                with(|a| assert!(!a.island.as_ref().is_some_and(|i| i.offering())));
+                save("image-expired");
+                say("截图提示已出现并自动收起".into());
+            }
             // Sample only the island. Use with fake:1 and keep timing runs separate from GPU readback.
             "isleframes" => {
                 let open = v == "1" || v == "reverse";
@@ -2083,6 +2094,17 @@ pub fn run() {
                 with(|a| island::stage_for(a,"stack"));
                 pump(750);
                 save("stack");
+                if v == "shot" {
+                    // The in-memory preview may interrupt a sticky notification.
+                    // The dismiss and inbox actions below must still work afterwards.
+                    with(|a| a.offer_fixture());
+                    pump(800);
+                    with(|a| assert!(a.island.as_ref().is_some_and(|i| i.offering())));
+                    save("stack-shot");
+                    pump(4900);
+                    with(|a| assert!(!a.island.as_ref().is_some_and(|i| i.offering())));
+                    save("stack-resumed");
+                }
                 with(|a| island::click_alert(a,island::Do::Dismiss));
                 pump(500);
                 with(|a| island::click_alert(a,island::Do::Inbox));

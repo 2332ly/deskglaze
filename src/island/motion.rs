@@ -10,6 +10,7 @@ pub(super) struct Tween {
     from: Size,
     velocity: Option<Size>,
     timing: Timing,
+    spring_strength: f32,
     elapsed: f32,
 }
 
@@ -19,8 +20,17 @@ impl Tween {
             from,
             velocity,
             timing,
+            spring_strength: 7.,
             elapsed: 0.,
         }
+    }
+    /// Respect the provider's curve selection, including explicitly disabling bounce.
+    pub fn with_profile(mut self, profile: crate::motion::Profile) -> Self {
+        self.spring_strength = profile.spring_strength;
+        if self.timing.ms > 0. {
+            self.timing.ms = (self.timing.ms * profile.panel_time).min(1200.);
+        }
+        self
     }
     /// Return size and logical pixels per second on the animation clock.
     pub fn advance(&mut self, to: Size, dt: f32) -> (Size, Size) {
@@ -29,8 +39,12 @@ impl Tween {
             return (to, (0., 0.));
         }
         let t = self.elapsed / self.timing.ms;
-        let (k, slope) = sample(self.timing.curve, t);
-        let initial = sample(self.timing.curve, 0.).1;
+        let curve = |t| match self.timing.curve {
+            Curve::Spring => crate::motion::island_response(t, self.spring_strength),
+            other => sample(other, t),
+        };
+        let (k, slope) = curve(t);
+        let initial = curve(0.).1;
         let axis = |x: f32, y: f32, v: Option<f32>| {
             let span = y - x;
             let rate = span / self.timing.ms;
@@ -61,11 +75,7 @@ fn sample(curve: Curve, t: f32) -> (f32, f32) {
         Curve::Linear => (t, 1.),
         Curve::Smooth => (smooth(t), 6. * t * u),
         Curve::Out => (1. - u.powi(3), 3. * u * u),
-        // Start at unit speed, accelerate, then settle with a small overshoot.
-        Curve::Spring => {
-            let q = 1. + t * (2. - 7. * t);
-            (1. - u.powi(3) * q, u * u * (3. * q - u * (2. - 14. * t)))
-        }
+        Curve::Spring => crate::motion::island_response(t, 7.),
     }
 }
 
@@ -257,6 +267,19 @@ mod tests {
             assert!((240.0..250.0).contains(&peak));
             assert_eq!(at, (520., 240.));
         }
+    }
+
+    #[test]
+    fn provider_tweens_follow_motion_style_without_changing_disabled_animations() {
+        let advance = |style, ms, curve| {
+            let mut t = Tween::new((64., 32.), Timing { ms, curve }, None)
+                .with_profile(crate::motion::profile(style));
+            t.advance((400., 160.), 0.23).0.0
+        };
+        assert!(advance(1,270.,Curve::Spring) > 416.);
+        assert!(advance(1,270.,Curve::Out) < 400.);
+        assert_eq!(advance(2,270.,Curve::Spring),400.);
+        assert_eq!(advance(1,0.,Curve::Spring),400.);
     }
 
     #[test]

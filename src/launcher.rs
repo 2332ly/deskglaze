@@ -431,7 +431,7 @@ fn initial(c: char) -> Option<char> {
     let n = FIRST.partition_point(|f| !less(f.0));
     Some(FIRST[n.max(1) - 1].1)
 }
-fn initials(s: &str) -> String { s.chars().filter_map(initial).collect() }
+pub(crate) fn initials(s: &str) -> String { s.chars().filter_map(initial).collect() }
 
 // ---------- 使用统计 ----------
 
@@ -519,10 +519,14 @@ impl Usage {
         // 首次预读尚未返回时，下次打开仍须补齐其余应用。
         if self.revision != 0 { self.revision += 1; }
     }
-    pub fn record(&mut self, target: &str) {
+    pub fn record(&mut self, target: &str, query: &str) {
         let (id, time) = (id_of(target), now());
         self.launched(&id, time);
         let mut m = parse_used(&std::fs::read_to_string(used_file()).unwrap_or_default());
+        if target.starts_with(PREFIX) {
+            learn(&mut self.data, query, &id, time);
+            learn(&mut m, query, &id, time);
+        }
         let u = m.entry(id).or_default();
         *u = (u.0.saturating_add(1), time);
         let s: String = m.iter().map(|(k, (n, t))| format!("{n}|{t}|{k}\n")).collect();
@@ -556,13 +560,47 @@ fn used() -> Used {
 
 // ---------- 分组 ----------
 
+// Only remember short application queries. Never store the typed string or a file query.
+fn choice_key(q: &str, id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (q, id).hash(&mut h);
+    format!("@choice:{:016x}", h.finish())
+}
+fn learn(map: &mut Used, query: &str, id: &str, at: u64) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || q.chars().count() > 48 || !q.chars().all(|c| c.is_alphanumeric() || c == ' ') { return; }
+    let entry = map.entry(choice_key(&q, id)).or_default();
+    *entry = (entry.0.saturating_add(1), at);
+    let mut history: Vec<_> = map.iter().filter(|(k, _)| k.starts_with("@choice:")).map(|(k,v)| (v.1, k.clone())).collect();
+    if history.len() > 400 {
+        history.sort_unstable();
+        for (_, k) in &history[..history.len() - 400] { map.remove(k); }
+    }
+}
+
+// One replacement, insertion, deletion or neighbouring transposition in an ASCII word.
+fn typo(word: &str, q: &str) -> bool {
+    if !(4..=48).contains(&q.len()) || !q.bytes().all(|b| b.is_ascii_alphanumeric()) || !word.is_ascii() { return false; }
+    let (a,b) = (word.as_bytes(), q.as_bytes());
+    if a.len().abs_diff(b.len()) > 1 { return false; }
+    let i = a.iter().zip(b).take_while(|(x,y)| x == y).count();
+    if i == a.len().min(b.len()) { return true; }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Greater => a[i+1..] == b[i..],
+        std::cmp::Ordering::Less => a[i..] == b[i+1..],
+        _ => a[i+1..] == b[i+1..] || i+1 < a.len() && a[i] == b[i+1] && a[i+1] == b[i] && a[i+2..] == b[i+2..],
+    }
+}
+
 /// 搜索：名称、全拼、拼音首字母。正好是整个名称的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
     let label = i.label();
     if label != i.name && label.to_lowercase().contains(q) { return Some(if label == q { 0 } else { 1 }); }
     let n = i.name.to_lowercase();
     let p = crate::pinyin::hit(&i.name, &i.full, q);
-    if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) } else { None }
+    if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) }
+    else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) } else { None }
 }
 
 /// 频率衰减分：越久没用，次数的分量越轻（常用页与排序共用同一口径）
@@ -697,7 +735,12 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
     // 系统管理工具平时不列出，但能搜到
     let ok = |i: &Item| (i.tier == 0 || i.tier == 1 && (c.apps_tools || find) || i.tier == 2 && c.apps_junk || i.tier == 3 && find) && !c.hidden.contains(&i.target);
     if find {
-        let mut v: Vec<(u8, u8, usize)> = all.iter().enumerate().filter(|x| ok(x.1)).filter_map(|(k, i)| rank(i, &q).map(|r| (r, i.tier, k))).collect();
+        let mut v: Vec<_> = all.iter().enumerate().filter(|x| ok(x.1)).filter_map(|(k, i)| {
+            let rank = rank(i, &q)?;
+            let prior = used.get(&choice_key(&q, &id_of(&i.target))).copied().unwrap_or_default();
+            // Exact matches stay first. Typos are always below literal/pinyin hits.
+            Some(((rank != 0, rank == 5, std::cmp::Reverse((prior.1, prior.0)), rank), i.tier, k))
+        }).collect();
         v.sort();
         return if v.is_empty() { vec![] } else { vec![(String::new(), v.into_iter().map(|x| x.2).collect())] };
     }
@@ -2599,6 +2642,21 @@ mod tests {
     fn usage() {
         assert_eq!(rot13("Puebzr"), "Chrome");
         assert_eq!(parse_used("3|99|a|b\nbad\n"), HashMap::from([("a|b".to_string(), (3, 99))]));
+    }
+
+    #[test]
+    fn application_habits_and_typo() {
+        for q in ["chorme","chrme","chroome","chrone"] { assert!(typo("chrome",q)); }
+        assert!(!typo("chrome","crmoe") && !typo("abc","ac"));
+        let apps = ["Chrome","Chromium"].map(|name| Item::link(name,&format!("{PREFIX}{name}")));
+        let mut used = Used::new();
+        learn(&mut used," CHR ","chromium",10);
+        let results = |q| sections(&apps,q,1,&Config::default(),&used,15)[0].1.clone();
+        assert_eq!(results("chr"),[1,0]);
+        assert_eq!(results("chro"),[0,1]);
+        assert_eq!(results("chorme"),[0]);
+        for i in 0..450 {learn(&mut used,&format!("x{i}"),"chrome",i);}
+        assert_eq!(used.len(),400);
     }
 
     #[test]

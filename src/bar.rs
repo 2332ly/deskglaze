@@ -1,4 +1,6 @@
 //! 顶栏
+mod adaptive;
+mod floating;
 use crate::app::App;
 use crate::dock::K;
 use crate::gfx::*;
@@ -11,13 +13,13 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, PluginOverflow, ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 impl Hit {
     /// 告诉插件这一块是什么；空着的地方不说
     pub fn kind(&self) -> Option<&'static str> {
         Some(match self {
-            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More | Hit::PluginOverflow => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
             Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
         })
     }
@@ -88,6 +90,7 @@ pub struct Bar {
     pub surf: Surface,
     pub sensor: Surface,
     pub hits: Vec<(R, Hit)>,
+    overflow: Vec<usize>,
     pub hover: Option<Hit>,
     /// 音乐动画的位置
     pub eq: Option<R>,
@@ -136,7 +139,7 @@ impl Bar {
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
             slot: Default::default(),
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -155,7 +158,7 @@ impl Bar {
         let dt = self.last.elapsed().as_secs_f32();
         self.last = std::time::Instant::now();
         let to = self.hide_to(c, busy);
-        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::auto_hide(self.hide, to, dt, c.speed) };
+        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::auto_hide(self.hide, to, dt, c.rate()) };
         self.dirty = false;
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
@@ -235,7 +238,7 @@ fn slot(rs: &[R], from: usize, x: f32) -> usize {
 
 /// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
 /// 托盘、时钟等留在原位，不拆散
-fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
+fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32, legacy: impl Fn(usize) -> bool) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
     let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
     let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
@@ -254,13 +257,15 @@ fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
         }
     }
     while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
+    // 只有未声明紧凑文字、也没有图标的旧插件才截短文字。其余由 adaptive 按优先级处理。
+    let clip = |p: &Piece| matches!(p.hit, Hit::Plug(i) if legacy(i));
     for v in [l, r] {
         const MIN: f32 = 72.0;
-        let (over, slack) = (sum(v) - half, v.iter().filter(|p| plug(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
+        let (over, slack) = (sum(v) - half, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
         if over <= 0.0 || slack <= 0.0 { continue; }
         // 多压半个像素，免得舍入后仍差一点
         let k = ((over + 0.5) / slack).min(1.0);
-        for p in v.iter_mut().filter(|p| plug(p)) { p.w -= (p.w - MIN).max(0.0) * k; }
+        for p in v.iter_mut().filter(|p| clip(p)) { p.w -= (p.w - MIN).max(0.0) * k; }
     }
 }
 
@@ -499,7 +504,7 @@ impl App {
         let pw = sw * c.bar_w / 100.0 - 2.0 * c.bar_gap;
         let slide = if c.low() { self.bar.hide * (h + 2.0) } else { -self.bar.hide * (h + 2.0) };
         let plate = R::new((sw - pw) / 2.0, c.bar_gap + slide, pw, plate_h(c.bar_h, c.bar_gap, self.bar.surf.h, s));
-        let float = c.bar_gap > 0.0 || c.bar_w < 100.0;
+        let float = c.float_islands || c.bar_gap > 0.0 || c.bar_w < 100.0;
         let rad = c.bar_radius.min(c.bar_h / 2.0);
         let mut look = c.bar_look();
         // 液态玻璃的顶栏与 macOS 一样只有壁纸和文字，没有底板
@@ -520,7 +525,8 @@ impl App {
             (0, None) if see => crate::wall::get().map(|w| if (if c.low() { w.bot } else { w.top }) > 0.62 { 2 } else { 1 }).unwrap_or(0),
             (k, _) => k,
         };
-        self.bar.surf.glass((look.0 < crate::config::CLEAR && full < 1.0).then_some(plate), rad, c.blur);
+        let blur = look.0 < crate::config::CLEAR && full < 1.0;
+        if !c.float_islands { self.bar.surf.glass(blur.then_some(plate), rad, c.blur); }
 
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
         let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
@@ -540,8 +546,23 @@ impl App {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
             let [l, _, r] = &mut zones;
-            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0);
+            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0, |i| {
+                let l = &self.plugins.list[i].bar;
+                l.compact.is_empty() && l.icon == 0 && l.priority.is_none() && l.box_w == 0.0
+            });
         }
+        if c.float_islands { self.expand_module(&mut zones, plate.w - 2.0 * pad, gap); }
+        let (compact, overflow) = adaptive::fit(&mut zones, plate.w - 2.0 * pad, gap, |i| {
+            let p = &self.plugins.list[i];
+            let line = &p.bar;
+            let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
+            let short = if line.compact.is_empty() || line.box_w > 0.0 { 0.0 } else {
+                self.g.width(&line.compact, c.bar_font, false).ceil() + if icon == 0.0 { 14.0 } else { icon + 5.0 }
+            };
+            let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
+            adaptive::Options { priority, short, icon }
+        });
+        self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
@@ -549,6 +570,11 @@ impl App {
         let away = self.away();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
+        let cards = if c.float_islands {
+            let cards = floating::plates(&zones, &pos, plate);
+            self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
+            cards
+        } else { vec![] };
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
@@ -581,14 +607,19 @@ impl App {
         g.ink.set(b.ink);
         let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0 && (full == 0.0 || full == 1.0) && (firm == 0.0 || firm == 1.0), vec![]);
         b.surf.draw(g, |g| {
-            if full >= 1.0 {} else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
+            if c.float_islands {
+                for &(r, radius) in &cards {
+                    if full < 1.0 { g.plate(r, radius, look); }
+                    if full > 0.0 { g.fill(r, radius, rgba(tone, full)); }
+                }
+            } else if full >= 1.0 {} else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
                 // 底色跟着文字走：深色壁纸上是深底白字，不会发灰
                 let t = g.wear(plate, g.tint(look.0, look.1));
                 g.fill(plate, 0.0, match b.ink { _ if g.pal > 0 && look.0 != crate::config::CLEAR => t, 1 if see => rgba(0x1E1E20, t.a), 2 if see => rgba(0xF6F6F8, t.a), _ => t });
                 if look.0 == crate::config::CLEAR { g.fade(plate, if g.lit() { rgba(0, 0.20) } else { rgba(0xFFFFFF, 0.22) }, c.low()); }
                 else { g.trim(plate, c.low(), t.a); }
             }
-            if full > 0.0 { g.fill(plate, rad, rgba(tone, full)); }
+            if !c.float_islands && full > 0.0 { g.fill(plate, rad, rgba(tone, full)); }
             let fg = g.fg();
             // 分组胶囊：每个区域一块，或每个模块一块
             let pill = |x: f32, w: f32| if w > 4.0 { g.fill(R::new(x, y + 2.0, w, bh - 4.0), (bh - 4.0) / 2.0, if g.lit() { rgba(0x1E1E20, 0.46) } else { rgba(0xFFFFFF, 0.58) }); };
@@ -625,7 +656,7 @@ impl App {
                 if task { born[i] = b.go.come(&grow); }
             }
             let mut n = 0;
-            for &(x, from, to) in &pos {
+            for &(x, from, to) in pos.iter().filter(|_| !c.float_islands) {
                 let v = &row[n..n + to - from];
                 n += to - from;
                 let solo = |p: &Piece| matches!(p.d, D::Gap | D::Line | D::Win(..) | D::Slot) || matches!(p.d, D::Plug(i) if self.plugins.list.get(i).is_some_and(|q| q.bar.box_w > 0.0));
@@ -651,7 +682,11 @@ impl App {
                     let r = R::new(x, y, p.w, bh);
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
                     let hot = b.go.lit(&format!("h{}", name(&p.hit)), b.hover.as_ref() == Some(&p.hit));
-                    if hot > 0.0 { let c = g.hover(); g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), C { a: c.a * hot, ..c }); }
+                    if hot > 0.0 {
+                        let color = g.hover();
+                        let (dx, radius) = if c.float_islands { (1.5, (bh - 6.0) * 0.5) } else { (0.0, 5.0f32.max(rad - 3.0)) };
+                        g.fill(R::new(r.x + dx, y + 3.0, r.w - dx * 2., bh - 6.0), radius, C { a: color.a * hot, ..color });
+                    }
                     // 新出现的任务按钮淡入
                     let _born = Sheer::on(g, r, born[at]);
                     if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
@@ -751,6 +786,21 @@ impl App {
                         }
                         D::Plug(i) => {
                             let l = &plugins[*i].bar;
+                            if let Some(mode) = compact.get(i) {
+                                let col=l.color.map(|k|rgba(k,1.)).unwrap_or(fg);
+                                if *mode == adaptive::Mode::Icon {
+                                    g.glyph(l.icon,r,c.bar_icon-1.,col);
+                                } else {
+                                    let mut label = r;
+                                    label.x+=7.; label.w-=14.;
+                                    if l.icon!=0 {
+                                        g.glyph(l.icon,R::new(label.x,y,c.bar_icon,bh),c.bar_icon-1.,col);
+                                        label.x+=c.bar_icon+5.; label.w-=c.bar_icon+5.;
+                                    }
+                                    g.text(&l.compact,label,f,false,Al::C,col);
+                                }
+                                continue;
+                            }
                             if l.box_w > 0.0 {
                                 let box_r = R::new(x + 2.0, y + 4.0, p.w - 4.0, bh - 8.0);
                                 let rad_b = (box_r.h / 2.0).min(10.0);
@@ -1010,6 +1060,20 @@ impl App {
             Hit::Edit => self.toggle(Kind::Menu(edit_menu()), At::Below(r.x)),
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
+            Hit::PluginOverflow => {
+                let menu = self.bar.overflow.iter().filter_map(|&i| {
+                    let p = self.plugins.list.get(i)?;
+                    let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
+                    let mut menu = self.plugin_menu(i);
+                    let action = if matches!(p.panel.as_str(), "custom" | "monitor") { Some(Act::PlugOpen(p.id.clone())) }
+                        else if !p.bar.act.is_empty() { Some(Act::PlugAct(p.id.clone(), p.bar.act.clone())) }
+                        else if !p.bar.open.is_empty() { Some(Act::Launch(p.bar.open.clone(), p.bar.args.clone())) }
+                        else { None };
+                    if let Some(a) = action { menu.insert(1, mi(t!("menu.open"), a)); }
+                    Some(mi(&label, Act::PlugSub(menu)).hint("›"))
+                }).collect();
+                self.toggle(Kind::Menu(menu),At::Mid(r.x+r.w/2.));
+            }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
             Hit::ImeSystem if btn == 1 => self.open(Kind::Menu(ime_menu()), At::Mid(r.x + r.w / 2.0)),
             Hit::ImeProvider if btn == 1 => {
@@ -1570,7 +1634,7 @@ mod tests {
     fn beside_island() {
         let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
         let run = |mut l: Vec<Piece>, mut r: Vec<Piece>| {
-            balance(&mut l, &mut r, 400.0);
+            balance(&mut l, &mut r, 400.0, |_| true);
             [l, r].map(|v| v.into_iter().map(|p| (p.w.round() as i32, p.hit)).collect::<Vec<_>>())
         };
         // 放得下：原样
@@ -1590,12 +1654,12 @@ mod tests {
         // 声明式插槽：右侧放不下时可挪到左侧，但不被文字压缩逻辑压窄
         let mut l = vec![p(80.0, Hit::Logo)];
         let mut r = vec![Piece { w: 260.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0);
+        balance(&mut l, &mut r, 400.0, |_| true);
         assert_eq!(l.iter().map(|p| (p.w.round() as i32, matches!(p.d, D::Slot))).collect::<Vec<_>>(), vec![(80, false), (260, true)]);
         assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![220]);
         let mut l = vec![p(250.0, Hit::App)];
         let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0);
+        balance(&mut l, &mut r, 400.0, |_| true);
         assert_eq!(r[0].w.round() as i32, 240);
     }
     #[test]

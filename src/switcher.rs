@@ -133,6 +133,22 @@ pub fn diff_card_titles(old: &[Item], new: &[Item]) -> Option<Vec<usize>> {
     Some(changed)
 }
 
+pub fn filter_key(k: u16) -> bool {
+    matches!(k, 0x41..=0x5a | 0x31..=0x39) || VIRTUAL_KEY(k) == VK_BACK
+}
+
+fn matches_filter(name: &str, q: &str) -> bool {
+    if name.to_lowercase().contains(q) { return true; }
+    if !name.chars().any(crate::pinyin::han) { return false; }
+    let short: String = name.chars().take(128).collect();
+    crate::launcher::initials(&short).to_lowercase().contains(q)
+        || crate::pinyin::hit(&short, &crate::pinyin::read(&short), q).is_some()
+}
+
+fn filtered(cards: &[Item], q: &str) -> Vec<Item> {
+    cards.iter().filter(|it| matches_filter(&it.app, q) || matches_filter(&it.title, q)).cloned().collect()
+}
+
 /// 会话进行中合并刷新后的候选列表：保留既有存活卡片的相对顺序并原地同步最新属性，新窗口追加到末尾
 fn preserve_order<T>(old: &[T], fresh: &mut [T], key: impl Fn(&T) -> Entry) {
     if old.iter().map(&key).eq(fresh.iter().map(&key)) { return; }
@@ -202,6 +218,8 @@ pub struct State {
     pub items: Vec<Item>,
     /// 还没显示时只存候选身份；绘制中转回隐藏提交时也走同一条路径。
     pending: Vec<Candidate>,
+    unfiltered: Vec<Item>,
+    filter: String,
     pub sel: usize,
     pub cols: usize,
     pub mouse_origin: Option<(f32, f32)>,
@@ -752,6 +770,8 @@ impl App {
         self.untimer(T_SWITCH_SHOW);
         self.switcher.items.clear();
         self.switcher.pending.clear();
+        self.switcher.unfiltered.clear();
+        self.switcher.filter.clear();
         self.switcher.sel = 0;
         self.switcher.mouse_origin = None;
         self.switcher.mouse_active = false;
@@ -844,7 +864,42 @@ impl App {
         }
     }
 
+    // Only the foreground switcher handles these keys. No text goes through the global hook.
+    fn switcher_filter(&mut self, k: u16) {
+        let state = &mut self.switcher;
+        if (0x31..=0x39).contains(&k) {
+            let i = (k - 0x31) as usize;
+            if i < state.items.len() {
+                state.sel = i;
+                self.switcher_commit();
+            }
+            return;
+        }
+        if VIRTUAL_KEY(k) == VK_BACK {
+            if state.filter.pop().is_none() { return; }
+        } else {
+            if state.filter.len() >= 48 { return; }
+            if state.filter.is_empty() { state.unfiltered = std::mem::take(&mut state.items); }
+            state.filter.push((k as u8).to_ascii_lowercase() as char);
+        }
+        state.items = if state.filter.is_empty() { std::mem::take(&mut state.unfiltered) }
+            else { filtered(&state.unfiltered, &state.filter) };
+        state.sel = 0;
+        state.mouse_press = None;
+        state.hover_card = None;
+        state.hover_close = None;
+        state.mouse_active = false;
+        state.dirty_rects.get_mut().take();
+        if let Some(p) = self.pop.as_mut() {
+            p.go.cancel_wheel();
+            p.scroll = 0.;
+        }
+        self.switcher_ensure_visible();
+        self.draw_pop();
+    }
+
     pub fn switcher_key(&mut self, k: u16) {
+        if filter_key(k) { return self.switcher_filter(k); }
         let vk = VIRTUAL_KEY(k);
         let len = self.switcher.items.len();
         let cols = self.switcher.cols.max(1);
@@ -977,7 +1032,13 @@ impl App {
         if !matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { return; }
         let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
         let (mut items, _, prev_fg) = self.switcher_collect(self.switcher.prev_fg);
-        preserve_order(&self.switcher.items, &mut items, |it| it.entry);
+        if self.switcher.filter.is_empty() {
+            preserve_order(&self.switcher.items, &mut items, |it| it.entry);
+        } else {
+            preserve_order(&self.switcher.unfiltered, &mut items, |it| it.entry);
+            self.switcher.unfiltered = items;
+            items = filtered(&self.switcher.unfiltered, &self.switcher.filter);
+        }
         if let Some(title_changed) = diff_card_titles(&self.switcher.items, &items) {
             if title_changed.is_empty() { return; }
             for &i in &title_changed {
@@ -991,7 +1052,7 @@ impl App {
             }
             return;
         }
-        if items.is_empty() {
+        if items.is_empty() && self.switcher.filter.is_empty() {
             self.switcher_cancel();
             return;
         }
@@ -1018,6 +1079,7 @@ impl App {
             }
         }
         let it = self.switcher.items.remove(idx);
+        self.switcher.unfiltered.retain(|x| x.entry != entry);
         self.switcher.cache.remove(it.hwnd);
         let Some(next_sel) = close_sel_after(self.switcher.sel, idx, len_before) else {
             self.switcher_cancel();
@@ -1042,7 +1104,7 @@ impl App {
             return (grid.w, grid.h, grid.max_scroll);
         }
         if items.is_empty() {
-            g.text(t!("switcher.empty"), R::new(M, M, grid.w, grid.h), 13.5, false, Al::C, fg2);
+            g.text(&format!("{}  {}", self.switcher.filter, t!("switcher.empty")), R::new(M, M, grid.w, grid.h), 13.5, false, Al::C, fg2);
             return (grid.w, grid.h, 0.0);
         }
         let paint_clip = self.switcher.paint_clip.get();
@@ -1086,9 +1148,14 @@ impl App {
                 show_close,
                 liquid,
             };
+            let numbered;
+            let card = if i < 9 {
+                numbered = Item { title: format!("{}  ·  {}",i + 1,it.title), ..it.clone() };
+                &numbered
+            } else { it };
             let parts = wincard::draw_card(
                 g,
-                it,
+                card,
                 r,
                 vis,
                 &self.switcher.cache,
@@ -1115,7 +1182,8 @@ impl App {
         let fr = footer_rect(&grid);
         if paint_clip.is_none_or(|dr| rects_overlap(fr, dr)) {
             if let Some(it) = items.get(self.switcher.sel) {
-                let label = wincard::footer_label(it);
+                let mut label = wincard::footer_label(it);
+                if !self.switcher.filter.is_empty() { label = format!("{}  ·  {}   —   {}", self.switcher.filter, items.len(), label); }
                 let fy = M + OUT + grid.view_h + 6.0;
                 g.text(&label, R::new(M + OUT, fy, grid.w - 2.0 * OUT, 20.0), 12.5, false, Al::C, fg);
             }
@@ -1416,6 +1484,14 @@ mod tests {
         assert_eq!(diff_card_titles(&a, &iconic_chg), None);
         assert_eq!(diff_card_titles(&a, &reordered), None);
         assert_eq!(diff_card_titles(&a, &shortened), None);
+    }
+
+    #[test]
+    fn switcher_filter_keys_and_pinyin() {
+        assert!(matches_filter("微信", "wx") && matches_filter("微信", "weixin"));
+        assert!(matches_filter("DeskGlaze","glaz") && !matches_filter("Firefox","word"));
+        assert!(filter_key(0x31) && filter_key(0x5a) && filter_key(VK_BACK.0));
+        assert!(!filter_key(VK_F4.0) && !filter_key(VK_MENU.0));
     }
 
     #[test]

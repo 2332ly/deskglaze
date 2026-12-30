@@ -47,7 +47,7 @@ pub struct Glide {
     rolled: Cell<Option<f32>>,
 }
 
-fn ease(k: f32) -> f32 { 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3) }
+use crate::motion::ease;
 /// 首帧不带上闲置时间，高刷新率用实际帧长。
 pub fn first_dt() -> f32 {
     1.0 / crate::view::HZ.load(std::sync::atomic::Ordering::Relaxed).clamp(60, 240) as f32

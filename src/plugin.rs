@@ -110,7 +110,7 @@ const WAKE_GAP: Duration = Duration::from_secs(5);
 const SAYS: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 菜单项勾选态 */ pub check: bool, /** 级联二级子菜单 */ pub sub: Vec<Line>, /** 0..100 */ pub value: Option<u8>, /** 大于 0 时在顶栏显示为圆角输入框胶囊样式（逻辑宽度） */ pub box_w: f32 }
+pub struct Line { pub text: String, pub compact: String, pub priority: Option<u8>, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 菜单项勾选态 */ pub check: bool, /** 级联二级子菜单 */ pub sub: Vec<Line>, /** 0..100 */ pub value: Option<u8>, /** 大于 0 时在顶栏显示为圆角输入框胶囊样式（逻辑宽度） */ pub box_w: f32 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place { #[default] Bar, Dock, Island }

@@ -40,3 +40,5 @@ AirPods 和 Beats 的分项读数来自近距离的 BLE 被动广播，精度为
 使用独立的 `APPDATA` 目录启用官方岛，设置 `idle=0`、`press=2`、`hist=1`、`avoid=0`。运行 `cargo build --features shot`，随后执行 `target\debug\deskglaze.exe --shot islepeek isleaudit`。在该目录的 `DeskGlaze` 下检查 `peek-island.bmp`、`panel-island.bmp` 和 `log.txt`。测试模拟鼠标位置，不移动系统指针。
 
 在独立配置中分别启用官方岛或环轨岛并设置 `note=1`、`note_time=manual`、`note_mode=stack` 和 `note_count=1`。执行 `target\debug\deskglaze.exe --shot islealerts`，检查日志中的 `islealerts ok` 和通知堆叠、通知页、耳机提示、音量页截图。此场景使用模拟消息和电量，真机仍需验证开盖、单耳使用、断连和重新连接。
+
+在同一份测试配置中启用 `isle_shots=1`，执行 `target\debug\deskglaze.exe --shot islealerts:shot`。测试用合成图片打断一条手动关闭的通知，等待预览结束，再检查原来的通知能否关闭、通知页能否打开。`stack-shot-island.bmp` 和 `stack-resumed-island.bmp` 分别记录截图预览和恢复后的消息。

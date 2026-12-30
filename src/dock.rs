@@ -486,8 +486,8 @@ impl Dock {
         self.last = Instant::now();
         let (amp, hide) = (self.amp_to(c), self.hide_to(c));
         let still = self.go.still.get();
-        self.amp = if still { amp } else { amplify(self.amp, amp, dt, c.speed) };
-        self.hide = if !c.slide_fx || still { hide } else { crate::glide::auto_hide(self.hide, hide, dt, c.speed) };
+        self.amp = if still { amp } else { amplify(self.amp, amp, dt, c.rate()) };
+        self.hide = if !c.slide_fx || still { hide } else { crate::glide::auto_hide(self.hide, hide, dt, c.rate()) };
         self.bounce.retain(|_, b| b.active(c, self.last));
         self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
         self.dirty = true;
@@ -1007,7 +1007,7 @@ impl App {
                     }
                 }
                 // 没了的忘掉：再打开时算新来的，重新长出来
-                for k in d.keys.iter().filter(|k| !keys.contains(k)) { d.go.lose(&format!("x{k}")); d.go.lose(&format!("in{k}")); }
+                for k in d.keys.iter().filter(|k| !keys.contains(k)) { d.go.lose(&format!("x{k}")); d.go.lose(&format!("in{k}")); d.go.lose(&format!("press{k}")); }
                 d.gone.retain(|g| !keys.contains(&g.0));
                 d.keys = keys;
             }
@@ -1155,8 +1155,11 @@ impl App {
                     g.plate(out(q), q.w.min(q.h) * c.radius, look);
                 }
                 if let Some(b) = bounce.get(&it.key) {
-                    r.y -= b.height(Instant::now()) * c.icon;
+                    r.y -= b.height(Instant::now()) * c.icon * c.motion().bounce;
                 }
+                let down = drag.as_ref().is_some_and(|d| !d.on && d.key == it.key);
+                let press = go.lit(&format!("press{}", it.key), down);
+                if press > 0.0 { r = r.inset(r.w * c.motion().press * press); }
                 let by = if top == Some(i) { (0.0, 0.0) } else { swayed(pokes.iter().filter(|p| p.0 == it.key).map(|p| (p.1, p.2.elapsed().as_secs_f32())), c.icon) };
                 (r.x, r.y) = (r.x + by.0, r.y + by.1);
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
@@ -1500,6 +1503,7 @@ impl App {
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
+                self.dock.dirty = true;
                 self.dock.drag = Some(Drag { key: self.dock.items[i].key.clone(), start: p, pos: p, on: false, over: None, merge: None, kept: false });
                 unsafe { SetCapture(self.dock.surf.hwnd); }
             }
@@ -1532,6 +1536,7 @@ impl App {
         unsafe { let _ = ReleaseCapture(); }
         let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
+            self.dock.dirty = true;
             if d.on {
                 self.untimer(T_MERGE);
                 let out = p.1 < self.dock.top() - 24.0;
@@ -1925,11 +1930,21 @@ impl App {
                 None => None,
             };
             if hit != self.bar.hover { self.bar.hover = hit; self.draw_bar(); }
+        } else if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h && matches!(p.kind, Kind::Preview(_))) {
+            let was = p.hit();
+            p.mouse = p.surf.to_logical(x, y);
+            if let Some(Act::Activate(w)) = p.hit_act() { on = Some((format!("#pick:{w}"), vec![w])); }
+            if p.hit() != was { self.pop_soon(); }
         } else if self.is_isle(h) { self.isle_over(x, y); } else { self.on_move(h, x, y); }
         let on = on.filter(|o| !o.1.is_empty() || o.0 == "#apps");
         if self.spring.as_ref().map(|s| &s.id) == on.as_ref().map(|o| &o.0) { return; }
         match on {
-            Some((id, wins)) => { self.close_pop(); self.spring = Some(crate::drop::Spring::new(id, &wins, &self.mru, self.fg)); self.timer(T_SPRING, crate::drop::FIRST); }
+            Some((id, wins)) => {
+                let card = id.starts_with("#pick:");
+                if !card && !matches!(&self.pop, Some(p) if matches!(&p.kind,Kind::Preview(k) if k == &id)) { self.close_pop(); }
+                self.spring = Some(crate::drop::Spring::new(id, &wins, &self.mru, self.fg));
+                self.timer(T_SPRING, if card { crate::drop::PICK } else { crate::drop::FIRST });
+            }
             None => { self.spring = None; self.untimer(T_SPRING); }
         }
     }
@@ -1950,8 +1965,23 @@ impl App {
             }
             return;
         }
+        if let Some(s) = &self.spring {
+            if self.cfg.previews && !self.full && s.multiple() {
+                let key = s.id.clone();
+                if matches!(&self.pop,Some(p) if matches!(&p.kind,Kind::Preview(k) if k == &key)) { return; }
+                if let Some(i) = self.dock.items.iter().position(|it| it.key == key) {
+                    self.open(Kind::Preview(key), self.above(i));
+                    if matches!(&self.pop, Some(p) if matches!(p.kind,Kind::Preview(_))) { return; }
+                }
+            }
+        }
+        let chosen = self.spring.as_ref().is_some_and(|s| s.id.starts_with("#pick:"));
         let Some((h, more)) = self.spring.as_mut().and_then(|s| s.next()) else { return };
-        if h != self.fg || unsafe { IsIconic(tasks::hw(h)) }.as_bool() { self.win_show(h); }
+        if chosen {
+            if !self.pop.as_ref().is_some_and(|p| matches!(p.kind,Kind::Preview(_)) && matches!(p.hit_act(),Some(Act::Activate(w)) if w == h)) { return; }
+            self.close_pop_ex(false);
+        }
+        if tasks::is_window(h) && (h != self.fg || unsafe { IsIconic(tasks::hw(h)) }.as_bool()) { self.win_show(h); }
         if more { self.timer(T_SPRING, crate::drop::NEXT); }
     }
 

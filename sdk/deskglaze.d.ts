@@ -1,7 +1,7 @@
 /** DeskGlaze API 11. Add a triple-slash reference to this file in main.js. */
 type DGPermission = 'net'|'run'|'window'|'media'|'layer'|'layout'|'ipc'|'bus'|'audio'|'clipboard'|'apps'|'files'|'wallpaper'|'island'|'notifications'|'manage'|'devices'|'sound'|'calendar'|'spectrum';
 type DGAction = {act:string;text:string};
-type DGItem = {text?:string; sub?:string; icon?:string; color?:string; act?:string; value?:string|number; open?:string; args?:string; [k:string]:unknown};
+type DGItem = {text?:string; compactText?:string; priority?:number; sub?:string; icon?:string; color?:string; act?:string; value?:string|number; open?:string; args?:string; [k:string]:unknown};
 type DGActivity = DGItem & {level?:'active'|'urgent'|'passive'; bare?:boolean; w?:number; draw?:string[]};
 type DGSurfacePage = 'home'|'media'|'timer'|'watch'|'jobs'|'files'|'drop'|'devices'|'notifications'|'clipboard'|'audio'|'activity';
 type DGPage = {index:number;kind:DGSurfacePage;selected:boolean;active:boolean;id?:string;name?:string;icon?:string;panel?:boolean};

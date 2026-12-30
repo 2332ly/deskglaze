@@ -1145,7 +1145,8 @@ pub fn clip_files() -> Vec<String> {
     }
 }
 /// 把文件拖出去（系统标准拖放，松手才返回）；返回是否放下了
-pub fn drag_files(v: &[String]) -> bool {
+pub fn drag_files(v: &[String]) -> bool { drag_paths(v,false) }
+pub fn drag_paths(v: &[String], copy_only:bool) -> bool {
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::*;
     if v.is_empty() { return false; }
@@ -1154,7 +1155,7 @@ pub fn drag_files(v: &[String]) -> bool {
         let r = (|| -> windows::core::Result<bool> {
             let d: IDataObject = SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)?;
             OleInitialize(None)?;
-            let r = SHDoDragDrop(None, &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            let r = SHDoDragDrop(None, &d, None, if copy_only {DROPEFFECT_COPY} else {DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK});
             OleUninitialize();
             Ok(r?.0 != 0)
         })();
@@ -1188,6 +1189,21 @@ unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
     let _ = CloseClipboard();
     ok
 }
+/// Clipboard must already be open on the calling thread.
+pub(crate) unsafe fn clip_barred() -> bool {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    let id = |s: PCWSTR| RegisterClipboardFormatW(s);
+    [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")].into_iter().any(|s| IsClipboardFormatAvailable(id(s)).is_ok())
+        || GetClipboardData(id(w!("CanIncludeInClipboardHistory"))).ok().is_some_and(|h| {
+            let g = HGLOBAL(h.0);
+            if GlobalSize(g) < 4 { return true; }
+            let p = GlobalLock(g) as *const u32;
+            if p.is_null() { return true; }
+            let no = *p == 0;
+            let _ = GlobalUnlock(g);
+            no
+        })
+}
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
 pub fn clip_note() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
@@ -1195,9 +1211,7 @@ pub fn clip_note() -> Option<String> {
         // 复制的程序可能还占着剪贴板
         let mut n = 0;
         while OpenClipboard(None).is_err() { n += 1; if n > 5 { return None; } std::thread::sleep(std::time::Duration::from_millis(8)); }
-        let id = |s: PCWSTR| RegisterClipboardFormatW(s);
-        let barred = [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")].into_iter().any(|s| IsClipboardFormatAvailable(id(s)).is_ok())
-            || GetClipboardData(id(w!("CanIncludeInClipboardHistory"))).ok().is_some_and(|h| { let g = HGLOBAL(h.0); let p = GlobalLock(g) as *const u32; let no = !p.is_null() && GlobalSize(g) >= 4 && *p == 0; let _ = GlobalUnlock(g); no });
+        let barred = clip_barred();
         let t = if barred { None } else { GetClipboardData(13).ok().and_then(|h| {
             let g = HGLOBAL(h.0);
             let p = GlobalLock(g) as *const u16;

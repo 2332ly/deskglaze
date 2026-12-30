@@ -53,6 +53,15 @@ Want network speed in the top bar, album art in the Dock or sticky notes on your
 
 Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
 
+## Window and bar interactions
+
+- **Drag a file to a window.** Hover over an app with multiple windows on the Dock or bar. Pause over the desired preview for about 0.3 seconds, then drop the file inside the activated app. Disabling previews restores cycling.
+- **Move a window.** Drag a preview card across displays. Release to place the window at the outline, or press `Esc` to cancel. Resizable windows snap to halves on the left and right edges and quarters at the corners.
+- **Search apps.** Repeating a short query favors your previous app choice. Exact names stay first. Alphanumeric words of four or more characters tolerate one insertion, deletion, replacement or adjacent swap. The local `usage.txt` retains at most 400 hashed query and app pairs with usage counts and timestamps.
+- **Switch windows.** With the experimental switcher enabled, hold `Alt` after opening the cards. Press `1` through `9` to pick directly, or type letters to filter titles, app names and Pinyin. Backspace edits the filter. Release `Alt` to switch or press `Esc` to cancel.
+- **Customize the bar.** Choose Floating islands in Layout or enable independent modules in Appearance. When space runs out, plugins can switch to compact text, then icons, then the overflow menu. Right-click to give a plugin priority. Select a style in the system animation settings for a live preview. Natural adds a slight bounce, Lively gives the island a longer, springier transition, and Subtle fades panels in and out quickly.
+- **Preview screenshots.** Enable the option in your island provider's settings. Finish a WeChat `Alt+A` or Windows `PrtSc` capture and copy it to the clipboard for a five-second preview. Copying a regular PNG or bitmap also works. Saving a file alone does not trigger a preview. Clicking or dragging saves a PNG under Pictures/DeskGlaze and adds it to the shelf. Untouched images stay in memory only.
+
 ## Settings
 
 | Where | What you can do |
@@ -108,6 +117,8 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 ## Plugins
 
 Open **Settings → Plugin center** and search by name, description or author. Select **Source** to change the download source or enter a custom mirror URL. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
+
+The [AI assistant example](docs/assistant-status.md) displays local task progress, approvals, completions, errors and reported quotas. Bar plugins can declare a short label and priority with `desk.bar({text:'Building 42%', compactText:'42%', icon:'E916', priority:75})`. Lower priorities collapse first. The range is 0 to 100 with a default of 50.
 
 Select **Installed** to switch a plugin on, adjust its settings with the gear button or check for updates. You can turn individual plugins off and back on without reinstalling them.
 

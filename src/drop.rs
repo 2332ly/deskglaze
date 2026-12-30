@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_DROPFILES};
 /// 停多久切过去；一个应用有几个窗口时，继续停着每隔多久换下一个
 pub const FIRST: u32 = 500;
 pub const NEXT: u32 = 1200;
+pub const PICK: u32 = 320;
 
 /// 正拖着几个文件；拖的不是文件时是 0
 pub static FILES: AtomicUsize = AtomicUsize::new(0);
@@ -39,6 +40,7 @@ impl Spring {
         let n = (wins.len() > 1 && wins[0] == fg) as usize;
         Spring { id, wins, n }
     }
+    pub fn multiple(&self) -> bool { self.wins.len() > 1 }
     /// 该切到哪个窗口，之后还要不要接着换
     pub fn next(&mut self) -> Option<(isize, bool)> {
         let h = *self.wins.get(self.n % self.wins.len().max(1))?;
