@@ -8,6 +8,14 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+pub const ROW_H: f32 = 51.0;
+
+/// 其余模块排完后分配整行。最少留一行，空间仍不足时由控制中心滚动。
+pub fn list_height(count: usize, room: f32) -> f32 {
+    if count == 0 { return 36.0; }
+    (room / ROW_H).floor().clamp(1.0, 4.0).min(count as f32) * ROW_H
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Row {
     pub key: String,
@@ -15,11 +23,22 @@ pub struct Row {
     pub name: String,
     pub level: f32,
     pub muted: bool,
+    pub active: bool,
 }
 
 #[derive(Clone, Copy)]
 pub enum Change { Volume(f32), Mute(bool) }
 impl Row {
+    fn merge(&mut self, active: bool, muted: bool, level: f32) {
+        self.active |= active;
+        self.muted &= muted;
+        self.level = self.level.max(level);
+    }
+
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        other.active.cmp(&self.active).then_with(|| self.name.cmp(&other.name)).then_with(|| self.key.cmp(&other.key))
+    }
+
     fn change(&mut self, action: Change) {
         match action {
             Change::Volume(v) => {
@@ -39,16 +58,18 @@ pub struct Mixer {
     serial: u64,
     pub rows: Vec<Row>,
     pub state: &'static str,
+    /// 内层列表的滚动位置保存在 rail.at，随合成器关闭或切换设备一起清空。
+    pub list: Box<crate::glide::Glide>,
 }
 
 impl Mixer {
-    #[cfg(feature = "shot")]
+    #[cfg(any(test, feature = "shot"))]
     pub fn sample() -> Self {
         let (tx, _) = mpsc::channel();
         let (_, rx) = mpsc::channel();
         let rows = [("Music", 0.30, false), ("Game", 0.8, true), ("Browser", 0.5, false)].into_iter()
-            .map(|(name, level, muted)| Row { key: name.into(), name: name.into(), path: String::new(), level, muted }).collect();
-        Self { tx, rx, rows, state: "", serial: 0 }
+            .map(|(name, level, muted)| Row { key: name.into(), name: name.into(), path: String::new(), level, muted, active: true }).collect();
+        Self { tx, rx, rows, state: "", serial: 0, list: Default::default() }
     }
 
     pub fn open(ui: HWND) -> Self {
@@ -66,7 +87,34 @@ impl Mixer {
                 unsafe { CoUninitialize(); }
             } else { notify((0, None)); }
         });
-        Self { tx, rx, serial: 0, rows: vec![], state: if spawn.is_ok() { t!("control.mixer_loading") } else { t!("control.mixer_failed") } }
+        Self { tx, rx, serial: 0, rows: vec![], list: Default::default(), state: if spawn.is_ok() { t!("control.mixer_loading") } else { t!("control.mixer_failed") } }
+    }
+
+    pub fn layout(&self, view: crate::gfx::R) -> Option<crate::launcher::Rail> {
+        let max = self.rows.len() as f32 * ROW_H - view.h;
+        let rail = (max > 0.0).then(|| crate::launcher::Rail {
+            x: view.x + view.w - 9.0, top: view.y, bot: view.y + view.h,
+            at: self.list.rail.get().map_or(0.0, |r| r.at.min(max)), max,
+        });
+        if rail.is_none() { self.list.cancel_wheel(); }
+        self.list.rail.set(rail);
+        rail
+    }
+
+    pub fn wheel(&self, (x, y): (f32, f32), delta: i32) -> bool {
+        let Some(r) = self.list.rail.get() else { return false };
+        if !self.list.view.get().is_some_and(|v| v.has(x, y)) { return false; }
+        if delta > 0 && r.at <= 0.0 || delta < 0 && r.at >= r.max { return false; }
+        self.list.wheel_input_by(r.at, r.max, delta, ROW_H);
+        true
+    }
+
+    pub fn step(&self, still: bool) {
+        if let Some(mut r) = self.list.rail.get() {
+            self.list.still.set(still);
+            r.at = self.list.wheel_step(r.at, r.max);
+            self.list.rail.set(Some(r));
+        }
     }
 
     pub fn change(&mut self, key: &str, action: Change) {
@@ -132,7 +180,9 @@ fn enumerate(devices: &IMMDeviceEnumerator) -> Option<Vec<Group>> {
         for i in 0..sessions.GetCount().ok()? {
             let Ok(base) = sessions.GetSession(i) else { continue };
             let Ok(info) = base.cast::<IAudioSessionControl2>() else { continue };
-            if !info.GetState().is_ok_and(|s| s != AudioSessionStateExpired) { continue; }
+            let Ok(state) = info.GetState() else { continue };
+            if state == AudioSessionStateExpired { continue; }
+            let active = state == AudioSessionStateActive;
             let Ok(control) = base.cast::<ISimpleAudioVolume>() else { continue };
             let (Ok(level), Ok(mute)) = (control.GetMasterVolume(), control.GetMute()) else { continue };
             let (key, path, name) = if info.IsSystemSoundsSession() == S_OK {
@@ -145,22 +195,73 @@ fn enumerate(devices: &IMMDeviceEnumerator) -> Option<Vec<Group>> {
                 (path.to_lowercase(), path, name)
             };
             if let Some(g) = groups.iter_mut().find(|g| g.row.key == key) {
-                g.row.muted &= mute.as_bool();
-                g.row.level = g.row.level.max(level);
+                g.row.merge(active, mute.as_bool(), level);
                 g.controls.push(control);
             } else {
-                let row = Row { key, path, name, level, muted: mute.as_bool() };
+                let row = Row { key, path, name, level, muted: mute.as_bool(), active };
                 groups.push(Group { row, controls: vec![control] });
             }
         }
     }
-    groups.sort_by(|a,b| a.row.name.cmp(&b.row.name).then(a.row.key.cmp(&b.row.key)));
+    groups.sort_by(|a,b| a.row.order(&b.row));
     Some(groups)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixer_keeps_whole_rows_and_caps_at_four() {
+        assert_eq!(list_height(0, 400.0), 36.0);
+        assert_eq!(list_height(3, 400.0), 3.0 * ROW_H);
+        assert_eq!(list_height(100, 400.0), 4.0 * ROW_H);
+        assert_eq!(list_height(10, 3.0 * ROW_H - 0.5), 2.0 * ROW_H);
+        assert_eq!(list_height(10, -100.0), ROW_H);
+    }
+
+    #[test]
+    fn mixer_prioritizes_any_active_session_without_dropping_muted_or_paused_apps() {
+        let mut mix = Mixer::sample();
+        for r in &mut mix.rows { r.active = false; }
+        mix.rows[0].merge(true, true, 0.2);
+        mix.rows[0].merge(false, true, 0.7);
+        mix.rows[1].merge(true, true, 0.6);
+        mix.rows.sort_by(Row::order);
+        assert_eq!(mix.rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["Game", "Music", "Browser"]);
+        assert!(mix.rows[0].muted);
+        assert_eq!((mix.rows[1].active, mix.rows[1].muted, mix.rows[1].level), (true, false, 0.7));
+        assert!(!mix.rows[2].active);
+    }
+
+    #[test]
+    fn mixer_wheel_obeys_clip_edges_and_session_changes() {
+        use crate::gfx::R;
+        let mut mix = Mixer::sample();
+        let view = R::new(10.0, 40.0, 300.0, ROW_H);
+        mix.layout(view);
+        mix.list.view.set(Some(R { h: 30.0, ..view }));
+        let mouse = (100.0, 50.0);
+        assert!(!mix.wheel((100.0, 75.0), -120));
+        assert!(!mix.wheel(mouse, 120));
+        assert!(mix.wheel(mouse, -120));
+        mix.step(true);
+        assert_eq!(mix.layout(view).unwrap().at, ROW_H);
+        assert!(mix.wheel(mouse, -60));
+        mix.step(false);
+        assert_eq!(mix.layout(view).unwrap().at, 1.5 * ROW_H);
+        assert!(mix.wheel(mouse, -120));
+        mix.step(true);
+        assert!(!mix.wheel(mouse, -120));
+        mix.rows.truncate(2);
+        assert_eq!(mix.layout(view).unwrap().at, ROW_H);
+        assert!(mix.wheel(mouse, 120));
+        mix.rows.truncate(1);
+        assert!(mix.layout(view).is_none());
+        assert!(!mix.list.moving());
+        assert!(!mix.wheel(mouse, 120));
+    }
+
     #[test]
     #[ignore = "requires a Windows audio output, read-only"]
     fn read_live_sessions() {
@@ -179,10 +280,10 @@ mod tests {
 
     #[test]
     fn mixer_only_changes_selected_app() {
-        let row = |key: &str| Row { key: key.into(), name: key.into(), path: String::new(), muted: true, level: 0.8 };
+        let row = |key: &str| Row { key: key.into(), name: key.into(), path: String::new(), muted: true, level: 0.8, active: true };
         let (tx, commands) = mpsc::channel();
         let (push, rx) = mpsc::channel();
-        let mut mix = Mixer { tx, rx, serial: 0, state: "", rows: vec![row("game"), row("music")] };
+        let mut mix = Mixer { tx, rx, serial: 0, state: "", rows: vec![row("game"), row("music")], list: Default::default() };
         push.send((0, Some(vec![row("other")]))).unwrap();
         mix.change("music", Change::Volume(0.3));
         mix.refresh();

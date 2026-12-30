@@ -87,6 +87,67 @@ fn spinner(k: usize) -> isize {
 
 fn with(f: impl FnOnce(&mut app::App)) { APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { f(a) }) }
 
+/// 模拟长列表和窄屏，不读写实际应用的音量。
+fn check_mixer_scroll(a: &mut app::App) {
+    use crate::mixer::{Mixer, ROW_H};
+    use popup::{Act, At, Kind};
+    a.close_pop();
+    let old = (a.cfg.clone(), a.screen, a.scale, a.audio.take());
+    a.cfg.mixer_open = false;
+    a.cfg.sound_folded = false;
+    a.cfg.control = config::Config::parse("control2=sound,wifi,bt,dark,net,shot,cast,night,power,sys").control;
+    for (w, h, scale, rows) in [(3840, 2160, 2.5, 4), (1280, 720, 2.0, 1)] {
+        a.screen = RECT { left: 0, top: 0, right: w, bottom: h };
+        a.scale = scale;
+        a.toggle(Kind::Control, At::BelowRight(w as f32 / scale - 8.0));
+        let mut mix = Mixer::sample();
+        let sample = mix.rows[0].clone();
+        for n in 4..=100 {
+            let key = format!("App {n}");
+            mix.rows.push(crate::mixer::Row { key: key.clone(), name: key, ..sample.clone() });
+        }
+        let p = a.pop.as_mut().unwrap();
+        p.mixer = Some(mix);
+        p.go = Default::default();
+        a.draw_pop();
+        let p = a.pop.as_mut().unwrap();
+        let rail = p.mixer.as_ref().unwrap().list.rail.get().unwrap();
+        assert_eq!(rail.bot - rail.top, rows as f32 * ROW_H);
+        assert!(p.surf.y >= 0 && p.surf.y + p.visible_h <= h);
+        assert_eq!(p.hits.iter().filter(|(_, act)| matches!(act, Act::AppVol(_))).count(), rows);
+        assert_eq!(p.max > 0.0, rows == 1);
+        p.surf.save(&config::dir().join(format!("mixer-{rows}.bmp")));
+        p.mouse = (rail.x - 40.0, rail.top + 23.0);
+        a.pop_wheel(-12001);
+        a.pops_frame();
+        let p = a.pop.as_ref().unwrap();
+        assert_eq!(p.scroll, 0.0);
+        assert!(p.find(&|act| matches!(act, Act::AppVol(k) if k == "App 100")).is_some_and(|r| r.h > 25.0));
+        assert!(p.find(&|act| matches!(act, Act::AppMute(k, _) if k == "Music")).is_none());
+        if rows == 1 {
+            a.pop_wheel(-121);
+            a.pops_frame();
+            assert!(a.pop.as_ref().unwrap().scroll > 0.0);
+        } else {
+            let id = p.surf.hwnd.0 as isize;
+            let x = ((rail.x + 2.0) * scale) as i32;
+            let y = ((rail.bot - 14.0) * scale) as i32;
+            a.on_down(id, 0, x, y);
+            assert!(matches!(a.pop.as_ref().unwrap().grip, Some(popup::Grip::Mixer(_))));
+            a.on_move(id, x - 70, 0);
+            a.on_up(id, 0, x - 70, 0);
+            let p = a.pop.as_mut().unwrap();
+            assert_eq!(p.mixer.as_ref().unwrap().list.rail.get().unwrap().at, 0.0);
+            p.mixer.as_mut().unwrap().rows.truncate(2);
+            a.draw_pop();
+            assert!(a.pop.as_ref().unwrap().mixer.as_ref().unwrap().list.rail.get().is_none());
+        }
+        a.close_pop();
+    }
+    (a.cfg, a.screen, a.scale, a.audio) = old;
+    config::log("mixscroll ok");
+}
+
 pub fn run() {
     let out = config::dir();
     let say = |s: String| { config::log(&s); };
@@ -2354,7 +2415,7 @@ pub fn run() {
             "scroll" => { with(|a| if a.prefs.is_some() { a.in_prefs(|a| a.pop_wheel(-v.parse::<i32>().unwrap_or(0))) } else { a.pop_wheel(-v.parse::<i32>().unwrap_or(0)) }); }
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }
-            // 鼠标停在第 n 个运行中的应用上，检查预览
+            "mixscroll" => with(check_mixer_scroll),
             // 离屏验证折叠、独立音量和默认分类。不接触实际的应用音频会话。
             "issue166" => {
                 use popup::Act;
@@ -2372,7 +2433,7 @@ pub fn run() {
                 save("mix");
                 with(|a| {
                     let p = a.pop.as_ref().unwrap();
-                    assert!(p.find(&|a| matches!(a, Act::AppVol(k) if k == "Game")).is_some());
+                    assert!(p.find(&|a| matches!(a, Act::AppVol(k) if k == "Music")).is_some());
                     assert!(p.find(&|a| matches!(a, Act::Vol)).is_some());
                     a.glide.still.set(true);
                     a.run(Act::SoundFold);

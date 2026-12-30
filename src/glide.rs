@@ -198,8 +198,11 @@ impl Glide {
     }
     /// 整格同向连滚时累加，反向则从眼前的位置走。细分事件在同一帧内按有符号增量相加。
     pub fn wheel_input(&self, now: f32, max: f32, delta: i32) {
+        self.wheel_input_by(now, max, delta, 80.0);
+    }
+    pub fn wheel_input_by(&self, now: f32, max: f32, delta: i32, step: f32) {
         if delta == 0 { return; }
-        let dy = -delta as f32 / 120.0 * 80.0;
+        let dy = -delta as f32 / 120.0 * step;
         if !self.on_path(now, max) { self.cancel_wheel(); }
         let fine = delta % 120 != 0 || self.precise.get();
         // 同帧收到整格和细分消息时都计入位移。切换到细分输入时丢弃上一帧的惯性。

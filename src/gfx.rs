@@ -609,8 +609,9 @@ impl Gfx {
     #[cfg(feature = "shot")]
     pub fn flush(&self) { unsafe { let _ = self.rt.Flush(None, None); } }
     pub fn out(&self, r: R, pad: f32) -> bool {
-        self.clips.borrow().last().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
+        self.clip_bounds().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
     }
+    pub fn clip_bounds(&self) -> Option<R> { self.clips.borrow().last().copied() }
     pub fn clip(&self, r: Option<R>) {
         if self.dry.get() { return; }
         let mut v = self.clips.borrow_mut();

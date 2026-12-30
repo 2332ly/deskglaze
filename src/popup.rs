@@ -295,6 +295,17 @@ pub fn see_through(h: isize, x: i32, y: i32) -> bool {
     }
     false
 }
+fn clip_control_hits(hits: &mut [(R, Act)], top: f32, bottom: f32) {
+    for (r, _) in hits {
+        let end = (r.y + r.h).min(bottom);
+        r.y = r.y.max(top);
+        r.h = (end - r.y).max(0.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Grip { Main(f32), Mixer(f32) }
+
 pub struct Popup {
     row_heights: std::cell::RefCell<Vec<f32>>,
     pub note_rects: std::cell::RefCell<Vec<(u32, R)>>,
@@ -336,8 +347,8 @@ pub struct Popup {
     pub apps_catalog: Option<Box<crate::launcher::AppsCatalog>>,
     /// Esc 取消拖拽后，吞掉对应的一次左键抬起，避免误触发点击
     pub apps_drag_cancel: bool,
-    /// 正拖着应用面板的滚动条：抓在滑块的哪里
-    pub grip: Option<f32>,
+    /// 记住按下的是哪条滚动条和滑块内的偏移，拖出列表后仍跟随原滑块。
+    pub grip: Option<Grip>,
     /// Win11 文件夹分组模式下当前展开的分组浮层及其滚动偏移与上限
     pub folder: Option<String>,
     pub folder_scroll: f32,
@@ -467,7 +478,10 @@ impl Popup {
     }
     /// 里面还有东西在动，或等着重画（含级联子菜单）。设置窗口的过渡另算
     pub fn restless(&self) -> bool { self.uneasy() || self.child.as_deref().is_some_and(|c| c.restless()) }
-    fn uneasy(&self) -> bool { !self.min && (self.stale || !matches!(self.kind, Kind::Settings) && self.go.moving()) }
+    fn uneasy(&self) -> bool {
+        !self.min && (self.stale || !matches!(self.kind, Kind::Settings) && self.go.moving()
+            || self.mixer.as_ref().is_some_and(|m| m.list.wheel.get().is_some()))
+    }
     fn core(&self) -> [i32; 4] {
         self.surf.screen_rect((M * self.surf.scale) as i32, if self.visible_h > 0 { self.visible_h } else { self.surf.h })
     }
@@ -1314,6 +1328,7 @@ impl App {
             let folder = self.pop.as_ref().is_some_and(|p| self.apps_folder_active(p));
             if let Some(p) = self.pop.as_mut().filter(|p| !matches!(p.kind, Kind::Settings)) {
                 if folder { p.folder_scroll = p.go.wheel_step(p.folder_scroll, p.folder_max); } else { p.scroll = p.go.wheel_step(p.scroll, p.max); }
+                if let Some(mix) = &p.mixer { mix.step(p.go.still.get()); }
             }
             // 一排一排滚的窗口切换器：整张重画
             if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { *self.switcher.dirty_rects.borrow_mut() = None; }
@@ -1450,7 +1465,7 @@ impl App {
         self.g.dry.set(true);
         #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         if matches!(p.kind, Kind::Apps) { self.prepare_apps(p); }
-        if p.drag.is_none() { if let Some(m) = &mut p.mixer { m.refresh(); } }
+        if p.drag.is_none() && p.grip.is_none() { if let Some(m) = &mut p.mixer { m.refresh(); } }
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
         #[cfg(feature = "shot")] crate::shot::lap(0, lap);
         self.g.dry.set(false);
@@ -1994,6 +2009,7 @@ impl App {
         let flush = |y: &mut f32, kind: u8, n: usize| { let (per, h) = row(kind); *y += n.div_ceil(per) as f32 * h; };
         if g.dry.get() { p.row_heights.borrow_mut().clear(); }
         let mut row_index = 0;
+        let mut mixer_row = None;
         for &c in &self.cfg.control {
             let Some((id, name, ic, k)) = crate::config::ctl(c) else { continue };
             let name = name.as_str();
@@ -2068,6 +2084,7 @@ impl App {
                     // 在测量时保留每个模块的目标高度，绘制时让下面的模块一起移动。
                     if g.dry.get() {
                         let height = self.control_row(g, p, hits, id, &inf, r);
+                        if id == "sound" { mixer_row = Some(row_index); }
                         p.row_heights.borrow_mut().push(height);
                         y += height;
                     } else {
@@ -2077,7 +2094,7 @@ impl App {
                         } else { target };
                         let from = hits.len();
                         if height < target { g.clip(Some(R { h: height, ..r })); }
-                        self.control_row(g, p, hits, id, &inf, r);
+                        self.control_row(g, p, hits, id, &inf, R { h: target, ..r });
                         if height < target {
                             g.clip(None);
                             for (q, _) in &mut hits[from..] { q.h = q.h.min(y + height - q.y).max(0.0); }
@@ -2095,7 +2112,13 @@ impl App {
         p.hover(g, e, 12.0, e.has(mx, my));
         g.text(t!("control.edit"), e, 11.5, false, Al::C, g.fg2());
         hits.push((e, Act::Goto(crate::settings::CONTROL)));
-        let height = y + p.scroll + 30.0 - M;
+        let mut height = y + p.scroll + 30.0 - M;
+        // 声音模块可由用户调换顺序。等下方模块和编辑按钮也量完，再给应用列表分配空间。
+        if let (Some(index), Some(mix)) = (mixer_row, &p.mixer) {
+            let extra = crate::mixer::list_height(mix.rows.len(), limit - height);
+            p.row_heights.borrow_mut()[index] += extra;
+            height += extra;
+        }
         let max = (height - limit).max(0.0);
         if !g.dry.get() {
             g.clip(None);
@@ -2104,11 +2127,7 @@ impl App {
                 let rail = crate::launcher::Rail { x: M + w - 8.0, top: M + 12.0, bot: M + limit - 6.0, at: p.scroll, max };
                 p.control_rail.set(Some(rail));
                 rail.draw(g, p, hits, g.fg2());
-                for (r, _) in hits.iter_mut() {
-                    let end = (r.y + r.h).min(M + limit - 5.0);
-                    r.y = r.y.max(M + 5.0);
-                    r.h = (end - r.y).max(0.0);
-                }
+                clip_control_hits(hits, M + 5.0, M + limit - 5.0);
             }
         }
         (w, height.min(limit), max)
@@ -2179,6 +2198,7 @@ impl App {
                 let outs = self.audio.as_ref().filter(|_| expanded).map(|a| a.outputs()).unwrap_or_default();
                 let extra = if outs.len() > 1 { outs.len() as f32 * 26.0 + 6.0 } else { 0.0 };
                 let sound = if expanded { 62.0 + extra } else { 34.0 };
+                if g.dry.get() { return sound + 16.0 + 34.0 + if p.mixer.is_some() { 6.0 } else { 0.0 }; }
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
                 let header = |hits: &mut Vec<(R, Act)>, y, title: &str, open, action| {
                     let h = R::new(r.x + 6.0, y + 3.0, cw - 130.0, 28.0);
@@ -2205,35 +2225,54 @@ impl App {
                     }
                 }
                 let top = y + sound + 8.0;
-                let h = 34.0 + p.mixer.as_ref().map_or(0.0, |a| (a.rows.len() as f32 * 51.0).max(36.0) + 6.0);
+                let h = r.h - sound - 16.0;
                 g.fill(R { y: top, h, ..r }, g.soft(14.0), g.card());
-                header(hits, top, t!("control.mixer"), p.mixer.is_some(), Act::Mixer);
+                let title = t!("control.mixer");
+                let counted = p.mixer.as_ref().filter(|m| !m.rows.is_empty()).map(|m| format!("{title} ({})", m.rows.len()));
+                header(hits, top, counted.as_deref().unwrap_or(title), p.mixer.is_some(), Act::Mixer);
                 let more = R::new(r.x + cw - 124.0, top + 3.0, 112.0, 28.0);
                 g.text(t!("control.more_sound"), more, 11.0, false, Al::R, g.accent);
                 hits.push((more, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
                 if let Some(mix) = &p.mixer {
-                    if mix.rows.is_empty() {
-                        g.text(mix.state, R::new(r.x, top + 34.0, cw, 34.0), 12.0, false, Al::C, g.fg2());
-                    }
-                    for (n, row) in mix.rows.iter().enumerate() {
-                        let y = top + 34.0 + n as f32 * 51.0;
-                        let icon = R::new(r.x + 12.0, y + 10.0, 26.0, 26.0);
-                        let bitmap = if g.dry.get() || row.path.is_empty() { None }
-                            else { self.icons.get(&format!("mix:{}", row.key), &row.path, 0, (32.0 * self.scale).ceil() as i32) };
-                        if let Some(b) = bitmap { g.image(&b, icon, 1.0); }
-                        else { g.glyph(0xE8D6, icon, 18.0, g.fg2()); }
-                        g.text(&row.name, R::new(r.x + 48.0, y, cw - 146.0, 20.0), 12.0, false, Al::L, g.fg());
-                        g.text(&format!("{:.0}%", row.level * 100.0), R::new(r.x + cw - 90.0, y, 44.0, 20.0), 11.5, false, Al::R, g.fg2());
-                        slider(g, hits, r.x + 46.0, y + 19.0, cw - 89.0, row.level, 0, Act::AppVol(row.key.clone()));
-                        let b = R::new(r.x + cw - 39.0, y + 6.0, 31.0, 31.0);
-                        p.hover(g, b, 9.0, b.has(mx, my));
-                        g.glyph(vol_glyph(Some((row.level, row.muted))), b, 15.0, if row.muted { g.accent } else { g.fg() });
-                        hits.push((b, Act::AppMute(row.key.clone(), !row.muted)));
-                    }
+                    self.mixer_rows(g, p, hits, mix, R::new(r.x, top + 34.0, cw, h - 40.0));
                 }
-                sound + h + 16.0
+                r.h
             }
         }
+    }
+
+    fn mixer_rows(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, mix: &crate::mixer::Mixer, view: R) {
+        use crate::mixer::ROW_H;
+        let rail = mix.layout(view);
+        g.clip(Some(view));
+        // 和展开动画、控制中心的外层裁剪取交集，避免滚动或点击到不可见的行。
+        let clip = g.clip_bounds().unwrap_or(view);
+        mix.list.view.set(Some(clip));
+        let from = hits.len();
+        let scroll = rail.map_or(0.0, |r| r.at);
+        let (x, w) = (view.x, view.w - if rail.is_some() { 12.0 } else { 0.0 });
+        if mix.rows.is_empty() { g.text(mix.state, view, 12.0, false, Al::C, g.fg2()); }
+        let start = (scroll / ROW_H) as usize;
+        for (n, row) in mix.rows.iter().enumerate().skip(start) {
+            let y = view.y + n as f32 * ROW_H - scroll;
+            if y >= clip.y + clip.h { break; }
+            if y + ROW_H <= clip.y { continue; }
+            let icon = R::new(x + 12.0, y + 10.0, 26.0, 26.0);
+            let bitmap = if row.path.is_empty() { None }
+                else { self.icons.get(&format!("mix:{}", row.key), &row.path, 0, (32.0 * self.scale).ceil() as i32) };
+            if let Some(b) = bitmap { g.image(&b, icon, 1.0); }
+            else { g.glyph(0xE8D6, icon, 18.0, g.fg2()); }
+            g.text(&row.name, R::new(x + 48.0, y, w - 146.0, 20.0), 12.0, false, Al::L, g.fg());
+            g.text(&format!("{:.0}%", row.level * 100.0), R::new(x + w - 90.0, y, 44.0, 20.0), 11.5, false, Al::R, g.fg2());
+            slider(g, hits, x + 46.0, y + 19.0, w - 89.0, row.level, 0, Act::AppVol(row.key.clone()));
+            let b = R::new(x + w - 39.0, y + 6.0, 31.0, 31.0);
+            p.hover(g, b, 9.0, b.has(p.mouse.0, p.mouse.1));
+            g.glyph(vol_glyph(Some((row.level, row.muted))), b, 15.0, if row.muted { g.accent } else { g.fg() });
+            hits.push((b, Act::AppMute(row.key.clone(), !row.muted)));
+        }
+        if let Some(rail) = rail { rail.draw(g, p, hits, g.fg2()); }
+        clip_control_hits(&mut hits[from..], clip.y, clip.y + clip.h);
+        g.clip(None);
     }
 
     // ---------- 输入 ----------
@@ -2293,7 +2332,15 @@ impl App {
         let m = p.surf.to_logical(x, y);
         if !toast && matches!(p.kind, Kind::Switcher) { return self.switcher_mouse_move(m); }
         if p.pull.is_some() { p.mouse = m; return self.pull_move(x, y); }
-        if let Some(k) = p.grip.filter(|_| !toast) {
+        if let Some(Grip::Mixer(k)) = p.grip.filter(|_| !toast) {
+            let Some(mix) = &p.mixer else { return };
+            let Some(mut rail) = mix.list.rail.get() else { return };
+            p.mouse = (rail.x, m.1);
+            rail.at = rail.to(m.1, k);
+            mix.list.rail.set(Some(rail));
+            return self.pop_soon();
+        }
+        if let Some(Grip::Main(k)) = p.grip.filter(|_| !toast) {
             if matches!(p.kind, Kind::Settings) {
                 // 只记下要滚到哪，下一帧再画：鼠标一秒能报上千次，每次都画会越拖越落后
                 let Some(r) = self.glide.rail.get() else { return };
@@ -2472,7 +2519,7 @@ impl App {
                 // 与窗口边缘重叠的那一点留给拉边调大小
                 let rail = self.glide.rail.get().filter(|r| r.zone().has(p.mouse.0, p.mouse.1) && matches!(p.hit_act(), Some(Act::None)));
                 if let Some(r) = rail {
-                    p.grip = Some(r.grab(p.mouse.1));
+                    p.grip = Some(Grip::Main(r.grab(p.mouse.1)));
                     self.glide.held.set(true);
                     unsafe { SetCapture(p.surf.hwnd); }
                     // 按在滑块外面时滑块直接过来
@@ -2481,8 +2528,14 @@ impl App {
             }
             if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
             if b == 0 && matches!(p.kind, Kind::Control) {
-                if let Some(rail) = p.control_rail.get().filter(|r| r.zone().has(p.mouse.0, p.mouse.1)) {
-                    p.grip = Some(rail.grab(p.mouse.1));
+                p.go.cancel_wheel();
+                if let Some(mix) = &p.mixer { mix.list.cancel_wheel(); }
+                let (mx, my) = p.mouse;
+                let inner = p.mixer.as_ref().filter(|m| m.list.view.get().is_some_and(|v| v.has(mx, my)))
+                    .and_then(|m| m.list.rail.get()).filter(|r| r.zone().has(mx, my));
+                let outer = p.control_rail.get().filter(|r| r.zone().has(mx, my));
+                if let Some(grip) = inner.map(|r| Grip::Mixer(r.grab(my))).or_else(|| outer.map(|r| Grip::Main(r.grab(my)))) {
+                    p.grip = Some(grip);
                     unsafe { SetCapture(p.surf.hwnd); }
                     return self.on_move(h, x, y);
                 }
@@ -2493,7 +2546,7 @@ impl App {
                 p.tip_ready = false;
                 let rail = self.apps_geo.borrow().rail.filter(|r| b == 0 && self.sub.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
                 if let Some(r) = rail {
-                    p.grip = Some(r.grab(p.mouse.1));
+                    p.grip = Some(Grip::Main(r.grab(p.mouse.1)));
                     unsafe { SetCapture(p.surf.hwnd); }
                     self.untimer(T_APPS_TIP);
                     return self.on_move(h, x, y);
@@ -2804,6 +2857,15 @@ impl App {
         let Some(p) = &mut self.pop else { return };
         // 正拖着滚动条时以拖的为准
         if p.grip.is_some() { return; }
+        if let Some(mix) = &p.mixer {
+            if p.drag.is_some() { return; }
+            if mix.wheel(p.mouse, d) {
+                p.go.cancel_wheel();
+                p.stale = true;
+                return;
+            }
+            mix.list.cancel_wheel();
+        }
         if matches!(p.kind, Kind::Clock) {
             let months = p.go.wheel_notches(d);
             if months == 0 { return; }
