@@ -1687,7 +1687,7 @@ impl App {
             notify::seen(&who);
         }
         // 正在显示的代记横幅若随后被应用自己的贴边弹窗顶替，立即收掉避免双弹窗
-        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && self.has_own_popup(&n.aumid)) {
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && self.has_own_popup(&n.sender())) {
             self.toast = None;
             self.untimer(T_TOAST);
             self.next_toast();
@@ -3347,7 +3347,7 @@ mod tests {
 
     #[test]
     fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
-        let toast = Kind::Toast(crate::notify::Note { id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
+        let toast = Kind::Toast(crate::notify::Note { pid: 0, id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
         assert!(!can_raise_panel(&toast, true));
         assert!(can_raise_panel(&toast, false));
         assert!(can_raise_panel(&Kind::Menu(vec![]), false));

@@ -64,7 +64,7 @@ pub enum Act {
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Divider(String), Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String, u32), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
@@ -267,6 +267,21 @@ fn pick_note_window(wins: &[tasks::Win], flash: &std::collections::HashSet<isize
         } else { pool }
     } else { pool };
     mru.iter().find(|h| pool.contains(h)).copied().or_else(|| pool.first().copied())
+}
+
+/// 已分清实例却没有可用目标时，保留未读提醒。不能再按路径开另一份或重新启动程序。
+fn note_targets(wins: &[tasks::Win], who: &Who, aumid: &str, pick: impl FnOnce(&[tasks::Win]) -> Option<isize>)
+    -> Option<(Option<isize>, Option<(isize, u32)>)>
+{
+    if let Some(pid) = who.instance_pid() {
+        let own: Vec<_> = wins.iter().filter(|w| taskbar::pid_of(tasks::hw(w.hwnd)) == pid).cloned().collect();
+        if let Some(h) = pick(&own) { return Some((Some(h), None)); }
+        return tray::target_of(who).map(|icon| (None, Some(icon)));
+    }
+    let tray = if is_pwa_aumid(aumid) { None } else {
+        tray::target_for(&who.exe).or_else(|| tray::target_for(aumid))
+    };
+    Some((pick(wins), tray))
 }
 
 /// (x, y) 落在面板四周的留白里（物理像素）。设置窗口的边缘用来调大小，不算
@@ -1082,9 +1097,9 @@ impl App {
         recent.iter().any(|n| self.note_matches_exe(n, exe))
     }
     /// 该应用此刻是否在屏幕上挂着自己的贴边浮动消息弹窗（QQ、微信、飞书、Telegram 等自绘通知卡）
-    pub fn has_own_popup(&self, exe: &str) -> bool {
+    pub fn has_own_popup(&self, who: &Who) -> bool {
         let exclude: Vec<isize> = self.wins.iter().map(|w| w.hwnd).collect();
-        tasks::has_floating_popup(exe, &exclude)
+        tasks::has_floating_popup(who, &exclude)
     }
     /// 真实系统通知到达时，清掉同一应用代记的「有新消息」（含正在显示的通用横幅与待落定队列），避免重复提醒或双卡片
     pub fn dedup_local_notes(&mut self) {
@@ -1111,30 +1126,23 @@ impl App {
     }
     /// 点击通知：有协议链接走链接；有 launch 参数交给应用激活器直达对应页面；
     /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
-    fn open_note(&mut self, id: u32, m: String) {
+    fn open_note(&mut self, id: u32, m: String, pid: u32) {
         self.leave = self.sub.is_some();
         let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
         let go = notify::open_action_now(id);
         let pwa = is_pwa_aumid(&m);
         let exe = self.note_exe(&m);
-        let who = Who { exe: exe.clone().unwrap_or_default(), pid: notify::whose(id) };
+        let who = Who { exe: exe.clone().unwrap_or_default(), pid };
         let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
         // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
         let pick = |v: &[tasks::Win]| pick_note_window(v, &self.flash, &self.mru, &m, exe.as_deref(), hint);
-        // 同一个程序开着几份（如两个微信）：只去发提醒的那一份，在它自己的窗口里挑，收进托盘了就点它自己的图标
-        let own = who.label().is_some().then(|| {
-            let v: Vec<tasks::Win> = self.wins.iter().filter(|w| taskbar::pid_of(tasks::hw(w.hwnd)) == who.pid).cloned().collect();
-            (pick(&v), tray::target_of(&who))
-        });
-        let (win_hit, tray_hit) = own.filter(|t| t.0.is_some() || t.1.is_some()).unwrap_or_else(|| {
-            (pick(&self.wins), (!pwa).then(|| exe.as_deref().and_then(tray::target_for).or_else(|| tray::target_for(&m))).flatten())
-        });
+        let Some((win_hit, tray_hit)) = note_targets(&self.wins, &who, &m, pick) else { return };
         let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
         let m_cmp = m.clone();
         let same_app = |n: &Note| {
             if n.aumid.is_empty() || n.plug().is_some() { return false; }
             // 同一个程序另一份的提醒不动
-            if n.is_local() && !who.same(&n.aumid, notify::whose(n.id)) { return false; }
+            if n.is_local() && !who.same(&n.aumid, n.pid) { return false; }
             if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
             if is_pwa_aumid(&n.aumid) { return false; }
             exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
@@ -1212,7 +1220,7 @@ impl App {
             let who = &msg.who;
             if self.is_fg_exe(who) || self.has_recent_sys_note(&who.exe) || recently_opened(&self.note_opened, who, Instant::now()) { continue; }
             self.pending_alerts.retain(|(p, _)| !who.same(&p.exe, p.pid));
-            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && !n.is_preview() && who.same(&n.aumid, notify::whose(n.id))) {
+            if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && !n.is_preview() && who.same(&n.aumid, n.pid)) {
                 self.toast = None;
                 self.untimer(T_TOAST);
             }
@@ -1231,7 +1239,7 @@ impl App {
         let exe = who.exe.as_str();
         if !self.cfg.tray_notes || exe.is_empty() || self.is_fg_exe(who) { return; }
         if recently_opened(&self.note_opened, who, Instant::now()) || self.has_recent_sys_note(exe) { return; }
-        let banner = !self.has_own_popup(exe);
+        let banner = !self.has_own_popup(who);
         notify::local(&self.chat_name(who), who, banner);
     }
 
@@ -1253,7 +1261,7 @@ impl App {
             };
             if self.cfg.mutes.iter().any(|m| m == crate::center::group_key(&n)) { continue; }
             // 原应用的横幅还在时，只在灵动岛展示已识别的正文，避免在角落再叠一张卡片。
-            if n.is_local() && !(n.is_preview() && self.island.is_some() && self.feat_note()) && self.has_own_popup(&n.aumid) { continue; }
+            if n.is_local() && !(n.is_preview() && self.island.is_some() && self.feat_note()) && self.has_own_popup(&n.sender()) { continue; }
             return self.show_note(n);
         }
     }
@@ -2631,12 +2639,12 @@ impl App {
             }
             (1, a @ (Act::NoteOpen(..) | Act::NoteGroup(_))) if !toast => {
                 let list = notify::LIST.lock().unwrap().clone();
-                let n = match &a { Act::NoteOpen(id, _) => list.iter().find(|n| n.id == *id), Act::NoteGroup(k) => list.iter().find(|n| crate::center::group_key(n) == k), _ => None };
+                let n = match &a { Act::NoteOpen(id, ..) => list.iter().find(|n| n.id == *id), Act::NoteGroup(k) => list.iter().find(|n| crate::center::group_key(n) == k), _ => None };
                 let Some(n) = n else { return };
                 let key = crate::center::group_key(n).to_string();
                 let ids: Vec<u32> = list.iter().filter(|x| crate::center::group_key(x) == key).map(|x| x.id).collect();
                 let m = vec![
-                    head(&shorten(&n.app, 30)), mi(t!("menu.app.open"), Act::NoteOpen(n.id, n.aumid.clone())), mi(t!("menu.note.clear"), Act::NoteDel(n.id)), mi(&t!("menu.note.clear_app", ids.len()), Act::NoteDelMany(ids)), sep(),
+                    head(&shorten(&n.app, 30)), mi(t!("menu.app.open"), n.act()), mi(t!("menu.note.clear"), Act::NoteDel(n.id)), mi(&t!("menu.note.clear_app", ids.len()), Act::NoteDelMany(ids)), sep(),
                     mi(t!("menu.note.mute"), Act::NoteMute(key.clone())).check(self.cfg.mutes.contains(&key)), mi(t!("menu.note.system"), l("ms-settings:notifications")),
                 ];
                 self.open_sub(m, x, y);
@@ -3031,7 +3039,7 @@ impl App {
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里
-            Act::NoteOpen(i, _) if crate::update::own_note(*i) => return self.update_open(*i),
+            Act::NoteOpen(i, ..) if crate::update::own_note(*i) => return self.update_open(*i),
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {
@@ -3387,7 +3395,7 @@ impl App {
                     tasks::bin_async(HWND(ui as _));
                 });
             }
-            Act::NoteOpen(id, m) => self.open_note(id, m),
+            Act::NoteOpen(id, m, pid) => self.open_note(id, m, pid),
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),
             Act::DockWake(key, h, u) => self.dock_wake(key, h, u),
@@ -4327,6 +4335,35 @@ mod tests {
         assert_eq!(cascade_pos(400.0, 580.0, 1020.0, 180.0, 140.0, 1920.0, 1080.0), (584.0 - M, 934.0 - M));
     }
     #[test]
+    fn note_targets_never_fall_back_to_another_instance() {
+        use crate::tray::{tests::ONE, Icon, Seat, ICONS};
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetDesktopWindow, WS_POPUP};
+        let _one = ONE.lock().unwrap();
+        let sender = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let other = unsafe { GetDesktopWindow() };
+        let exe = r"C:\DeskGlazeTest\Targets\Weixin.exe";
+        let who = Who::win(exe, sender.0 as isize);
+        assert_ne!(who.pid, taskbar::pid_of(other));
+        *ICONS.lock().unwrap() = [sender, other].map(|h| Icon {
+            hwnd: h.0 as isize, uid: 1, cbmsg: 1234, rev: 1, exe: exe.into(),
+            seat: Seat { pid: taskbar::pid_of(h), ..Default::default() }, ..Default::default()
+        }).into();
+        let pick = |wins: &[tasks::Win]| note_targets(wins, &who, exe, |v|
+            pick_note_window(v, &Default::default(), &[], exe, Some(exe), None));
+        let mut wins = vec![tasks::Win { hwnd: other.0 as isize, exe: exe.into(), ..Default::default() }];
+        assert_eq!(pick(&wins), Some((None, Some((sender.0 as isize, 1)))));
+        // 只收到图标更新，没有点击回调。另一份有窗口或只有托盘图标时都不能误开。
+        ICONS.lock().unwrap()[0].cbmsg = 0;
+        assert_eq!(pick(&wins), None);
+        assert_eq!(pick(&[]), None);
+        wins.push(tasks::Win { hwnd: sender.0 as isize, exe: exe.into(), ..Default::default() });
+        assert_eq!(pick(&wins), Some((Some(sender.0 as isize), None)));
+        ICONS.lock().unwrap().clear();
+        unsafe { let _ = DestroyWindow(sender); }
+    }
+
+    #[test]
     fn note_window_picker_handles_desktop_uwp_pwa_and_mru() {
         let win = |hwnd, exe: &str, aumid: &str, title: &str| tasks::Win { hwnd, exe: exe.into(), aumid: aumid.into(), title: title.into(), ..Default::default() };
         let wins = vec![
@@ -4362,7 +4399,7 @@ mod tests {
     #[test]
     fn note_local_banner_does_not_require_system_banner_replacement() {
         let mut cfg = crate::config::Opts { own_toasts: false, tray_notes: true, ..Default::default() };
-        let sys = Note { id: 2, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: String::new(), body: String::new(), time: 0 };
+        let sys = Note { pid: 0, id: 2, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: String::new(), body: String::new(), time: 0 };
         let local = Note { id: 0xF000_0001, aumid: r"C:\Apps\Weixin.exe".into(), ..sys.clone() };
         let preview = Note { id: 0xF700_0001, aumid: "Lark.exe".into(), ..sys.clone() };
         let mut queue = vec![sys.clone(), local.clone(), preview.clone()];
@@ -4384,7 +4421,7 @@ mod tests {
         assert!(!recently_opened(&log, &who("C:\\Apps\\Weixin.exe"), t0 + Duration::from_millis(500)));
 
         let now = 200_000_000_000i64;
-        let sys = Note { id: 100, app: "A".into(), aumid: "electron.app.Antigravity".into(), title: "t".into(), body: "b".into(), time: now - 5 * 10_000_000 };
+        let sys = Note { pid: 0, id: 100, app: "A".into(), aumid: "electron.app.Antigravity".into(), title: "t".into(), body: "b".into(), time: now - 5 * 10_000_000 };
         let old = Note { time: now - 30 * 10_000_000, ..sys.clone() };
         let loc = Note { id: 0xF000_0001, aumid: "C:\\Apps\\Antigravity.exe".into(), ..sys.clone() };
         assert!(is_recent_system_note(&sys, now));

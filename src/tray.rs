@@ -1326,12 +1326,19 @@ impl Who {
         let has = |p: u32| p != 0 && l.iter().any(|i| i.seat.pid == p && i.exe.eq_ignore_ascii_case(exe));
         !has(self.pid) || !has(pid)
     }
+    fn instance<'a>(&self, icons: &'a [Icon]) -> Option<&'a Icon> {
+        if self.pid == 0 { return None; }
+        let all = || icons.iter().filter(|i| i.seat.pid != 0 && i.exe.eq_ignore_ascii_case(&self.exe));
+        let me = all().find(|i| i.seat.pid == self.pid)?;
+        all().any(|i| i.seat.pid != self.pid).then_some(me)
+    }
+    /// 只有能从各自的托盘图标确认多开时，才限定窗口和弹窗必须来自同一个进程。
+    pub fn instance_pid(&self) -> Option<u32> {
+        self.instance(&ICONS.lock().unwrap()).map(|i| i.seat.pid)
+    }
     /// 开着几份时，这一份在托盘里的名字，带着编号。只有一份、或者认不出是哪一份的没有
     pub fn label(&self) -> Option<String> {
-        let l = ICONS.lock().unwrap();
-        let all = || l.iter().filter(|i| i.seat.pid != 0 && i.exe.eq_ignore_ascii_case(&self.exe));
-        let me = all().find(|i| i.seat.pid == self.pid)?;
-        all().any(|i| i.seat.pid != self.pid).then(|| numbered(&me.name(), me.seat.n))
+        self.instance(&ICONS.lock().unwrap()).map(|i| numbered(&i.name(), i.seat.n))
     }
 }
 /// 图标开始闪烁的程序，由界面线程取走

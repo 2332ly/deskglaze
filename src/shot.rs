@@ -338,7 +338,7 @@ pub fn run() {
                 with(|a| { a.fg = fg; a.refresh(); });
                 if h != 0 { tray::ring(h, "微信"); emit(Ev::Note(NOTE_TRAY)); }
                 pump(600);
-                let left: Vec<_> = notify::LIST.lock().unwrap().iter().filter(|n| n.is_local()).map(|n| (n.app.clone(), notify::whose(n.id))).collect();
+                let left: Vec<_> = notify::LIST.lock().unwrap().iter().filter(|n| n.is_local()).map(|n| (n.app.clone(), n.pid)).collect();
                 with(|a| say(format!("来消息 [{v}] 之后 提醒 {left:?} 横幅 {:?}", if let Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) = &a.toast { n.is_local().then(|| n.app.clone()) } else { None })));
             }
             "traykeep" => with(|a| {
@@ -619,7 +619,7 @@ pub fn run() {
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们
-            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
+            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { pid: 0, id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
             // 真实点击横幅：0 正文 1 关闭。主人真正的通知不点：会打开他的应用
             "toastclick" => {
                 let mut p = None;
@@ -974,7 +974,7 @@ pub fn run() {
             // 双屏（先设 DESKGLAZE_SCREENS=1）：横幅重画后还在主位；在主位最大化、普通位置在副屏的窗口，最小化后归属不变。只用自己建的窗口
             "stray" => with(|a| {
                 let Some(o) = a.rest.first().map(|v| v.screen) else { return say("只有一块屏".into()) };
-                notify::FRESH.lock().unwrap().push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
+                notify::FRESH.lock().unwrap().push(notify::Note { pid: 0, id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
                 a.next_toast();
                 let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
                 let was = at(a);
@@ -1566,7 +1566,7 @@ pub fn run() {
                 notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
                 pump(300);
                 let t = notify::now_filetime();
-                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { pid: 0, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
                 if matches!(v,"app"|"banner") {
                     let exe=std::env::var("DG_SHOT_NOTE_EXE").unwrap_or_else(|_|std::env::current_exe().unwrap().to_string_lossy().into_owned());
                     let note=n(0xF0000001,"微信",&exe,"本地测试","这是一条模拟通知",0);
@@ -2220,7 +2220,7 @@ pub fn run() {
             // 用编造的通知检查界面，不碰真实通知
             "notes" => {
                 let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 11_644_473_600) * 10_000_000;
-                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { pid: 0, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
                 with(|a| a.open_notes());
                 pump(400);
                 notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);

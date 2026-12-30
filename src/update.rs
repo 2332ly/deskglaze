@@ -851,7 +851,7 @@ impl App {
             }
         };
         let Some(n) = found.or_else(|| self.helper_note()).or_else(|| self.plugs_note()) else { return };
-        crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
+        crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { pid: 0, id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
         self.next_toast();
     }
     /// 还没装的更新一直留在通知中心，装好了自动消失；横幅错过了也找得到
@@ -871,7 +871,7 @@ impl App {
             None => if let Some(n) = crate::notify::LIST.lock().unwrap().iter().find(|n| n.id == NOTE_PLUGS) { let what = ABOUT.lock().unwrap().iter().find(|a| a.0 == NOTE_PLUGS).map(|a| a.1.clone()).unwrap_or_default(); v.push((NOTE_PLUGS, what, n.title.clone(), n.body.clone())); },
         }
         *ABOUT.lock().unwrap() = v.iter().map(|n| (n.0, n.1.clone())).collect();
-        crate::notify::hold(v.into_iter().map(|(id, _, title, body)| crate::notify::Note { id, app: "DeskGlaze".into(), aumid: String::new(), title, body, time: 0 }).collect());
+        crate::notify::hold(v.into_iter().map(|(id, _, title, body)| crate::notify::Note { pid: 0, id, app: "DeskGlaze".into(), aumid: String::new(), title, body, time: 0 }).collect());
     }
     /// 启用着的插件里有更新的：(插件和版本, 名称)。清单正在取、过期了时说不准，返回 None
     fn plugs_new(&self) -> Option<Vec<(String, String)>> {

@@ -2480,7 +2480,7 @@ mod groups {
     use super::*;
     #[test]
     fn message_bounce_hits_app_or_group_but_not_foreground_or_sibling_pwa() {
-        let n = notify::Note { id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };
+        let n = notify::Note { pid: 0, id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };
         let wx = Item { wins: vec![21], exe: r"C:\Apps\Weixin.exe".into(), ..app("wx", "1") };
         let group = Item::pack(vec![wx, app("other", "1")]);
         assert!(message_target(&group, &n, "", 0));

@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActiva
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
+pub struct Note { pub id: u32, /** 代记提醒的来源进程，系统通知等未知来源为 0 */ pub pid: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
 pub enum Cmd { Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
@@ -44,8 +44,6 @@ pub fn take_arrivals() -> Vec<Note> {
 }
 /// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
 static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
-/// 代记的是哪个进程来的：（编号，进程）。提醒收掉以后，横幅可能还在屏幕上，点了也要认得，所以不和它们放在一起
-static FROM: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// 本程序自己的、要一直留在通知中心的（有更新等），见 hold
 static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
@@ -60,8 +58,9 @@ impl Note {
     /// 图标/窗口闪烁时由本程序代记的「有新消息」
     pub fn is_local(&self) -> bool { self.id >= OURS && self.id < PLUG && !self.aumid.is_empty() }
     pub fn is_preview(&self) -> bool { (PREVIEW..PREVIEW + LOCAL_IDS).contains(&self.id) }
+    pub fn sender(&self) -> Who { Who { exe: self.aumid.clone(), pid: self.pid } }
     /// 点了之后做什么
-    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
+    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone(), self.pid) } }
 }
 pub fn now_filetime() -> i64 {
     let f = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
@@ -75,7 +74,7 @@ pub fn put_local(app: &str, who: &Who, banner: bool, preview: Option<(String, St
     static ID: AtomicU32 = AtomicU32::new(0);
     let time = now_filetime();
     let mut l = LOCAL.lock().unwrap();
-    let mine = |n: &Note| who.same(&n.aumid, whose(n.id));
+    let mine = |n: &Note| who.same(&n.aumid, n.pid);
     // 任务栏与托盘可能先后闪烁，合并同一轮提醒，也不要用通用提醒覆盖刚读到的正文。
     if l.iter().any(|(n, _)| mine(n) && match &preview {
         None if n.is_preview() => time.saturating_sub(n.time) < 50_000_000,
@@ -86,17 +85,10 @@ pub fn put_local(app: &str, who: &Who, banner: bool, preview: Option<(String, St
     let id = base + ID.fetch_add(1, Relaxed) % LOCAL_IDS;
     let (title, body) = preview.unwrap_or_else(|| (t!("notify.message").into(), t!("notify.message.open").into()));
     l.retain(|(n, _)| !mine(n));
-    l.push((Note { id, app: app.into(), aumid: who.exe.clone(), title, body, time }, banner));
-    // 最近的几条一直记着，更早的只留还没看过的
-    let mut f = FROM.lock().unwrap();
-    f.insert(0, (id, who.pid));
-    let mut k = 0;
-    f.retain(|x| { k += 1; k <= 32 || l.iter().any(|(n, _)| n.id == x.0) });
-    drop((f, l));
+    l.push((Note { pid: who.pid, id, app: app.into(), aumid: who.exe.clone(), title, body, time }, banner));
+    drop(l);
     send(Cmd::Sync);
 }
-/// 代记的这条是哪个进程来的；别的通知不知道，是 0
-pub fn whose(id: u32) -> u32 { FROM.lock().unwrap().iter().find(|x| x.0 == id).map_or(0, |x| x.1) }
 /// 留在通知中心的换成这几条：事情办完就不在里面了。没变的保留原来的时间；不另外弹横幅
 pub fn hold(v: Vec<Note>) {
     let mut h = HELD.lock().unwrap();
@@ -114,7 +106,7 @@ fn held(old: &[Note], new: Vec<Note>, now: i64) -> Vec<Note> {
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
 /// 同上，只算这一份的：开着几份的，各自的托盘图标只为自己的提醒闪
-pub fn waiting_for(who: &Who) -> bool { LOCAL.lock().unwrap().iter().any(|(n, _)| who.same(&n.aumid, whose(n.id))) }
+pub fn waiting_for(who: &Who) -> bool { LOCAL.lock().unwrap().iter().any(|(n, _)| who.same(&n.aumid, n.pid)) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
 pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
     // 判断时可能要向系统查应用路径，不能一直锁着队列：先抄一份出来比
@@ -125,7 +117,7 @@ pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
 /// 主人已经切到这个程序：代记的那条不用留了。开着几份的，别的那几份还留着
 pub fn seen(who: &Who) {
     if who.exe.is_empty() { return; }
-    let mine = |n: &Note| n.is_local() && who.same(&n.aumid, whose(n.id));
+    let mine = |n: &Note| n.is_local() && who.same(&n.aumid, n.pid);
     FRESH.lock().unwrap().retain(|n| !mine(n));
     let mut l = LOCAL.lock().unwrap();
     let k = l.len();
@@ -190,7 +182,7 @@ impl Note {
 
 #[test]
 fn notification_icon_aliases_are_exact() {
-    let mut n = Note { id: 77, app: "微信".into(), aumid: "Tencent.WeChat".into(), title: String::new(), body: String::new(), time: 0 };
+    let mut n = Note { pid: 0, id: 77, app: "微信".into(), aumid: "Tencent.WeChat".into(), title: String::new(), body: String::new(), time: 0 };
     assert!(n.matches_icon(r"D:\Apps\Weixin.exe", ""));
     assert!(n.matches_icon("WECHAT.EXE", ""));
     assert!(!n.matches_icon("WeChatAppEx.exe", ""));
@@ -323,7 +315,7 @@ fn read(n: &UserNotification, apps: &mut Apps, rows: &[Row]) -> Option<Note> {
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
     let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
     let (title, body) = notification_text(&app, &aumid, t);
-    Some(Note { id, app, aumid, title, body, time })
+    Some(Note { pid: 0, id, app, aumid, title, body, time })
 }
 
 fn notification_text(app: &str, aumid: &str, texts: Vec<String>) -> (String, String) {
@@ -1090,7 +1082,7 @@ mod tests {
     use super::*;
     #[test]
     fn dock_arrivals_skip_history_and_merge_repeated_syncs() {
-        let note = |id| Note { id, app: "A".into(), aumid: "a".into(), title: "".into(), body: "".into(), time: 0 };
+        let note = |id| Note { pid: 0, id, app: "A".into(), aumid: "a".into(), title: "".into(), body: "".into(), time: 0 };
         let mut ids = Vec::new();
         record_arrivals(&mut ids, &[note(1)], &HashSet::new(), true);
         assert!(ids.is_empty());
@@ -1107,7 +1099,7 @@ mod tests {
         assert_eq!(parts("QQ", &["例会\r\n小周：收到\n明天见"]), group);
         assert_eq!(parts("QQ", &["QQ", "有新消息"]), ("QQ".into(), "有新消息".into()));
         assert_eq!(parts("QQ音乐", &["QQ", "歌手", "曲名"]), ("QQ".into(), "歌手\n曲名".into()));
-        let n = Note { id: 19, app: "QQ".into(), aumid: "Tencent.QQ".into(), title: group.0, body: group.1, time: 1 };
+        let n = Note { pid: 0, id: 19, app: "QQ".into(), aumid: "Tencent.QQ".into(), title: group.0, body: group.1, time: 1 };
         assert!(n.matches_icon(r"C:\QQNT\QQ.exe", "") && !n.matches_icon("QQMusic.exe", "") && !n.matches_icon("Weixin.exe", ""));
         assert!(!changed_qq(&n, &Note { time: 2, ..n.clone() }));
         assert!(changed_qq(&n, &Note { body: "早上见".into(), ..n.clone() }));
@@ -1154,7 +1146,7 @@ mod tests {
     }
     #[test]
     fn flash_banner_survives_first_sync_and_missing_system_access() {
-        let note = |id| Note { id, app: "微信".into(), aumid: "Weixin.exe".into(), title: "".into(), body: "".into(), time: 0 };
+        let note = |id| Note { pid: 0, id, app: "微信".into(), aumid: "Weixin.exe".into(), title: "".into(), body: "".into(), time: 0 };
         let all = [note(1), note(OURS), note(OURS + 1)];
         let silent = HashSet::from([OURS + 1]);
         let mut queue = vec![];
@@ -1168,7 +1160,7 @@ mod tests {
     }
     #[test]
     fn recent_notes() {
-        let n = |id: u32, app: &str, title: &str, time: i64| Note { id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
+        let n = |id: u32, app: &str, title: &str, time: i64| Note { pid: 0, id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
         let ids = |v: Vec<Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
         let list = vec![n(9, "a", "9", 90), n(4, "b", "4", 40)];
         // 弹过又被系统收走的补上，按时间排；还在列表里的、内容相同的不重复
@@ -1232,7 +1224,7 @@ mod tests {
     #[test]
     fn system_is_asked_only_when_changed() {
         let row = |id: u32, v: &str| (id, v.to_string(), "a".to_string());
-        let note = |id| Note { id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
+        let note = |id| Note { pid: 0, id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
         let one = Some(vec![row(1, "x")]);
         // 头一次、库读不了、被清掉、多了一条、内容更新：要取
         assert!(stale(&one, &None, &[], 0) && stale(&None, &None, &[note(1)], 9) && stale(&Some(vec![]), &one, &[note(1)], 1));
@@ -1401,7 +1393,7 @@ mod tests {
 
     #[test]
     fn held_notes_keep_their_time() {
-        let n = |id, title: &str, time| Note { id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
+        let n = |id, title: &str, time| Note { pid: 0, id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
         let v = held(&[n(1, "a", 5), n(2, "b", 6)], vec![n(1, "a", 0), n(2, "c", 0), n(3, "d", 0)], 9);
         assert_eq!(v, [n(1, "a", 5), n(2, "c", 9), n(3, "d", 9)]);
         assert!(held(&v, vec![], 9).is_empty());
@@ -1412,11 +1404,11 @@ mod tests {
         assert_eq!(target("{6D80}/Nutstore/NutstoreClient.exe"), "shell:AppsFolder\\{6D80}\\Nutstore\\NutstoreClient.exe");
         let exe = "C:\\DeskGlazeTest\\SeenCleanup.exe";
         let sys_aumid = "deskglaze.test.seen";
-        let sys_note = Note { id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
-        let loc_note = Note { id: OURS + 7, app: "Demo".into(), aumid: exe.into(), title: "msg".into(), body: "open".into(), time: 2 };
+        let sys_note = Note { pid: 0, id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
+        let loc_note = Note { pid: 0, id: OURS + 7, app: "Demo".into(), aumid: exe.into(), title: "msg".into(), body: "open".into(), time: 2 };
         assert!(sys_note.is_system() && !sys_note.is_local());
         assert!(loc_note.is_local() && !loc_note.is_system());
-        assert!(!Note { id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
+        assert!(!Note { pid: 0, id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
         LOCAL.lock().unwrap().push((loc_note.clone(), true));
         FRESH.lock().unwrap().extend([sys_note.clone(), loc_note.clone()]);
         let who = |exe: &str| Who { exe: exe.into(), pid: 0 };
@@ -1442,19 +1434,20 @@ mod tests {
         let exe = "C:\\DeskGlazeTest\\Twins.exe";
         let who = |pid| Who { exe: exe.into(), pid };
         let open = |v: &[u32]| *ICONS.lock().unwrap() = v.iter().map(|&pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).collect();
-        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.id, whose(n.id))).collect::<Vec<_>>();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.id, n.pid)).collect::<Vec<_>>();
         let pids = || left().iter().map(|x| x.1).collect::<Vec<_>>();
         open(&[10, 20]);
         for p in [10, 20, 10] { local("微信", &who(p), true); }
         assert_eq!(pids(), [20, 10]);
         FRESH.lock().unwrap().extend(LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| n.clone()));
         let first = left()[1].0;
+        let toast = LOCAL.lock().unwrap().iter().find(|(n, _)| n.id == first).unwrap().0.clone();
         seen(&who(20));
         assert_eq!((pids(), waiting(exe)), (vec![10], true));
         assert_eq!(FRESH.lock().unwrap().iter().filter(|n| n.aumid == exe).map(|n| n.id).collect::<Vec<_>>(), [first]);
         // 提醒收掉以后，还在屏幕上的横幅仍认得是谁的
         seen(&who(10));
-        assert_eq!((pids(), waiting(exe), whose(first)), (vec![], false, 10));
+        assert!(pids().is_empty() && !waiting(exe));
         assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == exe));
         // 只开着一个：不分进程，和以前一样只留一条
         open(&[10]);
@@ -1467,7 +1460,8 @@ mod tests {
         local("微信", &who(20), true);
         for _ in 0..40 { local("微信", &who(10), true); }
         assert_eq!(pids(), [20, 10]);
-        assert!(FROM.lock().unwrap().len() < 80);
+        // 旧横幅和已经生成的点击动作都不依赖最近 32 条提醒的缓存。
+        assert!(matches!(toast.act(), crate::popup::Act::NoteOpen(id, _, 10) if id == first));
         for p in [10, 20] { seen(&who(p)); }
         ICONS.lock().unwrap().clear();
     }
@@ -1480,7 +1474,7 @@ mod tests {
         let exe = r"C:\DeskGlazeTest\Twins\Weixin.exe";
         let who = |pid| Who { exe: exe.into(), pid };
         *ICONS.lock().unwrap() = [10, 20].map(|pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).into();
-        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (whose(n.id), n.is_preview(), n.id)).collect::<Vec<_>>();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (n.pid, n.is_preview(), n.id)).collect::<Vec<_>>();
         let kinds = || left().iter().map(|x| (x.0, x.1)).collect::<Vec<_>>();
         for p in [10, 20] { local("微信", &who(p), true); }
         assert_eq!(kinds(), [(10, false), (20, false)]);

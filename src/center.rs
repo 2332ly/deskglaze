@@ -202,7 +202,7 @@ impl App {
                         }
                     }
                     let (tx, tw) = (x + 64.0, W - 82.0);
-                    if let Some(q) = vis(r) { hits.push((q, if more > 0 { Act::NoteGroup(key.clone()) } else { Act::NoteOpen(n.id, n.aumid.clone()) })); }
+                    if let Some(q) = vis(r) { hits.push((q, if more > 0 { Act::NoteGroup(key.clone()) } else { n.act() })); }
                     g.text(&n.app, R::new(tx, y + 9.0, tw - 84.0, 16.0), 11.0, false, Al::L, g.fg2());
                     if hv {
                         let c = R::new(x + W - 34.0, y + 7.0, 22.0, 22.0);
@@ -392,7 +392,7 @@ mod tests {
         // 周一开头和原来的算法一致
         for d in 0..7 { assert_eq!((week_col(d, 1), week_col(d, 0)), ((d + 6) % 7, d)); }
     }
-    fn n(id: u32, app: &str, aumid: &str) -> Note { Note { id, app: app.into(), aumid: aumid.into(), title: String::new(), body: String::new(), time: -(id as i64) } }
+    fn n(id: u32, app: &str, aumid: &str) -> Note { Note { pid: 0, id, app: app.into(), aumid: aumid.into(), title: String::new(), body: String::new(), time: -(id as i64) } }
     #[test]
     fn grouping() {
         let v = [n(1, "微信", "wx"), n(2, "邮件", "mail"), n(3, "微信", "wx"), n(4, "老程序", ""), n(5, "另一个", "")];
