@@ -375,7 +375,7 @@ pub enum Grip { Main(f32), Mixer(f32) }
 pub struct Popup {
     row_heights: std::cell::RefCell<Vec<f32>>,
     pub note_rects: std::cell::RefCell<Vec<(u32, R)>>,
-    pub departures: std::cell::RefCell<crate::gfx::Departures>,
+    pub departures: Vec<crate::center::NoteExit>,
     pub(crate) visible_h: i32,
     hover_only: bool,
     pub kind: Kind,
@@ -558,7 +558,7 @@ impl Popup {
     /// 里面还有东西在动，或等着重画（含级联子菜单）。设置窗口的过渡另算
     pub fn restless(&self) -> bool { self.uneasy() || self.child.as_deref().is_some_and(|c| c.restless()) }
     fn uneasy(&self) -> bool {
-        !self.min && (self.stale || !matches!(self.kind, Kind::Settings) && self.go.moving()
+        !self.min && (self.stale || !self.departures.is_empty() || !matches!(self.kind, Kind::Settings) && self.go.moving()
             || self.mixer.as_ref().is_some_and(|m| m.list.wheel.get().is_some()))
     }
     fn core(&self) -> [i32; 4] {
@@ -1603,16 +1603,7 @@ impl App {
         let mut thumbs = vec![];
         let kind = self.pop_look(&p.kind).0;
         self.g.look.set(kind);
-        if matches!(p.kind, Kind::Notes) {
-            let mut old = p.note_rects.borrow_mut();
-            let list = notify::LIST.lock().unwrap();
-            old.retain(|(id, _)| !list.iter().any(|n| n.id == *id));
-            drop(list);
-            for (id, r) in old.drain(..) {
-                p.departures.borrow_mut().take(&p.surf, &self.g, &p.go, format!("exit{id}"), r);
-                p.go.lose(&format!("n{id}"));
-            }
-        }
+        if matches!(p.kind, Kind::Notes) { p.prepare_notes(&self.g); }
         self.g.dry.set(true);
         #[cfg(feature = "shot")] let lap = std::time::Instant::now();
         if matches!(p.kind, Kind::Apps) { self.prepare_apps(p); }

@@ -124,6 +124,7 @@ impl Glide {
         k
     }
     pub fn has(&self, key: &str) -> bool { self.v.borrow().contains_key(key) }
+    pub fn target(&self, key: &str) -> Option<f32> { self.v.borrow().get(key).map(|g| g.to) }
     /// 有东西正滑着（不算滚动和换页）
     pub fn sliding(&self) -> bool {
         // 留出最后一次绘制的余量，已离屏的控件也不会无限请求新帧。

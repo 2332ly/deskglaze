@@ -414,7 +414,10 @@ impl App {
         let f = c.bar_font;
         let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
-        let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, false), |(a, b)| { let s = small(f, c.bar_h); g.width(a, s, false).max(g.width(b, s, false)) });
+        let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, c.bar_bold), |(a, b)| {
+            let s = small(f, c.bar_h);
+            g.width(a, s, c.bar_bold).max(g.width(b, s, c.bar_bold))
+        });
         // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
         let (now, room) = (wide(&p.bar.text), if p.wide.is_empty() { 0.0 } else { wide(&p.wide) });
         let tw = if p.bar.text.is_empty() { 0.0 } else if now <= room { room.ceil() } else { (now / 8.0).ceil() * 8.0 };
@@ -557,7 +560,7 @@ impl App {
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
             let short = if line.compact.is_empty() || line.box_w > 0.0 { 0.0 } else {
-                self.g.width(&line.compact, c.bar_font, false).ceil() + if icon == 0.0 { 14.0 } else { icon + 5.0 }
+                self.g.width(&line.compact, c.bar_font, c.bar_bold).ceil() + if icon == 0.0 { 14.0 } else { icon + 5.0 }
             };
             let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
             adaptive::Options { priority, short, icon }
@@ -797,7 +800,7 @@ impl App {
                                         g.glyph(l.icon,R::new(label.x,y,c.bar_icon,bh),c.bar_icon-1.,col);
                                         label.x+=c.bar_icon+5.; label.w-=c.bar_icon+5.;
                                     }
-                                    g.text(&l.compact,label,f,false,Al::C,col);
+                                    g.text(&l.compact, label, f, c.bar_bold, Al::C, col);
                                 }
                                 continue;
                             }
@@ -810,7 +813,7 @@ impl App {
                                 let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or_else(|| g.fg2());
                                 let mut tx = box_r.x + 10.0;
                                 if l.icon != 0 { g.glyph(l.icon, R::new(tx, box_r.y, c.bar_icon, box_r.h), (c.bar_icon - 1.5).max(10.0), col); tx += c.bar_icon + 6.0; }
-                                g.text(&l.text, R::new(tx, box_r.y, (box_r.x + box_r.w - 10.0 - tx).max(0.0), box_r.h), (f - 0.5).max(10.0), false, Al::L, col);
+                                g.text(&l.text, R::new(tx, box_r.y, (box_r.x + box_r.w - 10.0 - tx).max(0.0), box_r.h), (f - 0.5).max(10.0), c.bar_bold, Al::L, col);
                                 continue;
                             }
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
@@ -820,9 +823,9 @@ impl App {
                             if let Some((a, b)) = plugins[*i].rows(&l.text) {
                                 let s = small(f, bh);
                                 let h = s + 2.5;
-                                g.text(a, R::new(x, mid - h, tw, h), s, false, Al::L, col);
-                                g.text(b, R::new(x, mid, tw, h), s, false, Al::L, col);
-                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, false, Al::L, col); }
+                                g.text(a, R::new(x, mid - h, tw, h), s, c.bar_bold, Al::L, col);
+                                g.text(b, R::new(x, mid, tw, h), s, c.bar_bold, Al::L, col);
+                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, c.bar_bold, Al::L, col); }
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {

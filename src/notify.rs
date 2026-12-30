@@ -138,7 +138,7 @@ pub fn allowed() -> bool { ALLOWED.load(std::sync::atomic::Ordering::Relaxed) }
 /// 离屏自检用编造的通知时打开：真实的通知不再读进来，点了、清了也不会动到系统里的
 #[cfg(feature = "shot")]
 pub static FAKE: AtomicBool = AtomicBool::new(false);
-fn faked() -> bool {
+pub fn faked() -> bool {
     #[cfg(feature = "shot")]
     { FAKE.load(Relaxed) }
     #[cfg(not(feature = "shot"))]
@@ -146,7 +146,15 @@ fn faked() -> bool {
 }
 pub fn send(c: Cmd) {
     match &c { Cmd::Remove(id) => forget(|n| n.id == *id), Cmd::RemoveMany(v) => forget(|n| v.contains(&n.id)), Cmd::Clear => forget(|_| true), _ => {} }
-    if faked() { if let Cmd::Remove(id) = c { LIST.lock().unwrap().retain(|n| n.id != id); } return; }
+    if faked() {
+        match c {
+            Cmd::Remove(id) => LIST.lock().unwrap().retain(|n| n.id != id),
+            Cmd::RemoveMany(ids) => LIST.lock().unwrap().retain(|n| !ids.contains(&n.id)),
+            Cmd::Clear => LIST.lock().unwrap().clear(),
+            _ => {}
+        }
+        return;
+    }
     if let Some(t) = TX.get() { let _ = t.lock().unwrap().send(c); }
 }
 
@@ -1074,7 +1082,7 @@ pub fn start(ui: HWND) {
                 record_arrivals(&mut ARRIVALS.lock().unwrap(), &all, &seen, first);
                 seen.retain(|id| *id < OURS);
                 seen.extend(all.iter().map(|n| n.id));
-                *list = all;
+                if !faked() { *list = all; }
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }

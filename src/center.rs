@@ -11,6 +11,53 @@ use crate::*;
 
 const W: f32 = 364.0;
 const GAP: f32 = 10.0;
+
+pub struct NoteExit {
+    id: u32,
+    rect: R,
+    image: windows::Win32::Graphics::Direct2D::ID2D1Bitmap,
+    start: std::time::Instant,
+    index: usize,
+    progress: f32,
+}
+
+// 只给可见卡片错开起步时间，长列表也在 320 毫秒内退完。
+fn exit_progress(elapsed: f32, index: usize) -> f32 {
+    ((elapsed - index.min(4) as f32 * 0.025) / 0.22).clamp(0.0, 1.0)
+}
+
+fn exit_pose(mut r: R, t: f32, left: bool) -> (R, f32) {
+    let distance = (r.w + M) * t * t * (3.0 - 2.0 * t);
+    r.x += if left { -distance } else { distance };
+    (r, 1.0 - t * t)
+}
+
+impl Popup {
+    /// 在窗口缩小或重画之前截取被移除的卡片，测量和绘制共用本帧的进度。
+    pub fn prepare_notes(&mut self, g: &Gfx) {
+        let old = self.note_rects.get_mut();
+        let now = std::time::Instant::now();
+        let speed = crate::glide::speed();
+        let list = notify::LIST.lock().unwrap();
+        let gone = |id| !list.iter().any(|n| n.id == id);
+        old.retain(|(id, _)| gone(*id));
+        let animate = !self.go.still.get() && self.surf.shown.get();
+        self.departures.retain_mut(|d| {
+            d.progress = exit_progress((now - d.start).as_secs_f32() * speed, d.index);
+            animate && d.progress < 1.0 && gone(d.id)
+        });
+        drop(list);
+        for (index, (id, rect)) in old.drain(..).enumerate() {
+            self.go.lose(&format!("n{id}"));
+            if animate && self.departures.len() < 24 {
+                if let Some((rect, image)) = self.surf.snapshot_rect(g, rect) {
+                    self.departures.push(NoteExit { id, rect, image, start: now, index, progress: 0.0 });
+                }
+            }
+        }
+    }
+}
+
 fn day_num(y: i32, m: i32, d: i32) -> i64 {
     let y = y - i32::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -123,7 +170,7 @@ impl App {
         g.clip(Some(R::new(0.0, top - 4.0, W + 2.0 * M, bot - top + 4.0)));
         let vis = |r: R| { let (t, b) = (r.y.max(top), (r.y + r.h).min(bot)); (b > t).then(|| R::new(r.x, t, r.w, b - t)) };
         let over = |r: R| vis(r).is_some_and(|r| r.has(mx, my));
-        if !notify::allowed() {
+        if !notify::allowed() && !notify::faked() {
             let r = R::new(x, y, W, 116.0);
             card(r, rad, top, bot);
             g.text(t!("notes.ask.title"), R::new(x + 18.0, y + 14.0, W - 36.0, 20.0), 13.5, true, Al::L, g.fg());
@@ -135,15 +182,24 @@ impl App {
             hits.push((b, Act::NoteAsk));
             y += 116.0 + GAP;
         } else if list.is_empty() {
-            let r = R::new(x, y, W, 84.0);
-            card(r, rad, top, bot);
-            g.glyph(0xEA8F, R::new(x, y + 12.0, W, 30.0), 20.0, g.fg2());
-            g.text(t!("notes.empty"), R::new(x, y + 46.0, W, 20.0), 12.5, false, Al::C, g.fg2());
+            let last = p.departures.iter().map(|d| d.progress).fold(1.0, f32::min);
+            let reveal = crate::motion::ease((last - 0.55) / 0.45);
+            if !dry && reveal > 0.0 {
+                let r = R::new(x, y, W, 84.0);
+                if reveal < 1.0 { g.sheer(r.inset(-M), reveal); }
+                card(r, rad, top, bot);
+                g.glyph(0xEA8F, R::new(x, y + 12.0, W, 30.0), 20.0, g.fg2());
+                g.text(t!("notes.empty"), R::new(x, y + 46.0, W, 20.0), 12.5, false, Al::C, g.fg2());
+                if reveal < 1.0 { g.unlayer(); }
+            }
             y += 84.0 + GAP;
         }
         // 每张卡片现在画在哪：别的卡片删掉、收起后滑过去补位。y 不含滚动
+        let hold = p.departures.iter().any(|d| d.progress < 0.5);
         let slide = |k: String, y: f32, from: f32| {
             let (key, to) = (k, y + p.scroll);
+            // 旧卡片先滑开一半，避免上下两条文字重叠。
+            if hold { return p.go.at(&key, p.go.target(&key).unwrap_or(to)) - p.scroll; }
             // 展开一组时，新露出来的从这一组的位置散开
             if !p.go.has(&key) && p.tall.get() > 0.0 && from != y { p.go.put(&key, from + p.scroll); }
             p.go.at(&key, to) - p.scroll
@@ -187,7 +243,7 @@ impl App {
                     }
                     card(r, rad, top, bot);
                     if !dry {
-                        if let Some(q) = vis(r) { p.note_rects.borrow_mut().push((n.id, q)); }
+                        if let Some(q) = vis(R { h: h + under * 7.0, ..r }) { p.note_rects.borrow_mut().push((n.id, q)); }
                     }
                     let hv = over(r);
                     p.hover(g, r, rad, hv);
@@ -218,7 +274,13 @@ impl App {
             }
             y = down;
         }
-        if !dry { p.departures.borrow_mut().draw(g, &p.go); }
+        if !dry {
+            for d in &p.departures {
+                let (r, opacity) = exit_pose(d.rect, d.progress, matches!(p.at, At::Below(_)));
+                self.cards.borrow_mut().push((r, rad.min(r.h / 2.0)));
+                g.image(&d.image, r, opacity);
+            }
+        }
         g.clip(None);
         let used = y + p.scroll - GAP;
         let max = (used - bot).max(0.0);
@@ -229,7 +291,7 @@ impl App {
         }
         // 卡片还在往上滑时先不缩短，免得下面的被切掉；停稳后一次收到位
         let mut tall = used.min(bot) - M;
-        if p.go.sliding() { tall = tall.max(p.tall.get()); }
+        if !p.departures.is_empty() || p.go.sliding() { tall = tall.max(p.tall.get()); }
         p.tall.set(tall);
         (W, tall, max)
     }
@@ -367,6 +429,28 @@ pub fn week_col(d: i32, start: usize) -> i32 { (d + 7 - start as i32) % 7 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notifications_slide_towards_the_nearest_edge() {
+        let r = R::new(M, 68.0, W, 80.0);
+        for left in [false, true] {
+            assert_eq!(exit_pose(r, 0.0, left), (r, 1.0));
+            let (mid, opacity) = exit_pose(r, 0.5, left);
+            assert_eq!(mid.x < r.x, left);
+            assert_eq!((mid.y, mid.w, mid.h), (r.y, r.w, r.h));
+            assert!(opacity > 0.0 && opacity < 1.0);
+            let (end, opacity) = exit_pose(r, 1.0, left);
+            assert!(if left { end.x + end.w <= 0.0 } else { end.x >= W + 2.0 * M });
+            assert_eq!(opacity, 0.0);
+        }
+    }
+    #[test]
+    fn clear_all_staggers_visible_cards_with_bounded_delay() {
+        assert!(exit_progress(0.02, 0) > 0.0);
+        assert_eq!(exit_progress(0.02, 1), 0.0);
+        assert!(exit_progress(0.15, 1) > exit_progress(0.15, 2));
+        assert_eq!(exit_progress(0.22, 0), 1.0);
+        assert_eq!(exit_progress(0.321, 23), 1.0);
+    }
     fn ev(start: i64, end: i64) -> crate::caldav::Event {
         crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }
     }

@@ -2618,8 +2618,32 @@ pub fn run() {
                 if v == "twins" { notify::LIST.lock().unwrap().splice(..3, [1, 2].map(|i| n(0xF000_0000 + i, &tray::numbered("微信", i as u8), "C:\\x\\Weixin.exe", t!("notify.message"), t!("notify.message.open"), i as i64))); }
                 // 通知自带的头像：DG_AVATAR 指向一张图片时，第一条裁圆、第四条保持方形
                 if let Ok(f) = std::env::var("DG_AVATAR") { notify::fake_logo(1, &f, true); notify::fake_logo(4, &f, false); }
-                with(|a| { a.wraps.borrow_mut().clear(); if v == "open" { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });
+                with(|a| { a.wraps.borrow_mut().clear(); if matches!(v, "open" | "group") { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });
                 pump(500);
+                if matches!(v, "single" | "group" | "clear" | "still") {
+                    let (action, count, left) = match v {
+                        "single" => (popup::Act::NoteDel(4), 1, 4),
+                        "group" => (popup::Act::NoteDelMany(vec![1, 2, 3]), 3, 2),
+                        _ => (popup::Act::NoteClear, if v == "still" { 0 } else { 3 }, 0),
+                    };
+                    let frame = |name: &str, expected| with(|a| {
+                        let p = a.pop.as_ref().unwrap();
+                        assert_eq!(p.departures.len(), expected);
+                        p.surf.save(&out.join(format!("notes-{v}-{name}.bmp")));
+                    });
+                    frame("before", 0);
+                    with(|a| {
+                        a.glide.still.set(v == "still");
+                        a.run(action);
+                        a.draw_pop();
+                    });
+                    assert_eq!(notify::LIST.lock().unwrap().len(), left);
+                    frame("start", count);
+                    pump(95);
+                    frame("mid", count);
+                    pump(900);
+                    frame("end", 0);
+                }
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
             // 在隔离配置里点资源监视的任务管理器按钮。只启动显式配置的测试程序。

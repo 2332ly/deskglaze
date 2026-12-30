@@ -1256,25 +1256,21 @@ pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option
     align_part_rect(part, surf_w, surf_h, scale).map(|(_, r)| r)
 }
 
-/// 仅在删除时截取旧卡片。直接合成时在显卡内复制，分层窗口才从位图取像素。
-#[derive(Default)]
-pub struct Departures(Vec<(String, R, ID2D1Bitmap)>);
-
-impl Departures {
-    pub fn take(&mut self, surf: &Surface, g: &Gfx, go: &crate::glide::Glide, id: String, r: R) {
-        if go.still.get() || !surf.shown.get() || self.0.len() >= 24 { return; }
-        let s = surf.scale;
+impl Surface {
+    /// 仅在删除时截取旧卡片。直接合成时在显卡内复制，分层窗口才从位图取像素。
+    pub fn snapshot_rect(&self, g: &Gfx, r: R) -> Option<(R, ID2D1Bitmap)> {
+        let s = self.scale;
         let x = (r.x * s).round().max(0.0) as i32;
         let y = (r.y * s).round().max(0.0) as i32;
-        let right = (((r.x + r.w) * s).round() as i32).min(surf.w);
-        let bottom = (((r.y + r.h) * s).round() as i32).min(surf.h);
-        if right <= x || bottom <= y { return; }
-        let image = if let Some(swap) = surf.swap.borrow().as_ref() {
+        let right = (((r.x + r.w) * s).round() as i32).min(self.w);
+        let bottom = (((r.y + r.h) * s).round() as i32).min(self.h);
+        if right <= x || bottom <= y { return None; }
+        let image = if let Some(swap) = self.swap.borrow().as_ref() {
             let rect = D2D_RECT_U { left: x as u32, top: y as u32, right: right as u32, bottom: bottom as u32 };
             g.gpu.as_ref().and_then(|u| swap.snapshot(&u.dc, rect).ok())
         } else {
             let mut image = None;
-            surf.bits(|px, (w, _)| {
+            self.bits(|px, (w, _)| {
                 let mut part = Vec::with_capacity(((right - x) * (bottom - y) * 4) as usize);
                 for row in y..bottom {
                     part.extend_from_slice(&px[((row * w + x) * 4) as usize..((row * w + right) * 4) as usize]);
@@ -1282,12 +1278,22 @@ impl Departures {
                 image = g.bitmap_wh((right - x) as u32, (bottom - y) as u32, &part);
             });
             image
-        };
-        if let Some(image) = image {
+        }?;
+        Some((R::new(x as f32 / s, y as f32 / s, (right-x) as f32 / s, (bottom-y) as f32 / s), image))
+    }
+}
+
+#[derive(Default)]
+pub struct Departures(Vec<(String, R, ID2D1Bitmap)>);
+
+impl Departures {
+    pub fn take(&mut self, surf: &Surface, g: &Gfx, go: &crate::glide::Glide, id: String, r: R) {
+        if go.still.get() || !surf.shown.get() || self.0.len() >= 24 { return; }
+        if let Some((r, image)) = surf.snapshot_rect(g, r) {
             self.0.retain(|e| e.0 != id);
             go.put(&id, 1.0);
             go.at_len(&id, 0.0, crate::glide::QUICK);
-            self.0.push((id, R::new(x as f32 / s, y as f32 / s, (right-x) as f32 / s, (bottom-y) as f32 / s), image));
+            self.0.push((id, r, image));
         }
     }
     pub fn draw(&mut self, g: &Gfx, go: &crate::glide::Glide) {
