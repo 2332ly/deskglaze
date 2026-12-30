@@ -3372,6 +3372,8 @@ impl App {
     pub fn in_sub(&mut self, f: impl FnOnce(&mut Self)) {
         std::mem::swap(&mut self.pop, &mut self.sub);
         f(self);
+        // 在分组成员的右键菜单中打开启动设置时，新面板已替换分组和菜单。
+        if matches!(self.pop.as_ref().map(|p| &p.kind), Some(Kind::LaunchSettings(_))) { return; }
         std::mem::swap(&mut self.pop, &mut self.sub);
         if std::mem::take(&mut self.leave) { self.sub = None; self.close_pop(); } else if self.sub.is_none() { self.draw_pop(); self.apps_focus(); }
     }

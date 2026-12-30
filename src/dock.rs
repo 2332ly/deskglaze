@@ -1,4 +1,5 @@
 //! Dock：放大动画、运行指示、进度 / 角标、拖拽排序、自动隐藏
+pub mod launch;
 use crate::app::*;
 use crate::bar::Hit;
 use crate::config::{Opts, Pin, CLEAR, FLAT, FROST, SOLID, STAND, TILES};
@@ -15,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 没有顶栏时放在 Dock 上的托盘 */ Tray, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
 
 #[derive(Clone, Debug)]
-pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool, /** 属于哪个分组，空的是单独一个 */ pub group: String, pub kids: Vec<Item> }
+pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub cwd: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool, /** 属于哪个分组，空的是单独一个 */ pub group: String, pub kids: Vec<Item> }
 
 /// 逐个应用看：分组里的也算
 pub fn flat(v: &[Item]) -> impl Iterator<Item = &Item> { v.iter().flat_map(|i| if i.k == K::Group { &i.kids[..] } else { std::slice::from_ref(i) }) }
@@ -32,8 +33,8 @@ fn fold(v: Vec<Item>) -> Vec<Item> {
 }
 // 自定义分隔线和应用共用固定顺序。自动分隔线没有 target，永远不会写入配置。
 const DIVIDER: &str = "#divider:";
-fn insert_divider(pins: &mut Vec<Pin>, after: &str, args: &str) -> bool {
-    let Some(i) = pins.iter().position(|p| p.target == after && p.args == args) else { return false };
+fn insert_divider(pins: &mut Vec<Pin>, after: &str, args: &str, cwd: &str) -> bool {
+    let Some(i) = pins.iter().position(|p| p.target == after && p.args == args && p.cwd == cwd) else { return false };
     if pins[i].target.starts_with(DIVIDER) || pins.get(i + 1).is_some_and(|p| p.target.starts_with(DIVIDER)) { return false; }
     let target = (1..).map(|n| format!("{DIVIDER}{n}")).find(|key| !pins.iter().any(|p| p.target == *key)).unwrap();
     pins.insert(i + 1, Pin { target, ..Default::default() });
@@ -66,7 +67,7 @@ impl Item {
     pub fn pack(kids: Vec<Item>) -> Item {
         let id = kids.first().map(|i| i.group.clone()).unwrap_or_default();
         let name = kids.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" · ");
-        Item { k: K::Group, key: format!("#group:{id}"), name, target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: kids.iter().flat_map(|i| i.wins.clone()).collect(), exe: String::new(), aumid: String::new(), tray: kids.iter().any(|i| i.tray), group: id, kids }
+        Item { k: K::Group, key: format!("#group:{id}"), name, target: String::new(), args: String::new(), cwd: String::new(), icon: String::new(), pinned: true, wins: kids.iter().flat_map(|i| i.wins.clone()).collect(), exe: String::new(), aumid: String::new(), tray: kids.iter().any(|i| i.tray), group: id, kids }
     }
     /// 分组里窗口 h 所属的那个应用；不是分组就是自己
     pub fn of(&self, h: isize) -> &Item { self.kids.iter().find(|i| i.wins.contains(&h)).unwrap_or(self) }
@@ -781,7 +782,7 @@ impl App {
         let mut old = unfold(std::mem::take(&mut self.dock.items));
         let mut order = keep_order(&self.dock.order, &old.iter().filter(|i| i.k == K::App).map(|i| i.key.as_str()).collect::<Vec<_>>());
         old.append(&mut self.dock.others);
-        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
+        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), cwd: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
         let mut v = vec![];
         if self.cfg.apps_button { v.push(mk(K::Apps, t!("dock.apps"), "#apps")); }
         for p in &self.cfg.pins {
@@ -790,7 +791,7 @@ impl App {
                 continue;
             }
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target && i.args == p.args).map(|i| i.key.clone()).unwrap_or_else(|| tasks::pin_key(&p.target, &p.args));
-            v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), group: p.group.clone(), ..mk(K::App, &p.name, &key) });
+            v.push(Item { target: p.target.clone(), args: p.args.clone(), cwd: p.cwd.clone(), icon: p.icon.clone(), group: p.group.clone(), ..mk(K::App, &p.name, &key) });
         }
         let (mut running, mut others) = (vec![], vec![]);
         // 别的虚拟桌面上的放到最后看：这边一个窗口都没有的应用才归到 others
@@ -806,7 +807,7 @@ impl App {
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false, group: String::new(), kids: vec![] });
+                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), cwd: String::new(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false, group: String::new(), kids: vec![] });
                 }
             }
         }
@@ -1512,7 +1513,7 @@ impl App {
         if out {
             let mut left = self.dock.items.clone();
             left.retain(|i| i.key != key);
-            self.cfg.pins.retain(|q| flat(&left).any(|i| i.target == q.target && i.args == q.args));
+            self.cfg.pins.retain(|q| flat(&left).any(|i| i.matches_pin(q)));
         } else { self.save_pins(); }
         self.cfg.save();
         self.sync_dock();
@@ -1581,10 +1582,10 @@ impl App {
     pub fn add_divider(&mut self, key: &str) {
         let Some(i) = self.dock.items.iter().find(|i| i.key == key && i.pinned) else { return };
         let last = i.kids.last().unwrap_or(i);
-        let (target, args) = (last.target.clone(), last.args.clone());
+        let (target, args, cwd) = (last.target.clone(), last.args.clone(), last.cwd.clone());
         // 同一折叠组的成员在旧配置中可能不相邻，先按屏幕上的顺序展开。
         self.save_pins();
-        if insert_divider(&mut self.cfg.pins, &target, &args) {
+        if insert_divider(&mut self.cfg.pins, &target, &args, &cwd) {
             self.cfg.save();
             self.sync_dock();
         }
@@ -1594,7 +1595,7 @@ impl App {
         for i in flat_mut(&mut self.dock.items).filter(|i| i.k == K::App && i.pinned && i.icon.is_empty() && i.hosted()) {
             if let Some(f) = i.wins.first().and_then(|h| tasks::keep_icon(*h, &i.key)) { self.icons.forget(&f); i.icon = f; }
         }
-        self.cfg.pins = flat(&self.dock.items).filter(|i| i.saved()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: if self.icon_lent(i) { String::new() } else { i.icon.clone() }, group: i.group.clone() }).collect();
+        self.cfg.pins = flat(&self.dock.items).filter(|i| i.saved()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), cwd: i.cwd.clone(), icon: if self.icon_lent(i) { String::new() } else { i.icon.clone() }, group: i.group.clone() }).collect();
     }
 
     /// 分组里前四个应用的图标
@@ -1610,7 +1611,7 @@ impl App {
             if key.starts_with(crate::launcher::PREFIX) { keys.push(tasks::target_key(key)); }
             let name = flat(&self.dock.items).find(|i| keys.contains(&i.key)).map(|i| i.name.clone());
             if let Some(n) = name { keys.extend(APPS.lock().unwrap().iter().filter(|a| a.name == n).map(|a| a.target.clone())); }
-            for p in self.cfg.pins.iter_mut() { if flat(&self.dock.items).any(|i| i.target == p.target && i.args == p.args && keys.contains(&i.key)) { p.icon.clear(); } }
+            for p in self.cfg.pins.iter_mut() { if flat(&self.dock.items).any(|i| i.matches_pin(p) && keys.contains(&i.key)) { p.icon.clear(); } }
         }
         keys.sort();
         keys.dedup();
@@ -1691,7 +1692,7 @@ impl App {
         self.home(|a| a.pending_launch = Some((k, a.fg, Instant::now())));
         if it.wins.is_empty() && !it.folder() && unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0 && self.genie_ok() {
             unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
-            let (exe_hint, target, args) = (it.exe.clone(), it.target.clone(), it.args.clone());
+            let (exe_hint, target, args, cwd) = (it.exe.clone(), it.target.clone(), it.args.clone(), it.cwd.clone());
             let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
                 unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
                 let exe = if !exe_hint.is_empty() {
@@ -1702,12 +1703,12 @@ impl App {
                     tasks::env_path(target.strip_prefix("runas:").unwrap_or(&target))
                 };
                 if exe.to_lowercase().ends_with(".exe") { crate::fx::prep_exe(&exe); }
-                tasks::launch(&target, &args);
+                tasks::launch_pin(&target, &args, &cwd);
                 unsafe { windows::Win32::System::Com::CoUninitialize(); }
             });
             return;
         }
-        tasks::launch(&it.target, &it.args);
+        tasks::launch_pin(&it.target, &it.args, &it.cwd);
     }
 
     pub fn dock_number(&mut self, slot: usize) {
@@ -1976,7 +1977,10 @@ impl App {
         match it {
             Some(it) if it.k == K::Bin || it.target == crate::drop::BIN => tasks::recycle(&files, self.ctl),
             Some(it) if it.k == K::App && !files.iter().all(|f| is_app(f)) && !it.target.starts_with("shell:") => {
-                for f in &files { tasks::launch(&it.target, &format!("\"{f}\"")); }
+                for f in &files {
+                    if it.args.is_empty() && it.cwd.is_empty() { tasks::launch(&it.target, &format!("\"{f}\"")); }
+                    else { tasks::launch_pin(&it.target, &it.with_file(f), &it.cwd); }
+                }
             }
             _ => {
                 for f in files.iter().filter(|f| can_pin(f)) {
@@ -2126,7 +2130,7 @@ mod tests {
     }
     #[test]
     fn hosted_apps_are_not_named_after_the_runtime() {
-        let it = |key: &str, exe: &str| Item { k: K::App, key: key.into(), name: "FinalShell 4.6.5".into(), target: exe.into(), args: String::new(), icon: String::new(), pinned: false, wins: vec![1], exe: exe.into(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
+        let it = |key: &str, exe: &str| Item { k: K::App, key: key.into(), name: "FinalShell 4.6.5".into(), target: exe.into(), args: String::new(), cwd: String::new(), icon: String::new(), pinned: false, wins: vec![1], exe: exe.into(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
         let java = "D:\\soft\\finalshell\\jre\\bin\\java.exe";
         assert_eq!(it("java|finalshell.jar", java).names(), ["FinalShell 4.6.5", ""]);
         assert!(!it("python|d:\\a.py", "D:\\py\\python.exe").names().contains(&"python".into()));
@@ -2438,9 +2442,9 @@ mod tests {
     #[test]
     fn user_dividers_share_pin_order_only() {
         let mut pins = vec!["a", "b", "c"].into_iter().map(|t| Pin { target: t.into(), ..Default::default() }).collect();
-        assert!(insert_divider(&mut pins, "a", ""));
-        assert!(!insert_divider(&mut pins, "a", ""));
-        assert!(insert_divider(&mut pins, "b", ""));
+        assert!(insert_divider(&mut pins, "a", "", ""));
+        assert!(!insert_divider(&mut pins, "a", "", ""));
+        assert!(insert_divider(&mut pins, "b", "", ""));
         assert_ne!(pins[1].target, pins[3].target);
         let mut cfg = crate::config::Config::parse("dock_pos=3");
         cfg.pins = pins.clone();
@@ -2655,7 +2659,7 @@ mod groups {
         c.notify_bounce = false;
         assert!(!b.active(&c, start) && Bounce::Launch(start).active(&c, start));
     }
-    pub(super) fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
+    pub(super) fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), cwd: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
     fn names(v: &[Item]) -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() }
     #[test]
     fn folds_and_unfolds() {

@@ -3,7 +3,7 @@
 use crate::app::*;
 use crate::bar::{clean, vol_glyph, wifi_glyph, Hit};
 use crate::config::Pin;
-use crate::dock::{flat, K};
+use crate::dock::{flat, launch, K};
 use crate::gfx::*;
 use crate::jump::Jump;
 use crate::input::{Cursor, Edit, Motion};
@@ -58,6 +58,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    EditLaunch(Box<Pin>), LaunchField(launch::Field), LaunchSave, LaunchReset, LaunchCancel,
+    LaunchPin(String, String, String),
     Guide(crate::settings::onboarding::Action),
     Donors(crate::settings::DonorAction),
     StartAdmin,
@@ -92,12 +94,12 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, Bluetooth(crate::bluetooth::Panel), /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** Alt+Tab 窗口切换器 */ Switcher }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, LaunchSettings(Box<launch::Draft>), Preview(String), Toast(Note), Monitor, Wifi, Bluetooth(crate::bluetooth::Panel), /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** Alt+Tab 窗口切换器 */ Switcher }
 impl Kind {
     /// 不用打字的面板不抢焦点，见 quiet.rs
     pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13, Kind::Bluetooth(_) => 14 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13, Kind::Bluetooth(_) => 14, Kind::LaunchSettings(_) => 15 }
     }
 }
 
@@ -482,7 +484,7 @@ pub(crate) fn previous_word_start(text: &str) -> usize {
 }
 
 fn text_focus(a: &Act) -> bool {
-    matches!(a, Act::PlugFocus(_) | Act::AppsFocus | Act::Group(crate::launcher::Do::NameFocus) | Act::InputFocus)
+    matches!(a, Act::PlugFocus(_) | Act::LaunchField(_) | Act::AppsFocus | Act::Group(crate::launcher::Do::NameFocus) | Act::InputFocus)
 }
 
 impl Popup {
@@ -770,12 +772,12 @@ impl App {
         let mine: Vec<isize> = self.wins.iter().filter(|x| x.key == w.key).map(|x| x.hwnd).collect();
         let others: Vec<isize> = self.wins.iter().filter(|x| x.key != w.key).map(|x| x.hwnd).collect();
         let n = self.name_of(w);
-        let mut v = vec![mi(t!("menu.window.new"), l(&self.launch_target(w)))];
+        let open = flat(&self.dock.items).find(|i| i.key == w.key).map_or_else(|| l(&w.exe), |i| i.launch_act());
+        let mut v = vec![mi(t!("menu.window.new"), open)];
         if !w.exe.is_empty() && !w.aumid.contains('!') { v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", w.exe)))); }
         v.extend([sep(), mi(&t!("menu.hide.app", shorten(&n, 20)), Act::MinAll(mine.clone())), mi(t!("menu.hide.others"), Act::MinAll(others)), sep(), mi(&t!("menu.quit.app", shorten(&n, 20)), Act::CloseAll(mine)).hint("Alt+F4")]);
         v
     }
-    fn launch_target(&self, w: &tasks::Win) -> String { flat(&self.dock.items).find(|i| i.key == w.key).map(|i| i.target.clone()).unwrap_or(w.exe.clone()) }
 
     pub fn window_menu(&self) -> Vec<Mi> {
         let f = self.front();
@@ -833,10 +835,15 @@ impl App {
                 push(t!("menu.recent"), rec);
                 push(t!("menu.tasks"), tk);
                 let open = (it.tray && it.use_tray_click()).then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::DockWake(it.key.clone(), h, u))
-                    .unwrap_or_else(|| Act::Launch(it.target.clone(), it.args.clone()));
+                    .unwrap_or_else(|| it.launch_act());
                 if it.can_open() {
                     v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
+                    if it.can_edit_launch(&exe) {
+                        if let Some(pin) = self.cfg.pins.iter().find(|p| it.matches_pin(p)) {
+                            v.push(mi(t!("launch.settings"), Act::EditLaunch(Box::new(pin.clone()))));
+                        }
+                    }
                 }
                 if it.target == crate::drop::BIN { v.push(Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }); }
                 if !it.key.is_empty() && (!it.wins.is_empty() || exe.to_lowercase().ends_with(".exe") || it.target.starts_with(crate::launcher::PREFIX)) {
@@ -998,8 +1005,8 @@ impl App {
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
             let h = surf.hwnd;
             if matches!(kind, Kind::Apps) { crate::drop::watch(h, crate::drop::Accept::Groups); }
-            // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
-            if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
+            // 只有应用搜索和启动设置需要输入法
+            if !matches!(kind, Kind::Apps | Kind::LaunchSettings(_)) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
             if matches!(p.kind, Kind::Apps) { p.category = self.category_next.take(); }
             if matches!(p.kind, Kind::Control) && self.cfg.mixer_open && self.cfg.ctl_on("sound") {
@@ -1876,6 +1883,7 @@ impl App {
             Kind::Monitor => self.monitor(g, p, hits),
             Kind::Wifi => self.wifi(g, p, hits),
             Kind::Bluetooth(panel) => self.bluetooth(g, p, hits, panel),
+            Kind::LaunchSettings(d) => self.launch_settings(g, p, d, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Fan(f) => self.fan(g, p, f, hits),
             Kind::Notes => self.notes(g, p, hits),
@@ -3029,6 +3037,7 @@ impl App {
         let multiline = matches!(p.kind, Kind::Settings) && p.focus.as_deref() == Some(crate::feedback::FOCUS);
         let editing = match p.kind {
             Kind::Settings => p.focus.is_some(),
+            Kind::LaunchSettings(_) => true,
             Kind::Apps => crate::launcher::naming(p) || p.sel_all || !p.query.is_empty() && p.sel == 0,
             Kind::Panel(_) => has_input,
             Kind::Wifi => p.page.is_some(),
@@ -3042,6 +3051,9 @@ impl App {
         }
         let erase = if key == VK_DELETE { Edit::Delete } else { Edit::Back(unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0) };
         match (key, &p.kind) {
+            (VK_TAB, Kind::LaunchSettings(d)) => { let next = d.focus.next(); self.run(Act::LaunchField(next)); }
+            (VK_BACK | VK_DELETE, Kind::LaunchSettings(_)) => self.edit_launch(erase),
+            (VK_RETURN, Kind::LaunchSettings(_)) => self.run(Act::LaunchSave),
             (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_DELETE | VK_RETURN | VK_ESCAPE | VK_TAB, Kind::Switcher) => self.switcher_key(k),
             (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; if self.commit() { self.setting(Act::Jump(i)); } } }
             (VK_ESCAPE, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { p.unfind(); p.scroll = 0.0; self.commit(); }
@@ -3232,15 +3244,17 @@ impl App {
             1 => Some(Edit::SelectAll), 3 => Some(Edit::Copy), 24 => Some(Edit::Cut),
             25 => Some(Edit::Redo), 26 => Some(Edit::Undo), _ => None,
         };
-        if matches!(p.kind, Kind::Settings) {
-            if p.focus.is_none() { return; }
-            if let Some(action) = command { self.edit(action); }
+        if matches!(p.kind, Kind::Settings | Kind::LaunchSettings(_)) {
+            let launch = matches!(p.kind, Kind::LaunchSettings(_));
+            if !launch && p.focus.is_none() { return; }
+            let edit = if launch { Self::edit_launch } else { Self::edit };
+            if let Some(action) = command { edit(self, action); }
             else if c == 22 {
                 let multiline = p.focus.as_deref() == Some(crate::feedback::FOCUS);
                 let mut t = if multiline { tasks::clip_all() } else { tasks::clip_text() };
                 t.retain(|c| multiline && c == '\n' || !c.is_control());
-                self.edit(Edit::Insert(&t));
-            } else if !ch.is_control() { self.edit(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
+                edit(self, Edit::Insert(&t));
+            } else if !ch.is_control() { edit(self, Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
             return;
         }
         if matches!(p.kind, Kind::Wifi) {
@@ -3433,6 +3447,7 @@ impl App {
             }
             Act::AppsJump(y) => return self.pop_roll(*y),
             Act::InputFocus => { self.draw_pop(); return self.apps_focus(); }
+            Act::LaunchField(_) | Act::LaunchReset | Act::LaunchSave | Act::LaunchCancel => return self.launch_action(&a),
             Act::AppsFocus => {
                 let cancel_inline = self.pop.as_ref().is_some_and(|p| crate::launcher::naming(p) && !self.search_is_naming(p));
                 if let Some(p) = &mut self.pop {
@@ -3578,7 +3593,7 @@ impl App {
             Act::SwitchClose(i) => { self.switcher_close_at(*i); return; }
             _ => {}
         }
-        let switch = matches!(&a, Act::Launch(t, _) if !t.starts_with(':')) || matches!(a, Act::App(_) | Act::Activate(_) | Act::NoteOpen(..));
+        let switch = matches!(&a, Act::Launch(t, _) if !t.starts_with(':')) || matches!(a, Act::LaunchPin(..) | Act::App(_) | Act::Activate(_) | Act::NoteOpen(..));
         // 内置命令（截图、锁屏等）也要先从铺满屏幕的游戏手里接过焦点
         if switch || matches!(a, Act::Launch(..)) { self.step_out(); }
         // 设置是独立窗口，执行其他操作时不关闭；马上要切到或启动目标应用时不把焦点还回旧窗口，保留前台放行权
@@ -3586,6 +3601,8 @@ impl App {
         match a {
             Act::Launch(t, x) if t.starts_with(':') => self.command(&t, &x),
             Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
+            Act::LaunchPin(t, args, cwd) => { self.leave = self.sub.is_some(); tasks::launch_pin(&t, &args, &cwd); }
+            Act::EditLaunch(pin) => self.open(Kind::LaunchSettings(Box::new(launch::Draft::new(*pin))), At::Center),
             Act::App(t) => { self.leave = self.sub.is_some(); self.used.record(&t); tasks::launch(&t, "") }
             Act::NoteDel(i) => notify::send(notify::Cmd::Remove(i)),
             Act::NoteDelMany(v) => notify::send(notify::Cmd::RemoveMany(v)),

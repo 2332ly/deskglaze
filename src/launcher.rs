@@ -969,7 +969,7 @@ impl App {
 
     /// 让键盘输入落到搜索框，输入法候选窗口跟着光标
     pub fn apps_focus(&self) {
-        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps | Kind::Panel(_))) else { return };
+        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps | Kind::Panel(_) | Kind::LaunchSettings(_))) else { return };
         use windows::Win32::UI::Input::Ime::*;
         let (x, y) = self.caret.get();
         let pt = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };
@@ -1967,7 +1967,7 @@ impl App {
                 let cw = iw / 6.0;
                 for (i, it) in pins.iter().enumerate() {
                     let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
-                    let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                    let act = if it.args.is_empty() && it.cwd.is_empty() { Act::App(it.target.clone()) } else { it.launch_act() };
                     let nav_idx = geo.nav.len();
                     if !g.dry.get() {
                         let yt = r.y + p.scroll - top;

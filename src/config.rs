@@ -7,6 +7,8 @@ pub struct Pin {
     pub name: String,
     pub target: String,
     pub args: String,
+    /// 工作目录，空时沿用快捷方式或程序的默认目录
+    pub cwd: String,
     /// 自定义图标文件（png / jpg / ico / exe），空则用应用自带图标
     pub icon: String,
     /// Dock 上的分组编号，相同的叠成一个；空的单独显示
@@ -410,7 +412,7 @@ impl Config {
         let mut moved = false;
         for p in &mut self.pins { let t = steady(&p.target).into_owned(); if t != p.target { (p.target, moved) = (t, true); } }
         // 更新后重新固定过的，换完就成了两份
-        if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args) { v.push(p); } } self.pins = v; }
+        if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args && q.cwd == p.cwd) { v.push(p); } } self.pins = v; }
         for i in &mut self.icons { let k = steady(&i.0).into_owned(); if k != i.0 { i.0 = if i.0 == i.0.to_lowercase() { k.to_lowercase() } else { k }; } }
     }
     fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
@@ -490,9 +492,14 @@ impl Config {
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
-                    let mut p = v.splitn(5, '|').map(|s| s.to_string());
+                    // 前五段沿用旧格式。参数本身含 | 时放到最后一段，不再切分。
+                    let mut p = v.splitn(7, '|').map(|s| s.to_string());
                     if let (Some(name), Some(target)) = (p.next(), p.next()) {
-                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default(), group: p.next().unwrap_or_default().trim().into() });
+                        let args = p.next().unwrap_or_default();
+                        let icon = p.next().unwrap_or_default();
+                        let group = p.next().unwrap_or_default().trim().into();
+                        let cwd = p.next().unwrap_or_default();
+                        c.pins.push(Pin { name, target, args: p.next().unwrap_or(args), icon, group, cwd });
                     }
                 }
                 _ => {}
@@ -545,8 +552,14 @@ impl Config {
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
-            if !p.args.is_empty() || !p.icon.is_empty() || !p.group.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
-            if !p.group.is_empty() { s += &format!("|{}", f(&p.group)); }
+            let tail = p.args.contains('|');
+            let dir = tail || !p.cwd.is_empty();
+            if dir || !p.args.is_empty() || !p.icon.is_empty() || !p.group.is_empty() {
+                s += &format!("|{}|{}", if tail { String::new() } else { f(&p.args) }, p.icon);
+            }
+            if dir || !p.group.is_empty() { s += &format!("|{}", f(&p.group)); }
+            if dir { s += &format!("|{}", f(&p.cwd)); }
+            if tail { s += &format!("|{}", p.args.replace(['\n', '\r'], " ")); }
             s.push('\n');
         }
         s
