@@ -113,6 +113,8 @@ fn held(old: &[Note], new: Vec<Note>, now: i64) -> Vec<Note> {
 }
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
+/// 同上，只算这一份的：开着几份的，各自的托盘图标只为自己的提醒闪
+pub fn waiting_for(who: &Who) -> bool { LOCAL.lock().unwrap().iter().any(|(n, _)| who.same(&n.aumid, whose(n.id))) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
 pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
     // 判断时可能要向系统查应用路径，不能一直锁着队列：先抄一份出来比
@@ -1467,6 +1469,35 @@ mod tests {
         assert_eq!(pids(), [20, 10]);
         assert!(FROM.lock().unwrap().len() < 80);
         for p in [10, 20] { seen(&who(p)); }
+        ICONS.lock().unwrap().clear();
+    }
+
+    /// 两个微信几乎同时来消息：要合并的是同一个连着闪的两次，不能把另一个的也并掉
+    #[test]
+    fn copies_do_not_swallow_each_other() {
+        use crate::tray::{Icon, Seat, ICONS};
+        let _one = crate::tray::tests::ONE.lock().unwrap();
+        let exe = r"C:\DeskGlazeTest\Twins\Weixin.exe";
+        let who = |pid| Who { exe: exe.into(), pid };
+        *ICONS.lock().unwrap() = [10, 20].map(|pid| Icon { exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default() }).into();
+        let left = || LOCAL.lock().unwrap().iter().filter(|(n, _)| n.aumid == exe).map(|(n, _)| (whose(n.id), n.is_preview(), n.id)).collect::<Vec<_>>();
+        let kinds = || left().iter().map(|x| (x.0, x.1)).collect::<Vec<_>>();
+        for p in [10, 20] { local("微信", &who(p), true); }
+        assert_eq!(kinds(), [(10, false), (20, false)]);
+        let was = left();
+        for p in [10, 20] { local("微信", &who(p), true); }
+        assert_eq!(left(), was);
+        // 读到正文时只换掉它自己的那条，正文碰巧一样也各记各的
+        let text = || Some(("小明".to_string(), "在吗".to_string()));
+        put_local("微信", &who(10), true, text());
+        assert_eq!(kinds(), [(20, false), (10, true)]);
+        put_local("微信", &who(20), true, text());
+        assert_eq!(kinds(), [(10, true), (20, true)]);
+        seen(&who(10));
+        assert_eq!([waiting_for(&who(10)), waiting_for(&who(20)), waiting(exe)], [false, true, true]);
+        // 不管哪一份的，一起清
+        seen(&who(0));
+        assert!(!waiting(exe) && !waiting_for(&who(20)));
         ICONS.lock().unwrap().clear();
     }
 

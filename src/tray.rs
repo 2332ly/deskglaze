@@ -1362,10 +1362,12 @@ impl UnreadBlink {
         self.pending.clear();
         self.seen.retain(|h, _| wins.iter().any(|w| w.hwnd == *h));
         for i in icons.iter().filter(|i| i.rev != 0 && !i.exe.is_empty()) {
-            let matches = |w: &&crate::tasks::Win| !w.key.contains('|') && (w.exe.eq_ignore_ascii_case(&i.exe)
-                || i.aumid.contains('!') && i.aumid.eq_ignore_ascii_case(&w.aumid));
+            // 同一个程序开着几份（如两个微信）：各看各的窗口和提醒，看过这一个，不该因为另一个还闪
+            let who = Who { exe: i.exe.clone(), pid: i.seat.pid };
+            let matches = |w: &&crate::tasks::Win| !w.key.contains('|') && if w.exe.eq_ignore_ascii_case(&i.exe) { who.same(&w.exe, crate::taskbar::pid_of(crate::tasks::hw(w.hwnd))) }
+                else { i.aumid.contains('!') && i.aumid.eq_ignore_ascii_case(&w.aumid) };
             let focused = wins.iter().filter(matches).any(|w| w.hwnd == fg);
-            let mut unread = crate::notify::waiting(&i.exe);
+            let mut unread = crate::notify::waiting_for(&who);
             for w in wins.iter().filter(matches) {
                 let h = w.hwnd;
                 let badge = tasks.get(&h).is_some_and(|t| t.overlay) && crate::dock::overlay_is_badge(&w.exe, &w.aumid);
@@ -2314,6 +2316,37 @@ pub mod tests {
         assert!(state.active());
         state.update(&[], &[], 0, &HashSet::new(), &HashMap::new());
         assert!(!state.active());
+    }
+
+    #[test]
+    fn unread_blink_tells_copies_apart() {
+        let _one = ONE.lock().unwrap();
+        let exe = r"C:\DeskGlazeTest\Blink\Weixin.exe";
+        // 两个微信：一个借本进程的窗口，一个借桌面窗口，正好不在同一个进程
+        let mine = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let hs = [mine, unsafe { GetDesktopWindow() }].map(|h| h.0 as isize);
+        let icons = hs.map(|h| Icon { hwnd: h, uid: 1, rev: 4, exe: exe.into(), seat: Seat { pid: crate::taskbar::pid_of(HWND(h as _)), ..Default::default() }, ..Default::default() });
+        *ICONS.lock().unwrap() = icons.to_vec();
+        let mut state = UnreadBlink::default();
+        let mut on = |titles: [&str; 2], fg: isize, flash: &[isize]| {
+            let wins: Vec<_> = (0..2).map(|k| crate::tasks::Win { hwnd: hs[k], title: titles[k].into(), exe: exe.into(), ..Default::default() }).collect();
+            state.update(&icons, &wins, fg, &flash.iter().copied().collect(), &HashMap::new());
+            hs.map(|h| state.contains(h, 1))
+        };
+        let quiet = ["微信", "微信"];
+        assert_eq!(on(["微信", "(2) 微信"], 0, &[]), [false, true]);
+        assert_eq!(on(quiet, 0, &[hs[0]]), [true, false]);
+        // 正用着第一个，第二个照样闪；看过第一个，它不因为第二个还没看又闪起来
+        let who = |k: usize| Who { exe: exe.into(), pid: icons[k].seat.pid };
+        for k in 0..2 { crate::notify::local("微信", &who(k), true); }
+        assert_eq!(on(quiet, 0, &[]), [true, true]);
+        assert_eq!(on(quiet, hs[0], &[]), [false, true]);
+        crate::notify::seen(&who(0));
+        assert_eq!(on(quiet, 0, &[]), [false, true]);
+        crate::notify::seen(&who(1));
+        assert_eq!(on(quiet, 0, &[]), [false, false]);
+        ICONS.lock().unwrap().clear();
+        unsafe { let _ = DestroyWindow(mine); }
     }
 
     #[test]
