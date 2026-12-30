@@ -1163,47 +1163,572 @@ pub fn drag_paths(v: &[String], copy_only:bool) -> bool {
     }
 }
 /// 返回是否真的放进去了
-pub fn copy_text(s: &str) -> bool {
-    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
+static LAST_SELF_CLIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NEXT_CLIP_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CLIP_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static COPY_IMG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAILED_CLIP_IMG: std::sync::Mutex<Option<std::sync::Arc<[u8]>>> = std::sync::Mutex::new(None);
+static PREVIEW_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READY_PREVIEW: std::sync::Mutex<Option<ReadyPreview>> = std::sync::Mutex::new(None);
+
+pub fn clip_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
+
+pub fn next_clip_order() -> u64 {
+    NEXT_CLIP_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn current_clip_hist_gen() -> u64 {
+    CLIP_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn bump_clip_hist_gen() -> u64 {
+    let g = CLIP_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    clear_shared_clip_image_cache();
+    if let Ok(mut q) = READY_CLIPS.lock() {
+        q.retain(|item| item.want_link && matches!(item.payload, ReadyClipPayload::Text(_)));
+    }
+    g
+}
+
+pub fn is_self_clip_seq(seq: u32) -> bool {
+    seq != 0 && LAST_SELF_CLIP_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
+}
+
+pub fn copy_text(s: &str) -> bool {
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)).is_some() }
+}
+
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
+    put_clip_seq(kind, data).is_some()
+}
+
+unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { let _ = GlobalFree(Some(m)); return false; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
+    let owner = crate::find_ctl();
     // 别的程序可能正占着剪贴板，稍等几次
     let mut n = 0;
-    while OpenClipboard(None).is_err() {
+    while OpenClipboard(owner).is_err() {
         n += 1;
-        if n > 5 { let _ = GlobalFree(Some(m)); return false; }
+        if n > 5 { let _ = GlobalFree(Some(m)); return None; }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    let _ = EmptyClipboard();
+    if EmptyClipboard().is_err() {
+        let _ = GlobalFree(Some(m));
+        let _ = CloseClipboard();
+        return None;
+    }
     // 成功后内存归系统；没交出去的自己释放
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
-    if !ok { let _ = GlobalFree(Some(m)); }
+    let seq = if ok {
+        let s = GetClipboardSequenceNumber();
+        LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+        Some(s)
+    } else {
+        let _ = GlobalFree(Some(m));
+        None
+    };
     let _ = CloseClipboard();
-    ok
+    seq
 }
+
+/// 剪贴板图片历史条目（仅存内存原图 PNG 与小尺寸预乘缩略图）
+#[derive(Clone)]
+pub struct ClipImg {
+    pub hash: u64,
+    pub w: u32,
+    pub h: u32,
+    pub png: std::sync::Arc<[u8]>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_px: std::sync::Arc<[u8]>,
+}
+
+/// 剪贴板后台读取并解码完成的条目载荷
+pub enum ReadyClipPayload {
+    Text(String),
+    Image(ClipImg),
+}
+
+/// 剪贴板后台捕获结果（携带捕获顺序与历史代次，供界面线程保序安全入库）
+pub struct ReadyClip {
+    pub order: u64,
+    pub hist_gen: u64,
+    pub want_hist: bool,
+    pub want_link: bool,
+    pub payload: ReadyClipPayload,
+}
+
+static READY_CLIPS: std::sync::Mutex<std::collections::VecDeque<ReadyClip>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// 后台解码完成的悬停大图预览像素
+pub struct ReadyPreview {
+    pub clip_id: u64,
+    pub img_id: u64,
+    pub ow: u32,
+    pub oh: u32,
+    pub byte_len: usize,
+    pub pw: u32,
+    pub ph: u32,
+    pub px: Vec<u8>,
+}
+
+/// 单边像素安全上限（与 capture_offer 对齐）
+pub const CLIP_IMG_MAX_DIM: u32 = 16384;
+/// 像素总数安全上限：32 MiP = 33,554,432 像素（约 33.55 MP / 128 MiB 32bpp BGRA，覆盖 4K 4096×2160、5K 与 8K 原图回写）
+pub const CLIP_IMG_MAX_PIXELS: u64 = 32 << 20;
+/// 单张内存 PNG 字节上限（与剪贴板历史软预算 24 MiB 对齐）；超限直接跳过不静默降采样
+pub const CLIP_IMG_RAW_PNG_CAP: usize = 24 << 20;
+const CLIP_IMG_RAW_DIB_CAP: usize = (CLIP_IMG_MAX_PIXELS as usize) * 4 + 1024;
+/// 缩略图长边上限（灵动岛剪贴板卡片与 5 秒截图预览共享同一份预乘缩略图，仅缩放预览图）
+const CLIP_THUMB_EDGE: u32 = 256;
+
+fn fnv1a64(w: u32, h: u32, px: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in w.to_le_bytes().iter().chain(&h.to_le_bytes()).chain(px) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 { return (1, 1); }
+    let k = (max_w as f32 / w as f32).min(max_h as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as u32).clamp(1, max_w), ((h as f32 * k).round() as u32).clamp(1, max_h))
+}
+
+/// 校验 PNG 签名与 chunk 边界并返回精确到 IEND 末尾的字节长度（截断 GlobalSize 尾部填充）
+fn png_length(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return None; }
+    let mut offset = 8usize;
+    loop {
+        let chunk = bytes.get(offset..)?;
+        let size = u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?) as usize;
+        offset = offset.checked_add(12)?.checked_add(size)?;
+        if offset > bytes.len() { return None; }
+        if chunk.get(4..8)? == b"IEND" {
+            return (size == 0).then_some(offset);
+        }
+    }
+}
+
+/// 给剪贴板 CF_DIB / CF_DIBV5 字节补上 14 字节 BITMAPFILEHEADER，并标记是否为 32 位 BI_RGB
+fn dib_to_bmp(dib: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if dib.len() < 40 { return None; }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if (bi_size as usize) < 40 || (bi_size as usize) > dib.len() { return None; }
+    let width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let planes = u16::from_le_bytes(dib[12..14].try_into().ok()?);
+    if planes != 1 || width <= 0 || width as u32 > CLIP_IMG_MAX_DIM || height == 0 || height.unsigned_abs() > CLIP_IMG_MAX_DIM {
+        return None;
+    }
+    let pixels = (width as u64).checked_mul(height.unsigned_abs() as u64)?;
+    if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    // BITMAPINFOHEADER + BI_BITFIELDS/BI_ALPHABITFIELDS 掩码与调色板可同时存在，独立累加
+    let mask_bytes = match (bi_size, compression) {
+        (40, 3) => 12u32,
+        (40, 6) => 16u32,
+        _ => 0u32,
+    };
+    let palette_bytes = if bit_count <= 8 {
+        (if clr_used == 0 { 1u32.checked_shl(bit_count as u32)? } else { clr_used }).checked_mul(4)?
+    } else {
+        clr_used.checked_mul(4)?
+    };
+    let off_bits = 14u32
+        .checked_add(bi_size)?
+        .checked_add(mask_bytes)?
+        .checked_add(palette_bytes)?;
+    let file_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
+    if off_bits > file_size { return None; }
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&off_bits.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some((bmp, bit_count == 32 && compression == 0))
+}
+
+/// 将 32bppBGRA 顶向下像素打包为标准自底向上 32 位 CF_DIB
+fn bgra_to_dib(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 { return None; }
+    let stride = (w as usize).checked_mul(4)?;
+    let img_size = stride.checked_mul(h as usize)?;
+    if bgra.len() < img_size { return None; }
+    let mut out = Vec::with_capacity(40 + img_size);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&(u32::try_from(img_size).ok()?).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&[0u8; 16]); // XPels, YPels, ClrUsed, ClrImportant
+    for y in (0..h as usize).rev() {
+        let row = &bgra[y * stride..(y + 1) * stride];
+        out.extend_from_slice(row);
+    }
+    Some(out)
+}
+
+/// 将 32bppBGRA 编码为内存 PNG 字节（保持 1:1 原始分辨率，仅校验安全上限）
+pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+    if (w as u64).checked_mul(h as u64)? > CLIP_IMG_MAX_PIXELS { return None; }
+    if bgra.len() < (w as usize).checked_mul(h as usize)?.checked_mul(4)? { return None; }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(None)?;
+        let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(w, h).ok()?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).ok()?;
+        if fmt != GUID_WICPixelFormat32bppBGRA { return None; }
+        frame.WritePixels(h, w * 4, bgra).ok()?;
+        frame.Commit().ok()?;
+        enc.Commit().ok()?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let len = usize::try_from(stat.cbSize).ok()?;
+        if len == 0 || len > CLIP_IMG_RAW_PNG_CAP { return None; }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = vec![0u8; len];
+        let mut read = 0u32;
+        if stream.Read(out.as_mut_ptr() as _, len as u32, Some(&mut read)).is_err() { return None; }
+        out.truncate(read as usize);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+unsafe fn wic_scale_frame_pbgra(
+    f: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+    w: u32,
+    h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let (tw, th) = fit_dims(w, h, max_w, max_h);
+    let conv = f.CreateFormatConverter().ok()?;
+    if (tw, th) != (w, h) {
+        let scaler = f.CreateBitmapScaler().ok()?;
+        scaler.Initialize(frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    } else {
+        conv.Initialize(frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    }
+    let target_bytes = (tw as usize).checked_mul(th as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(target_bytes).ok()?;
+    px.resize(target_bytes, 0);
+    conv.CopyPixels(std::ptr::null(), tw * 4, &mut px).ok()?;
+    Some((tw, th, px))
+}
+
+/// 解码内存 PNG/BMP 流并生成缩略图（预乘 32bppPBGRA）：
+/// 安全上限内（单边 <= 16384、像素 <= 32 MiP [约 33.55 MP]、单张 PNG <= 24 MiB）完整保留 1:1 原始分辨率用于回写，仅缩放预览缩略图；
+/// 超出安全上限时直接返回 None 跳过，避免静默篡改用户原图尺寸。
+fn decode_clip_img(raw: &[u8], is_png: bool, fix_zero_alpha: bool) -> Option<ClipImg> {
+    use windows::Win32::Graphics::Imaging::*;
+    let clean_raw = if is_png {
+        let len = png_length(raw)?;
+        if len > CLIP_IMG_RAW_PNG_CAP { return None; }
+        &raw[..len]
+    } else {
+        raw
+    };
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(clean_raw))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        if is_png && dec.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng) {
+            return None;
+        }
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        let pixels = (w as u64).checked_mul(h as u64)?;
+        if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+
+        if is_png {
+            // PNG 源无需分配全分辨率 BGRA，直接流式缩放生成缩略图并完整保留原始 PNG 字节
+            let (tw, th, thumb_px) = wic_scale_frame_pbgra(&f, &frame, w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
+            let hash = fnv1a64(w, h, &thumb_px);
+            return Some(ClipImg {
+                hash,
+                w,
+                h,
+                png: clean_raw.to_vec().into(),
+                thumb_w: tw,
+                thumb_h: th,
+                thumb_px: thumb_px.into(),
+            });
+        }
+
+        let target_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(target_bytes).ok()?;
+        bgra.resize(target_bytes, 0);
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        if fix_zero_alpha && bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            for p in bgra.as_chunks_mut::<4>().0 { p[3] = 255; }
+        }
+        let png_bytes = encode_png_from_bgra(w, h, &bgra)?;
+        let (tw, th, thumb_px) = decode_png_fit(&png_bytes, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
+        let hash = fnv1a64(w, h, &thumb_px);
+        Some(ClipImg {
+            hash,
+            w,
+            h,
+            png: png_bytes.into(),
+            thumb_w: tw,
+            thumb_h: th,
+            thumb_px: thumb_px.into(),
+        })
+    }
+}
+
+/// 将内存 PNG 等比缩放解码为预乘 32bppPBGRA，供缩略图与悬停大图预览使用
+pub fn decode_png_fit(png: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    if png.is_empty() || max_w == 0 || max_h == 0 { return None; }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(png))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        if (w as u64).checked_mul(h as u64)? > CLIP_IMG_MAX_PIXELS { return None; }
+        wic_scale_frame_pbgra(&f, &frame, w, h, max_w, max_h)
+    }
+}
+
+/// 将内存 PNG 按 1:1 原始分辨率解码并打包为 32 位 CF_DIB（用于剪贴板回写）
+pub(crate) fn decode_png_to_dib(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let clean_len = png_length(png)?;
+    let png = &png[..clean_len];
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = f.CreateDecoderFromStream(&SHCreateMemStream(Some(png))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        let pixels = (w as u64).checked_mul(h as u64)?;
+        if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+        let raw_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(raw_bytes).ok()?;
+        bgra.resize(raw_bytes, 0);
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        let dib = bgra_to_dib(w, h, &bgra)?;
+        Some((w, h, dib))
+    }
+}
+
+/// 在后台线程中将内存 PNG 1:1 解码为 32 位 CF_DIB 并双格式写回剪贴板，写前校验请求代次
+fn write_image_clip_sync(png: &[u8], my_gen: u64) -> Option<u32> {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return None; }
+    let clean_len = png_length(png)?;
+    let png = &png[..clean_len];
+    let dib = decode_png_to_dib(png).map(|(_, _, b)| b);
+    if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return None; }
+    unsafe {
+        let alloc = |data: &[u8]| -> Option<HGLOBAL> {
+            let m = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
+            let p = GlobalLock(m) as *mut u8;
+            if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(m);
+            Some(m)
+        };
+        let m_png = alloc(png)?;
+        let m_dib = dib.as_deref().and_then(alloc);
+        let owner = crate::find_ctl();
+        let mut n = 0;
+        while OpenClipboard(owner).is_err() {
+            n += 1;
+            if n > 5 || COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                let _ = GlobalFree(Some(m_png));
+                if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen || EmptyClipboard().is_err() {
+            let _ = GlobalFree(Some(m_png));
+            if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+            let _ = CloseClipboard();
+            return None;
+        }
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        let ok_png = png_fmt != 0 && SetClipboardData(png_fmt, Some(HANDLE(m_png.0))).is_ok();
+        if !ok_png { let _ = GlobalFree(Some(m_png)); }
+        let ok_dib = if let Some(m) = m_dib {
+            let ok = SetClipboardData(8, Some(HANDLE(m.0))).is_ok();
+            if !ok { let _ = GlobalFree(Some(m)); }
+            ok
+        } else { false };
+        let seq = if ok_png || ok_dib {
+            let s = GetClipboardSequenceNumber();
+            LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+            Some(s)
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        seq
+    }
+}
+
+pub fn take_failed_clip_img() -> Option<std::sync::Arc<[u8]>> {
+    FAILED_CLIP_IMG.lock().unwrap().take()
+}
+
+/// 异步在后台线程 1:1 解码图片、构造 DIB 并写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
+pub fn copy_image_async(png: std::sync::Arc<[u8]>, ctl: HWND) {
+    let my_gen = COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().name("clip-copy".into()).stack_size(256 * 1024).spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let written = write_image_clip_sync(&png, my_gen);
+        if com.is_ok() { CoUninitialize(); }
+        if COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+        if written.is_some() {
+            if ui != 0 {
+                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0));
+            }
+        } else {
+            *FAILED_CLIP_IMG.lock().unwrap() = Some(png);
+            if ui != 0 {
+                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPY_FAIL), LPARAM(0));
+            }
+        }
+    });
+}
+
+pub fn cancel_preview_decode() {
+    PREVIEW_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *READY_PREVIEW.lock().unwrap() = None;
+}
+
+pub fn take_ready_preview() -> Option<ReadyPreview> {
+    READY_PREVIEW.lock().unwrap().take()
+}
+
+/// 在后台线程执行悬停大图预览 PNG 解码与等比缩放，完成后通知界面线程上传位图
+#[allow(clippy::too_many_arguments)]
+pub fn request_preview_decode(
+    clip_id: u64,
+    img_id: u64,
+    ow: u32,
+    oh: u32,
+    png: std::sync::Arc<[u8]>,
+    max_w: u32,
+    max_h: u32,
+    ctl: HWND,
+) {
+    let my_gen = PREVIEW_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().name("clip-prev".into()).stack_size(256 * 1024).spawn(move || unsafe {
+        if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let decoded = decode_png_fit(&png, max_w, max_h);
+        if com.is_ok() { CoUninitialize(); }
+        if let Some((pw, ph, px)) = decoded {
+            if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                *READY_PREVIEW.lock().unwrap() = Some(ReadyPreview {
+                    clip_id,
+                    img_id,
+                    ow,
+                    oh,
+                    byte_len: png.len(),
+                    pw,
+                    ph,
+                    px,
+                });
+                if ui != 0 {
+                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_PREVIEW), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
 /// Clipboard must already be open on the calling thread.
 pub(crate) unsafe fn clip_barred() -> bool {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     let id = |s: PCWSTR| RegisterClipboardFormatW(s);
-    [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")].into_iter().any(|s| IsClipboardFormatAvailable(id(s)).is_ok())
-        || GetClipboardData(id(w!("CanIncludeInClipboardHistory"))).ok().is_some_and(|h| {
-            let g = HGLOBAL(h.0);
-            if GlobalSize(g) < 4 { return true; }
-            let p = GlobalLock(g) as *const u32;
-            if p.is_null() { return true; }
-            let no = *p == 0;
-            let _ = GlobalUnlock(g);
-            no
+    [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")]
+        .into_iter()
+        .any(|s| {
+            let f = id(s);
+            f != 0 && IsClipboardFormatAvailable(f).is_ok()
         })
+        || {
+            let f = id(w!("CanIncludeInClipboardHistory"));
+            f != 0 && GetClipboardData(f).ok().is_some_and(|h| {
+                let g = HGLOBAL(h.0);
+                if GlobalSize(g) < 4 { return true; }
+                let p = GlobalLock(g) as *const u32;
+                if p.is_null() { return true; }
+                let no = *p == 0;
+                let _ = GlobalUnlock(g);
+                no
+            })
+        }
 }
+
+unsafe fn read_clip_bytes(fmt: u32, cap: usize) -> Option<Vec<u8>> {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    if fmt == 0 { return None; }
+    let h = GetClipboardData(fmt).ok()?;
+    let g = HGLOBAL(h.0);
+    let sz = GlobalSize(g);
+    if sz == 0 || sz > cap { return None; }
+    let p = GlobalLock(g) as *const u8;
+    if p.is_null() { return None; }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(sz).is_err() {
+        let _ = GlobalUnlock(g);
+        return None;
+    }
+    out.extend_from_slice(std::slice::from_raw_parts(p, sz));
+    let _ = GlobalUnlock(g);
+    Some(out)
+}
+
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
+#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub fn clip_note() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
@@ -1225,6 +1750,341 @@ pub fn clip_note() -> Option<String> {
         let _ = CloseClipboard();
         t.filter(|s| !s.trim().is_empty())
     }
+}
+
+enum RawImgCand {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+enum SeqImgState {
+    InFlight,
+    Ready(Option<ClipImg>, std::time::Instant),
+}
+
+type SeqImgCache = (std::sync::Mutex<Option<(u32, SeqImgState)>>, std::sync::Condvar);
+static SEQ_IMG_CACHE: std::sync::LazyLock<SeqImgCache> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()));
+
+/// 清空单槽按序号图片共享缓存（清空历史、关闭功能或空闲回收时释放引用）
+pub fn clear_shared_clip_image_cache() {
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    *guard = None;
+    cv.notify_all();
+}
+
+/// 淘汰超过指定存活期的单槽图片共享缓存，避免仅开 5 秒截图预览时在静态缓存长期留存图片
+pub fn evict_expired_shared_clip_image(max_age: std::time::Duration) {
+    let (lock, _) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    if matches!(&*guard, Some((_, SeqImgState::Ready(_, at))) if at.elapsed() >= max_age) {
+        *guard = None;
+    }
+}
+
+fn mark_clip_seq_barred(seq: u32) {
+    if seq == 0 { return; }
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    if !matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == seq) {
+        *guard = Some((seq, SeqImgState::Ready(None, std::time::Instant::now())));
+        cv.notify_all();
+    }
+}
+
+/// 按剪贴板序号去重合并并发/重复图片读取与解码：同一序号仅执行一次 loader，其余调用方等待或直接复用 Arc 句柄
+pub(crate) fn shared_image_for_seq_with(seq: u32, loader: impl FnOnce() -> Option<ClipImg>) -> Option<ClipImg> {
+    if seq == 0 { return None; }
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    {
+        let mut guard = lock.lock().unwrap();
+        loop {
+            match &*guard {
+                Some((s, SeqImgState::InFlight)) if *s == seq => {
+                    guard = cv.wait(guard).unwrap();
+                }
+                Some((s, SeqImgState::Ready(img, _))) if *s == seq => {
+                    return img.clone();
+                }
+                _ => {
+                    *guard = Some((seq, SeqImgState::InFlight));
+                    break;
+                }
+            }
+        }
+    }
+    struct InFlightGuard {
+        seq: u32,
+        done: bool,
+    }
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*SEQ_IMG_CACHE;
+                let mut guard = lock.lock().unwrap();
+                if matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == self.seq) {
+                    *guard = Some((self.seq, SeqImgState::Ready(None, std::time::Instant::now())));
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+    let mut guard_drop = InFlightGuard { seq, done: false };
+    let result = loader();
+    {
+        let mut guard = lock.lock().unwrap();
+        if matches!(&*guard, Some((s, SeqImgState::InFlight)) if *s == seq) {
+            *guard = Some((seq, SeqImgState::Ready(result.clone(), std::time::Instant::now())));
+        }
+        guard_drop.done = true;
+        cv.notify_all();
+    }
+    result
+}
+
+fn read_and_decode_clip_image_seq(seq: u32) -> Option<ClipImg> {
+    use windows::Win32::System::DataExchange::*;
+    if seq == 0 || is_self_clip_seq(seq) || clip_seq() != seq { return None; }
+    let cands = unsafe {
+        let mut n = 0;
+        let mut opened = false;
+        while n < 12 {
+            if OpenClipboard(None).is_ok() { opened = true; break; }
+            if clip_seq() != seq { break; }
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened { return None; }
+        let cur_seq = GetClipboardSequenceNumber();
+        let v = if cur_seq != seq || is_self_clip_seq(cur_seq) || clip_barred() {
+            Vec::new()
+        } else {
+            let [png_fmt, mime_fmt, dibv5_fmt, dib_fmt] = clip_image_formats();
+            let mut v = Vec::with_capacity(4);
+            let mut has_valid_png = false;
+            for fmt in [png_fmt, mime_fmt] {
+                if fmt == 0 || (fmt == mime_fmt && mime_fmt == png_fmt) { continue; }
+                if IsClipboardFormatAvailable(fmt).is_ok() {
+                    if let Some(mut b) = read_clip_bytes(fmt, CLIP_IMG_RAW_PNG_CAP) {
+                        if let Some(len) = png_length(&b) {
+                            b.truncate(len);
+                            v.push(RawImgCand::Png(b));
+                            has_valid_png = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // 仅在剪贴板无有效 PNG 时才拷贝可能数十 MiB 的 DIB 回退，缩短持锁与内存峰值
+            if !has_valid_png {
+                if IsClipboardFormatAvailable(dibv5_fmt).is_ok() {
+                    if let Some(b) = read_clip_bytes(dibv5_fmt, CLIP_IMG_RAW_DIB_CAP) {
+                        v.push(RawImgCand::Dib(b));
+                    }
+                }
+                if IsClipboardFormatAvailable(dib_fmt).is_ok() || IsClipboardFormatAvailable(2).is_ok() {
+                    if let Some(b) = read_clip_bytes(dib_fmt, CLIP_IMG_RAW_DIB_CAP) {
+                        v.push(RawImgCand::Dib(b));
+                    }
+                }
+            }
+            v
+        };
+        let _ = CloseClipboard();
+        v
+    };
+    if cands.is_empty() { return None; }
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let decoded = cands.into_iter().find_map(|c| match c {
+            RawImgCand::Png(b) => decode_clip_img(&b, true, false),
+            RawImgCand::Dib(b) => {
+                let (bmp, fix_alpha) = dib_to_bmp(&b)?;
+                decode_clip_img(&bmp, false, fix_alpha)
+            }
+        });
+        if com.is_ok() { CoUninitialize(); }
+        decoded
+    }
+}
+
+/// 按剪贴板序号共享读取并解码剪贴板图片（供剪贴板历史与 5 秒截图预览复用，同一序号只读一次、只解码一次）
+pub fn shared_clip_image_for_seq(seq: u32) -> Option<ClipImg> {
+    if seq == 0 || is_self_clip_seq(seq) || clip_seq() != seq { return None; }
+    shared_image_for_seq_with(seq, || read_and_decode_clip_image_seq(seq))
+}
+
+struct ClipReadReq {
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    want_hist: bool,
+    want_link: bool,
+    ui: isize,
+}
+
+struct ImgDecodeJob {
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    ui: isize,
+}
+
+fn clip_image_formats() -> [u32; 4] {
+    static FMTS: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+    *FMTS.get_or_init(|| unsafe {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        [
+            RegisterClipboardFormatW(w!("PNG")),
+            RegisterClipboardFormatW(w!("image/png")),
+            17, // CF_DIBV5
+            8,  // CF_DIB
+        ]
+    })
+}
+
+fn has_clip_image_format() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let avail = |f: u32| f != 0 && unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+    clip_image_formats().into_iter().any(avail) || avail(2)
+}
+
+/// 非阻塞检查剪贴板是否包含文本或图片格式（不打开剪贴板、不触发源应用延迟呈现）
+pub fn has_any_clip_format(want_image: bool) -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    if unsafe { IsClipboardFormatAvailable(13) }.is_ok() { return true; }
+    want_image && has_clip_image_format()
+}
+
+/// 取出后台读取/解码完成的全部剪贴板条目
+pub fn drain_ready_clips() -> Vec<ReadyClip> {
+    READY_CLIPS.lock().unwrap().drain(..).collect()
+}
+
+fn img_decode_queue() -> &'static std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)> {
+    static QUEUE: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let pair = std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::<ImgDecodeJob>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let bg = std::sync::Arc::clone(&pair);
+        let _ = std::thread::Builder::new().name("clip-decode".into()).stack_size(256 * 1024).spawn(move || {
+            loop {
+                let job = {
+                    let (lock, cv) = &*bg;
+                    let mut q = lock.lock().unwrap();
+                    while q.is_empty() {
+                        q = cv.wait(q).unwrap();
+                    }
+                    q.pop_front().unwrap()
+                };
+                if job.hist_gen != current_clip_hist_gen() { continue; }
+                let Some(img) = shared_clip_image_for_seq(job.seq) else { continue };
+                if job.hist_gen == current_clip_hist_gen() {
+                    READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                        order: job.order,
+                        hist_gen: job.hist_gen,
+                        want_hist: true,
+                        want_link: false,
+                        payload: ReadyClipPayload::Image(img),
+                    });
+                    if job.ui != 0 {
+                        unsafe { let _ = PostMessageW(Some(hw(job.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                    }
+                }
+            }
+        });
+        pair
+    })
+}
+
+fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<ClipReadReq>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ClipReadReq>();
+        let _ = std::thread::Builder::new().name("clip-read".into()).stack_size(256 * 1024).spawn(move || {
+            use windows::Win32::System::{DataExchange::*, Memory::*};
+            while let Ok(req) = rx.recv() {
+                if is_self_clip_seq(req.seq) || clip_seq() != req.seq { continue; }
+                if !req.want_link && req.hist_gen != current_clip_hist_gen() { continue; }
+                let mut barred = false;
+                let text = if unsafe { IsClipboardFormatAvailable(13) }.is_ok() {
+                    unsafe {
+                        let mut n = 0;
+                        let mut opened = false;
+                        while n < 8 {
+                            if OpenClipboard(None).is_ok() { opened = true; break; }
+                            if clip_seq() != req.seq { break; }
+                            n += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        if !opened { continue; }
+                        let cur_seq = GetClipboardSequenceNumber();
+                        let res = if cur_seq != req.seq || is_self_clip_seq(cur_seq) {
+                            None
+                        } else if clip_barred() {
+                            barred = true;
+                            None
+                        } else {
+                            GetClipboardData(13).ok().and_then(|h| {
+                                let g = HGLOBAL(h.0);
+                                let p = GlobalLock(g) as *const u16;
+                                if p.is_null() { return None; }
+                                let v = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
+                                let len = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+                                let s = (len <= 65536).then(|| String::from_utf16_lossy(&v[..len]));
+                                let _ = GlobalUnlock(g);
+                                s
+                            }).filter(|s| !s.trim().is_empty())
+                        };
+                        let _ = CloseClipboard();
+                        res
+                    }
+                } else {
+                    None
+                };
+                if barred {
+                    mark_clip_seq_barred(req.seq);
+                    continue;
+                }
+                if let Some(s) = text {
+                    READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                        order: req.order,
+                        hist_gen: req.hist_gen,
+                        want_hist: req.want_hist,
+                        want_link: req.want_link,
+                        payload: ReadyClipPayload::Text(s),
+                    });
+                    if req.ui != 0 {
+                        unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                    }
+                } else if req.want_hist && req.hist_gen == current_clip_hist_gen() && has_clip_image_format() {
+                    let (lock, cv) = &**img_decode_queue();
+                    let mut q = lock.lock().unwrap();
+                    // 有界队列最多保留 2 个待解码序号，防连拍堆积且不因后续文字复制取消已在解码的图片
+                    while q.len() >= 2 { q.pop_front(); }
+                    q.push_back(ImgDecodeJob { seq: req.seq, order: req.order, hist_gen: req.hist_gen, ui: req.ui });
+                    cv.notify_one();
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// 将剪贴板文本/图片读取提交给后台线程，UI 线程绝不调用 OpenClipboard/GetClipboardData
+pub fn enqueue_clip_capture(seq: u32, order: u64, hist_gen: u64, want_hist: bool, want_link: bool, ctl: HWND) {
+    let _ = clip_reader_tx().send(ClipReadReq {
+        seq,
+        order,
+        hist_gen,
+        want_hist,
+        want_link,
+        ui: ctl.0 as isize,
+    });
 }
 
 /// 剪贴板里的文字（第一行）
@@ -2548,5 +3408,158 @@ mod prog_tests {
         let exe_s = exe.to_string_lossy().into_owned();
         assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
         assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
+    }
+
+    #[test]
+    fn clip_image_png_and_zero_alpha_dib_roundtrip() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let mut bgra = vec![0u8; 32 * 16 * 4];
+        for px in bgra.as_chunks_mut::<4>().0 { px.copy_from_slice(&[0xFF, 0x84, 0x0A, 0xFF]); }
+        let png = encode_png_from_bgra(32, 16, &bgra).expect("png encode");
+        let img1 = decode_clip_img(&png, true, false).expect("png decode");
+        assert_eq!((img1.w, img1.h), (32, 16));
+        assert_eq!((img1.thumb_w, img1.thumb_h), (32, 16));
+        // 模拟 GDI BitBlt 32 位 BI_RGB 全零 Alpha 剪贴板 DIB，修复后应恢复为不透明并与原图一致
+        let mut zero_alpha = bgra.clone();
+        for px in zero_alpha.as_chunks_mut::<4>().0 { px[3] = 0; }
+        let dib = bgra_to_dib(32, 16, &zero_alpha).expect("dib build");
+        let (bmp, fix_alpha) = dib_to_bmp(&dib).expect("dib to bmp");
+        assert!(fix_alpha);
+        let img2 = decode_clip_img(&bmp, false, fix_alpha).expect("dib decode");
+        assert_eq!((img2.w, img2.h), (32, 16));
+        assert_eq!(img2.hash, img1.hash);
+        assert!(img2.thumb_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        // 等比缩放拟合预览尺寸
+        let (fw, fh, fpx) = decode_png_fit(&img1.png, 16, 16).expect("fit decode");
+        assert_eq!((fw, fh), (16, 8));
+        assert_eq!(fpx.len(), (fw * fh * 4) as usize);
+        // GlobalSize 尾部零填充在 PNG IEND 后应被精确截断
+        let mut padded = png.clone();
+        padded.extend_from_slice(&[0u8; 64]);
+        assert_eq!(png_length(&padded), Some(png.len()));
+        let img3 = decode_clip_img(&padded, true, false).expect("padded png decode");
+        assert_eq!(img3.png.len(), png.len());
+        // BITMAPINFOHEADER + BI_BITFIELDS (12B 掩码) + 16 色调色板 (64B) 偏移应独立累加到 14+40+12+64=130
+        let mut bf = vec![0u8; 40 + 12 + 64 + 16];
+        bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bf[4..8].copy_from_slice(&2i32.to_le_bytes());
+        bf[8..12].copy_from_slice(&2i32.to_le_bytes());
+        bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bf[16..20].copy_from_slice(&3u32.to_le_bytes());
+        bf[32..36].copy_from_slice(&16u32.to_le_bytes());
+        let (bmp_bf, fix_bf) = dib_to_bmp(&bf).expect("bitfields+palette dib");
+        assert!(!fix_bf);
+        assert_eq!(u32::from_le_bytes(bmp_bf[10..14].try_into().unwrap()), 130);
+    }
+
+    #[test]
+    fn shared_seq_decoder_deduplicates_concurrent_and_repeat_reads() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Barrier};
+        clear_shared_clip_image_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let seq = 0x51A0_0001u32;
+        let mk = |tag: u8| ClipImg {
+            hash: tag as u64,
+            w: 64,
+            h: 32,
+            png: vec![tag; 16].into(),
+            thumb_w: 64,
+            thumb_h: 32,
+            thumb_px: vec![tag; 64 * 32 * 4].into(),
+        };
+        let c1 = Arc::clone(&calls);
+        let b1 = Arc::clone(&started);
+        let t1 = std::thread::spawn(move || {
+            shared_image_for_seq_with(seq, || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                b1.wait();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Some(mk(7))
+            })
+        });
+        started.wait();
+        let r2 = shared_image_for_seq_with(seq, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(mk(9))
+        }).expect("concurrent hit");
+        let r1 = t1.join().unwrap().expect("leader result");
+        let r3 = shared_image_for_seq_with(seq, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(mk(11))
+        }).expect("repeat cache hit");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&r1.png, &r2.png) && Arc::ptr_eq(&r1.png, &r3.png));
+        assert!(Arc::ptr_eq(&r1.thumb_px, &r2.thumb_px));
+        // 新序号应替换单槽并重新读取一次
+        let r4 = shared_image_for_seq_with(seq + 1, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(mk(22))
+        }).expect("next seq");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r4.hash, 22);
+        clear_shared_clip_image_cache();
+        // 清空缓存后同一序号会重新读取
+        let _ = shared_image_for_seq_with(seq + 1, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(mk(33))
+        }).expect("after clear");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        clear_shared_clip_image_cache();
+    }
+
+    #[test]
+    fn large_4k_image_capture_and_copy_back_preserve_exact_dimensions() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let (w, h) = (4096u32, 2160u32);
+        // 1) 4096x2160 32bpp DIB（原始像素 33.75 MiB > 旧 32 MiB 误判阈值）：捕获与回写均保持 1:1 原图尺寸
+        let mut grad = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            let row = &mut grad[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            let v = (y & 0xFF) as u8;
+            for p in row.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&[v, 0x40, 0xA0, 0xFF]);
+            }
+        }
+        let dib = bgra_to_dib(w, h, &grad).expect("4k dib");
+        let (bmp, fix_alpha) = dib_to_bmp(&dib).expect("4k dib_to_bmp");
+        let from_dib = decode_clip_img(&bmp, false, fix_alpha).expect("4k dib decode");
+        assert_eq!((from_dib.w, from_dib.h), (w, h));
+        assert_eq!((from_dib.thumb_w, from_dib.thumb_h), (256, 135));
+        let (dw, dh, out_dib) = decode_png_to_dib(&from_dib.png).expect("4k dib copy-back");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(i32::from_le_bytes(out_dib[4..8].try_into().unwrap()), w as i32);
+        assert_eq!(i32::from_le_bytes(out_dib[8..12].try_into().unwrap()), h as i32);
+        assert_eq!(out_dib.len(), 40 + (w as usize) * (h as usize) * 4);
+        drop(grad);
+        drop(dib);
+        drop(bmp);
+        drop(out_dib);
+
+        // 2) 4096x2160 且体积 > 8 MiB（旧 8 MiB 软降采样阈值）的 PNG：完整保留原 PNG 字节与 4096x2160 回写尺寸
+        let mut noisy = vec![0xFFu8; (w as usize) * (h as usize) * 4];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        // 填充约 12 MiB 不可压缩像素行，使 PNG 体积落在 10~15 MiB（> 8 MiB 且 <= 24 MiB）
+        for chunk in noisy[..((w as usize) * 800 * 4)].as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut b = state.to_le_bytes();
+            b[3] = 0xFF;
+            b[7] = 0xFF;
+            chunk.copy_from_slice(&b);
+        }
+        let big_png = encode_png_from_bgra(w, h, &noisy).expect("4k >8MiB png encode");
+        drop(noisy);
+        assert!(big_png.len() > (8 << 20), "expected > 8 MiB png, got {}", big_png.len());
+        let from_png = decode_clip_img(&big_png, true, false).expect("4k >8MiB png decode");
+        assert_eq!((from_png.w, from_png.h), (w, h));
+        assert_eq!((from_png.thumb_w, from_png.thumb_h), (256, 135));
+        assert_eq!(from_png.png.as_ref(), big_png.as_slice());
+        let (pw, ph, out_dib2) = decode_png_to_dib(&from_png.png).expect("4k >8MiB copy-back");
+        assert_eq!((pw, ph), (w, h));
+        assert_eq!(i32::from_le_bytes(out_dib2[4..8].try_into().unwrap()), w as i32);
+        assert_eq!(i32::from_le_bytes(out_dib2[8..12].try_into().unwrap()), h as i32);
     }
 }

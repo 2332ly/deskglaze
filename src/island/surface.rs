@@ -8,6 +8,41 @@ fn short(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
+/// 为 46px 高双行文本卡片准备 1–2 行紧凑展示文案
+fn clip_two_lines(s: &str) -> Vec<String> {
+    let explicit: Vec<String> = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .map(|l| l.chars().take(80).collect())
+        .collect();
+    if explicit.len() >= 2 {
+        return explicit;
+    }
+    let one = explicit.into_iter().next().unwrap_or_default();
+    if one.is_empty() {
+        return vec![];
+    }
+    let weight = |c: char| if c as u32 > 0xFF { 1.8f32 } else { 1.0f32 };
+    let total: f32 = one.chars().map(weight).sum();
+    if total <= 22.0 {
+        return vec![one];
+    }
+    let mut acc = 0.0f32;
+    let mut split = one.len();
+    for (idx, ch) in one.char_indices() {
+        acc += weight(ch);
+        if acc >= 21.0 {
+            split = idx + ch.len_utf8();
+            break;
+        }
+    }
+    let first = one[..split].trim_end().to_string();
+    let second = one[split..].trim_start().chars().take(80).collect::<String>();
+    if second.is_empty() { vec![first] } else { vec![first, second] }
+}
+
 impl App {
     pub(super) fn provider_surface(&self, a: A, open: bool) -> Option<Value> {
         let p = self.plugins.isle()?;
@@ -83,9 +118,25 @@ impl App {
             A::Clips if p.may("clipboard")=>{
                 let (range,at,total)=smart::leaf(s.clips.len(),CLIP_PAGE,s.leaf);
                 let smart=self.cfg.val(plugin::ISLE_PREFS,plugin::ISLE_SMART)!=Some("0");
-                let items=range.filter_map(|k|s.clips.get(k).map(|c|json!({
-                    "index":k,"text":short(&c.text),"pinned":c.pin,"transform":smart && c.kind!=Kind::Text
-                }))).collect::<Vec<_>>();
+                let items=range.filter_map(|k|s.clips.get(k).map(|c|{
+                    if let Some(img) = &c.image {
+                        let dim = format!("{} × {}", img.w, img.h);
+                        let label = t!("island.image");
+                        json!({
+                            "index":k,"image":true,"w":img.w,"h":img.h,
+                            "label":label,"dim":dim,
+                            "text":format!("{label} · {dim}"),
+                            "pinned":c.pin,"transform":false
+                        })
+                    } else {
+                        let color = match c.kind { Kind::Color(rgb) => Some(format!("#{rgb:06X}")), _ => None };
+                        json!({
+                            "index":k,"image":false,"text":short(&c.text),
+                            "lines":clip_two_lines(&c.text),"color":color,
+                            "pinned":c.pin,"transform":smart && c.kind!=Kind::Text
+                        })
+                    }
+                })).collect::<Vec<_>>();
                 json!({"items":items,"at":at,"total":total})
             }
             A::Shelf if p.may("files")=>{

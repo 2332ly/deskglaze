@@ -11,31 +11,37 @@ use std::{
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+#[cfg(any(test, feature = "shot"))]
+use windows::Win32::Graphics::Imaging::*;
+#[cfg(any(test, feature = "shot"))]
+use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::{
     Foundation::*,
-    Graphics::Imaging::*,
     System::{
-        Com::{StructuredStorage::*, *},
+        Com::*,
         DataExchange::*,
-        Memory::*,
         Ole::{CF_BITMAP, CF_DIB, CF_DIBV5},
     },
     UI::{Shell::*, WindowsAndMessaging::GetCursorPos},
 };
 
 pub const TIMER: usize = 110;
+#[cfg(any(test, feature = "shot"))]
 const LIMIT: usize = 64 * 1024 * 1024;
 pub fn picture(f: &Flash) -> bool {
     matches!(f, Flash::Msg(_, _, _, _, Some(Act::Isle(Do::Shot))))
 }
 
+#[cfg(any(test, feature = "shot"))]
 struct Bitmap {
     w: u32,
     h: u32,
     px: Vec<u8>,
 }
+#[cfg(any(test, feature = "shot"))]
 impl Bitmap {
     // Uncompressed, little-endian CF_DIB. Rows are padded to a DWORD.
+    #[cfg(test)]
     fn decode(mut bytes: Vec<u8>) -> Option<Self> {
         let get = |i: usize| Some(i32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
         let (hdr, w, h) = (get(0)?, get(4)?, get(8)?);
@@ -109,6 +115,7 @@ impl Bitmap {
             px: bytes,
         })
     }
+    #[cfg(test)]
     fn thumb(&self) -> Self {
         let k = self.w.max(self.h).div_ceil(256);
         let (w, h) = (self.w.div_ceil(k), self.h.div_ceil(k));
@@ -120,17 +127,6 @@ impl Bitmap {
             }
         }
         Self { w, h, px }
-    }
-    fn draw(&self, g: &Gfx, r: R) {
-        let k = (r.w / self.w as f32).min(r.h / self.h as f32);
-        let (w, h) = (self.w as f32 * k, self.h as f32 * k);
-        if let Some(img) = g.bitmap_wh(self.w, self.h, &self.px) {
-            g.image_round(
-                &img,
-                R::new(r.x + (r.w - w) / 2., r.y + (r.h - h) / 2., w, h),
-                4.,
-            );
-        }
     }
     unsafe fn png(&self) -> windows::core::Result<Vec<u8>> {
         let f: IWICImagingFactory =
@@ -169,9 +165,33 @@ impl Bitmap {
     }
 }
 struct Picture {
-    thumb: Bitmap,
-    png: Vec<u8>,
+    thumb_w: u32,
+    thumb_h: u32,
+    thumb_px: std::sync::Arc<[u8]>,
+    png: std::sync::Arc<[u8]>,
     label: String,
+}
+impl Picture {
+    fn from_clip_img(img: tasks::ClipImg) -> Self {
+        Self {
+            thumb_w: img.thumb_w,
+            thumb_h: img.thumb_h,
+            thumb_px: img.thumb_px,
+            png: img.png,
+            label: format!("{} × {}", img.w, img.h),
+        }
+    }
+    fn draw_thumb(&self, g: &Gfx, r: R) {
+        let k = (r.w / self.thumb_w as f32).min(r.h / self.thumb_h as f32);
+        let (w, h) = (self.thumb_w as f32 * k, self.thumb_h as f32 * k);
+        if let Some(img) = g.bitmap_wh(self.thumb_w, self.thumb_h, &self.thumb_px) {
+            g.image_round(
+                &img,
+                R::new(r.x + (r.w - w) / 2., r.y + (r.h - h) / 2., w, h),
+                4.,
+            );
+        }
+    }
 }
 // Use the clipboard result, never register or intercept WeChat/Windows hotkeys.
 // PNG can be much smaller than the DIB, and keeps the original alpha channel.
@@ -189,40 +209,9 @@ fn image_formats() -> [u32; 4] {
 fn available(id: u32) -> bool {
     id != 0 && unsafe { IsClipboardFormatAvailable(id) }.is_ok()
 }
-fn clipboard_bytes(seq: u32, format: u32) -> Option<Vec<u8>> {
-    unsafe {
-        for attempt in 0..12 {
-            if OpenClipboard(None).is_ok() {
-                break;
-            }
-            if attempt == 11 {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(12));
-        }
-        let data = (|| {
-            if GetClipboardSequenceNumber() != seq || tasks::clip_barred() {
-                return None;
-            }
-            let h = HGLOBAL(GetClipboardData(format).ok()?.0);
-            let n = GlobalSize(h);
-            if !(40..=LIMIT + 124).contains(&n) {
-                return None;
-            }
-            let p = GlobalLock(h).cast::<u8>();
-            if p.is_null() {
-                return None;
-            }
-            let data = std::slice::from_raw_parts(p, n).to_vec();
-            let _ = GlobalUnlock(h);
-            Some(data)
-        })();
-        let _ = CloseClipboard();
-        data
-    }
-}
 
 // GlobalSize reports allocated bytes and can include padding beyond IEND.
+#[cfg(any(test, feature = "shot"))]
 fn png_length(bytes: &[u8]) -> Option<usize> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -240,16 +229,20 @@ fn png_length(bytes: &[u8]) -> Option<usize> {
         }
     }
 }
+#[cfg(any(test, feature = "shot"))]
 fn from_png(mut bytes: Vec<u8>) -> Option<Picture> {
     bytes.truncate(png_length(&bytes)?);
     let (thumb, label) = png_thumbnail(&bytes)?;
     Some(Picture {
-        thumb,
-        png: bytes,
+        thumb_w: thumb.w,
+        thumb_h: thumb.h,
+        thumb_px: thumb.px.into(),
+        png: bytes.into(),
         label,
     })
 }
 
+#[cfg(any(test, feature = "shot"))]
 fn png_thumbnail(bytes: &[u8]) -> Option<(Bitmap, String)> {
     unsafe {
         let f: IWICImagingFactory =
@@ -294,6 +287,7 @@ fn png_thumbnail(bytes: &[u8]) -> Option<(Bitmap, String)> {
         Some((Bitmap { w, h, px }, format!("{width} × {height}")))
     }
 }
+#[cfg(test)]
 fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture> {
     for (idx, id) in image_formats().into_iter().enumerate() {
         let Some(bytes) = fetch(id) else { continue };
@@ -307,9 +301,12 @@ fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture>
             continue;
         };
         if let Ok(png) = unsafe { bitmap.png() } {
+            let thumb = bitmap.thumb();
             return Some(Picture {
-                thumb: bitmap.thumb(),
-                png,
+                thumb_w: thumb.w,
+                thumb_h: thumb.h,
+                thumb_px: thumb.px.into(),
+                png: png.into(),
                 label: format!("{} × {}", bitmap.w, bitmap.h),
             });
         }
@@ -317,21 +314,7 @@ fn first_image(mut fetch: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Picture>
     None
 }
 fn read(seq: u32) -> Option<Picture> {
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-    }
-    let result = first_image(|id| {
-        // Windows can synthesize DIB for an application that provided only CF_BITMAP.
-        if available(id) || id == CF_DIB.0 as u32 && available(CF_BITMAP.0 as u32) {
-            clipboard_bytes(seq, id)
-        } else {
-            None
-        }
-    });
-    unsafe {
-        CoUninitialize();
-    }
-    result
+    tasks::shared_clip_image_for_seq(seq).map(Picture::from_clip_img)
 }
 fn save(bytes: &[u8]) -> Option<String> {
     let dir = unsafe {
@@ -365,8 +348,7 @@ pub struct Offer {
 impl Offer {
     pub fn paint(&self, g: &Gfx, r: R) {
         if let Some(pic) = &self.current {
-            pic.thumb
-                .draw(g, R::new(r.x + 14., r.y + 5., 62., r.h - 10.));
+            pic.draw_thumb(g, R::new(r.x + 14., r.y + 5., 62., r.h - 10.));
             g.text(
                 t!("island.shot"),
                 R::new(r.x + 84., r.y + 3., r.w - 94., r.h * 0.52),
@@ -407,6 +389,9 @@ impl App {
             return;
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
+        if tasks::is_self_clip_seq(seq) {
+            return;
+        }
         if self.offer.pending.as_ref().is_some_and(|p| p.0 == seq) {
             return;
         }
@@ -483,7 +468,7 @@ impl App {
                                     (100. * self.scale) as i32,
                                     (70. * self.scale) as i32,
                                 );
-                                s.draw(&self.g, |g| pic.thumb.draw(g, R::new(1., 1., 98., 68.)));
+                                s.draw(&self.g, |g| pic.draw_thumb(g, R::new(1., 1., 98., 68.)));
                                 s.show(true);
                                 self.offer.flight = Some((s, pt, Instant::now()));
                             }
@@ -524,6 +509,11 @@ impl App {
             }
             self.offer.current = None;
             self.offer.until = None;
+            if !self.feat("hist") {
+                tasks::clear_shared_clip_image_cache();
+            } else {
+                tasks::evict_expired_shared_clip_image(Duration::from_secs(5));
+            }
             if self.island.as_ref().is_some_and(|i| i.offering()) {
                 self.untimer(crate::app::T_FLASH);
                 self.isle_flash_end();
@@ -537,6 +527,11 @@ impl App {
         let Some(pic) = self.offer.current.take() else {
             return;
         };
+        if !self.feat("hist") {
+            tasks::clear_shared_clip_image_cache();
+        } else {
+            tasks::evict_expired_shared_clip_image(Duration::from_secs(5));
+        }
         self.offer.flight = None;
         self.offer.until = None;
         if self.offer.pending.is_none() && self.offer.queued.is_none() {
@@ -598,7 +593,7 @@ mod tests {
         })
         .unwrap();
         let elapsed = now.elapsed();
-        assert_eq!((pic.thumb.w, pic.thumb.h), (256, 144));
+        assert_eq!((pic.thumb_w, pic.thumb_h), (256, 144));
         println!(
             "PROFILE 4k_dib elapsed_us={} extra_peak_KiB={}",
             elapsed.as_micros(),
@@ -622,8 +617,8 @@ mod tests {
             let mut padded = png.clone();
             padded.extend_from_slice(&[0; 25]);
             let got = first_image(|id| (id == *kind).then(|| padded.clone())).unwrap();
-            assert_eq!(got.png, png);
-            assert_eq!(got.thumb.px, image.px);
+            assert_eq!(got.png.as_ref(), png.as_slice());
+            assert_eq!(got.thumb_px.as_ref(), image.px.as_slice());
         }
         assert!(png_length(&png[..png.len() - 1]).is_none());
         for kind in &formats[2..] {
@@ -643,7 +638,7 @@ mod tests {
                 }
             })
             .unwrap();
-            assert_eq!(got.thumb.px, image.px);
+            assert_eq!(got.thumb_px.as_ref(), image.px.as_slice());
         }
         unsafe {
             CoUninitialize();
