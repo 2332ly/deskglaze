@@ -831,7 +831,7 @@ impl App {
         if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { others.append(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
-        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
+        if !self.away() && (self.prefs_mut().is_some() || self.prefs_motion.is_some()) { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
         let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.dock_fill() {
@@ -1850,8 +1850,16 @@ impl App {
     /// 窗口对应的 Dock 图标中心（屏幕物理像素）；没有图标时用 Dock 中间。
     /// Dock 收起着时给的是它伸出来以后的位置，另记离屏幕边缘还有多远
     fn spot(&self, h: isize) -> crate::fx::Spot {
-        let s = self.scale;
         let i = self.dock.items.iter().position(|i| i.wins.contains(&h));
+        self.item_spot(h, i)
+    }
+    pub fn prefs_spot(&self) -> Option<crate::fx::Spot> {
+        let i = self.dock.items.iter().position(|i| i.k == K::Prefs)?;
+        if self.cfg.dock_on() { self.dock.rects.get(i)?; }
+        Some(self.item_spot(0, Some(i)).sunk())
+    }
+    fn item_spot(&self, h: isize, i: Option<usize>) -> crate::fx::Spot {
+        let s = self.scale;
         if !self.cfg.dock_on() && !self.cfg.bar_on() { return crate::fx::Spot { x: (self.screen.left + self.screen.right) as f32 / 2.0, y: self.screen.bottom as f32, w: 30.0 * s, side: 0, off: 0.0 }; }
         if !self.cfg.dock_on() {
             // 只有任务栏：收进任务图标；没放任务图标时收到栏的中间

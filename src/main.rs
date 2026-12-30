@@ -177,6 +177,7 @@ pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
 
 #[derive(Debug)]
 pub enum Ev {
+    PrefsWindow(isize, u32),
     ImeFallback(isize),
     Move(isize, i32, i32),
     Leave(isize),
@@ -279,6 +280,22 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CLOSE if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
             emit(Ev::AltTabCancel(0));
             return LRESULT(0);
+        }
+        // 只有设置内容窗口带 APPWINDOW。保留原生系统菜单、Alt+F4 和任务栏操作。
+        WM_CLOSE | WM_SYSCOMMAND | WM_SIZE if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 => {
+            let cmd = match m {
+                WM_CLOSE => SC_CLOSE,
+                WM_SYSCOMMAND => wp.0 as u32 & 0xfff0,
+                _ => {
+                    // ShowWindow / Win+D / Alt+Tab 可能绕过 WM_SYSCOMMAND。
+                    let iconic = wp.0 as u32 == SIZE_MINIMIZED;
+                    let was = SetWindowLongPtrW(h, GWLP_USERDATA, iconic as isize) != 0;
+                    if iconic == was { return DefWindowProcW(h, m, wp, lp); }
+                    if iconic { SC_MINIMIZE } else { SC_RESTORE }
+                }
+            };
+            if !matches!(cmd, SC_CLOSE | SC_MINIMIZE | SC_RESTORE) { return DefWindowProcW(h, m, wp, lp); }
+            emit(Ev::PrefsWindow(id, cmd));
         }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),

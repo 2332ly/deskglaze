@@ -15,6 +15,9 @@ pub mod onboarding;
 mod donor_view;
 pub use donor_view::{DonorAction, DonorView};
 
+mod window;
+pub use window::PrefsMotion;
+
 /// 边栏宽度
 const SIDE: f32 = 196.0;
 /// 内容区左边缘
@@ -3704,7 +3707,8 @@ impl App {
         // 设置窗口只在主位的屏上
         if self.away() { return self.home(|a| a.show_prefs(first)); }
         self.pop_fx();
-        if self.prefs.is_none() {
+        let fresh = self.prefs.is_none();
+        if fresh {
             let Ok(s) = self.prefs_surf() else { return };
             // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
             let still = self.glide.still.get();
@@ -3715,8 +3719,12 @@ impl App {
             self.prefs_on = 0;
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
-        if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
-        if hid { crate::store::clear_ask(None); self.store_seen(5); self.refresh_lists(); }
+        if hid {
+            self.enter_prefs(fresh);
+            crate::store::clear_ask(None);
+            self.store_seen(5);
+            self.refresh_lists();
+        }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             let ph = p.surf.hwnd.0 as isize;
@@ -3792,7 +3800,7 @@ impl App {
     }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
         let s = Surface::swift(&self.g, SURF_CLASS, true, self.scale)?;
-        s.normal();
+        s.as_settings(t!("dock.settings"))?;
         unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
         Ok(s)
     }
@@ -3800,47 +3808,31 @@ impl App {
     pub fn prefs_rebuild(&mut self) {
         if self.prefs_mut().is_none() { return; }
         let Ok(s) = self.prefs_surf() else { return };
-        if let Some(p) = self.prefs_mut() { p.surf = s; }
+        self.prefs_motion = None;
+        if let Some(p) = self.prefs_mut() {
+            p.surf = s;
+            if p.min { p.surf.minimize_settings(); }
+        }
     }
     /// Dock 上的设置图标：前台时最小化，否则打开
     pub fn prefs_click(&mut self) {
         if self.away() { return self.home(|a| a.prefs_click()); }
-        self.pop_fx();
         let front = unsafe { GetForegroundWindow() };
-        match &mut self.prefs {
+        match &self.prefs {
             Some(p) if !p.min && p.surf.hwnd == front && self.cfg.click_min => {
-                crate::store::clear_ask(None);
-                p.minimize();
-                self.dock.dirty = true;
-                self.cancel_menu_sub();
-                self.sub = None;
+                self.dismiss_prefs(false);
             }
             _ => self.open_prefs(),
         }
     }
     fn win(&mut self, k: u8) {
-        self.commit();
-        self.pop_fx();
+        if k <= 1 { return self.in_prefs(|a| { a.dismiss_prefs(k == 0); }); }
+        if !self.commit() { return; }
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
-        match k {
-            0 => {
-                if let Some(p) = self.pop.take() {
-                    let h = p.surf.hwnd.0 as isize;
-                    self.mru.retain(|x| *x != h);
-                }
-                self.sync_dock();
-                crate::store::clear_ask(None);
-                // 设置窗口不走 close_pop，交换链释放后也要安排一次空闲整理。
-                self.timer(T_TRIM, 5000);
-            }
-            1 => { crate::store::clear_ask(None); p.minimize(); self.dock.dirty = true; }
-            _ => {
-                p.zoom ^= true;
-                if p.zoom { p.back = p.at; p.at = At::Free(at.0, at.1); } else { p.at = p.back; }
-                self.draw_pop();
-            }
-        }
+        p.zoom ^= true;
+        if p.zoom { p.back = p.at; p.at = At::Free(at.0, at.1); } else { p.at = p.back; }
+        self.draw_pop();
     }
     /// 文字输入结束，保存并让插件用上新值。返回 false 表示没存上：草稿仍归原来的输入框，
     /// 调用方不能继续切字段、切页，否则草稿里的密码会漏进别的输入框

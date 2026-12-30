@@ -1242,6 +1242,35 @@ impl Surface {
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
     pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, vivid) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
+    pub fn prefs_frame(&self) -> Option<ID3D11Texture2D> {
+        self.swap.borrow().as_ref()?.last_frame(self.w, self.h)
+    }
+    /// 只把设置内容窗口交给 Shell。玻璃仍是不会激活的工具窗口。
+    pub fn as_settings(&self, title: &str) -> Result<()> {
+        self.normal();
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, ((ex & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0) as i32);
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_SYSMENU.0 | WS_MINIMIZEBOX.0) as i32);
+            SetWindowTextW(self.hwnd, &HSTRING::from(title))?;
+            let off = windows::core::BOOL(0);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_EXCLUDED_FROM_PEEK, &off as *const _ as _, 4);
+            SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        }
+    }
+    /// 保留原生最小化窗口，系统切换器可直接还原。shown 描述面板是否展开。
+    pub fn minimize_settings(&self) {
+        self.shown.set(false);
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        unsafe {
+            if let Some(g) = self.under() { let _ = ShowWindow(g, SW_HIDE); }
+            if !IsIconic(self.hwnd).as_bool() { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+            // DWM 保留最小化前的预览。还原消息到达前，避免先闪出整张旧画面。
+            if let Some(s) = self.swap.borrow_mut().as_mut() { s.alpha(0.); }
+        }
+    }
     /// 交换链建窗后仍可能在分配、扩容或提交时失败。保留 HWND 和输入注册，
     /// 释放合成目标，下次 place 会为分层窗口分配位图。
     pub fn layered(&mut self) {

@@ -672,6 +672,7 @@ pub struct App {
     icons_due: bool, status_due: bool,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
+    pub prefs_motion: Option<settings::PrefsMotion>,
     /// 设置窗口被拖到了哪块屏上；0 是没拖走，还在主位
     pub prefs_on: isize,
     /// 设置页各分组卡片的高度
@@ -1082,6 +1083,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
+            prefs_motion: None,
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
@@ -1469,6 +1471,9 @@ impl App {
             // 农历没改过默认值时，跟着语言开关
             let same = self.cfg.lunar == crate::lang::zh();
             crate::lang::set(self.cfg.lang);
+            if let Some(p) = self.prefs_mut() {
+                unsafe { let _ = SetWindowTextW(p.surf.hwnd, &windows::core::HSTRING::from(t!("dock.settings"))); }
+            }
             if same { self.cfg.lunar = crate::lang::zh(); }
             self.cfg.localize();
             self.plugins.load(&self.cfg, true);
@@ -2311,6 +2316,7 @@ impl App {
     fn beat_due(&self) -> bool { self.beat_at.elapsed() >= BEAT }
     /// 音柱以外，有没有东西在动
     fn lively(&self) -> bool {
+        if self.prefs_motion.is_some() { return true; }
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
                 let c = self.cfg.view_bar_opts(&v.id);
@@ -2401,6 +2407,7 @@ impl App {
                 if flipped && a.cfg.bar_max == 2 { a.over_one(); }
             });
         }
+        if self.prefs_motion.is_some() { self.prefs_tick(); }
     }
     /// 日历：默认自动同步，打开日历面板时也会刷新
     pub fn calendar_tick(&mut self) {
@@ -2467,12 +2474,16 @@ impl App {
             return self.in_pop_child(h, |a| a.route(e));
         }
         if self.eat && matches!(e, Ev::Up(..)) { self.eat = false; return; }
-        if h != 0 && self.is_prefs(h) { return self.in_prefs(|a| a.route(e)); }
+        if h != 0 && self.is_prefs(h) {
+            if matches!(e, Ev::Blur(_) | Ev::Down(..) | Ev::Dbl(..) | Ev::Wheel(..) | Ev::Key(..)) { self.settle_prefs_open(); }
+            return self.in_prefs(|a| a.route(e));
+        }
         self.route(e)
     }
 
     fn route(&mut self, e: Ev) {
         match e {
+            Ev::PrefsWindow(h, cmd) => self.prefs_command(h, cmd),
             Ev::Wall => self.wall(),
             Ev::Focus(h) => {
                 if self.is_pop(h) && self.tray_menu.as_ref().is_some_and(|m| m.seen) {

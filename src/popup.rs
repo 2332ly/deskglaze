@@ -557,12 +557,17 @@ impl Popup {
         let a = self.fade.apply(&self.surf);
         self.sync_core(None);
         for t in &mut self.thumbs { t.fade(a); }
-        if self.fade.gone() { self.surf.show(false); }
+        if self.fade.gone() { self.finish_minimize(); }
     }
-    /// 设置窗口最小化：淡出后才真的藏起来
+    fn finish_minimize(&self) {
+        if matches!(self.kind, Kind::Settings) { self.surf.minimize_settings(); }
+        else { self.surf.show(false); }
+    }
+    /// 设置窗口最小化：淡出完成后再交给系统。
     pub fn minimize(&mut self) {
         self.min = true;
-        if crate::fade::on() { self.fade.leave(); } else { self.surf.show(false); }
+        if crate::fade::on() { self.fade.leave(); }
+        if !crate::fade::on() || self.fade.gone() { self.finish_minimize(); }
     }
     /// 检查窗口句柄是否属于当前菜单或其任意深度的级联子菜单
     pub fn has_hwnd(&self, h: isize) -> bool {
@@ -1621,7 +1626,13 @@ impl App {
             crate::fade::resume(&p.kind, (dst_x, dst_y, dst_w, dst_h), &mut p.fade);
             p.fade.prime();
         }
-        p.surf.fx.set(p.fade.pose(s));
+        // 设置动画期间仍可更新内容，但只有网格上屏，真窗口留在原位等交接。
+        if matches!(p.kind, Kind::Settings) && self.prefs_motion.is_some() {
+            p.fade.snap();
+            p.surf.fx.set((0., 0, 0));
+        } else {
+            p.surf.fx.set(p.fade.pose(s));
+        }
         p.visible_h = dst_h;
         // 展开时只扩容一次，收起时在末帧再缩小，减少位图与交换链重建。
         let dst_h = if h == target { dst_h } else {

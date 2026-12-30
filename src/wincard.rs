@@ -405,17 +405,7 @@ pub fn activate(app: &mut App, entry: Entry) {
 /// 这样用户在保存提示里点击取消时仍能保留原来的最近使用顺序。
 pub fn close(app: &mut App, entry: Entry) -> bool {
     match entry {
-        Entry::Prefs => {
-            app.home(|a| {
-                if let Some(p) = a.prefs.take() {
-                    let h = p.surf.hwnd.0 as isize;
-                    a.mru.retain(|x| *x != h);
-                    a.timer(crate::app::T_TRIM, 5000);
-                }
-                a.sync_dock();
-            });
-            true
-        }
+        Entry::Prefs => app.home(|a| a.dismiss_prefs(true)),
         Entry::Win(h) => {
             if !tasks::is_window(h) {
                 app.home(|a| a.mru.retain(|x| *x != h));

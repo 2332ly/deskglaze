@@ -23,6 +23,12 @@ struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, target: ID2D1Bitmap1, w
 fn none() -> windows::core::Error { windows::core::Error::empty() }
 
 impl Swap {
+    /// 设置动画只在启动时借上一帧，复制后立即归还，不能跨 ResizeBuffers 持有。
+    pub fn last_frame(&self, w: i32, h: i32) -> Option<ID3D11Texture2D> {
+        let f = self.face.as_ref().filter(|f| (f.w, f.h) == (w as u32, h as u32))?;
+        unsafe { f.chain.GetBuffer(1).ok() }
+    }
+
     /// 下一次 BeginDraw 前截取旧卡片。只复制卡片，不保留第三张面板纹理。
     pub fn snapshot(&self, dc: &ID2D1DeviceContext, rect: D2D_RECT_U) -> Result<ID2D1Bitmap> {
         let f = self.face.as_ref().ok_or_else(none)?;

@@ -819,6 +819,95 @@ pub fn run() {
                 say(format!("设置滚动条：按下前 {was:?} 按住 {held:?} 中间 {mid:?} 到底 {end:?} 连动 50 次当场画 {burst} 次 到顶 {top:?} 松开后再动 {free:?} 点滑块下面 {jump:?} 切走后再动 {:?}", now()));
                 emit(Ev::Wheel(h, 1200)); pump(500);
             }
+            // 只对自检进程的设置 HWND 发消息，不模拟全局按键。需要桌面动画和硬件显卡。
+            "prefswindow" => {
+                use settings::PrefsMotion;
+                let mut h = HWND::default();
+                let icon = |a: &app::App| a.dock.items.iter().any(|i| i.k == dock::K::Prefs);
+                let settled = |a: &mut app::App| {
+                    let p = a.prefs.as_ref().unwrap();
+                    assert!(a.prefs_motion.is_none() && !p.min && p.surf.shown.get() && icon(a));
+                    assert_eq!(p.surf.fx.get().0, 1.);
+                    assert!(!unsafe { IsIconic(p.surf.hwnd) }.as_bool());
+                };
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| {
+                    a.cfg.genie = true;
+                    a.cfg.panel_fx = true;
+                    a.cfg.genie_open = true;
+                    a.cfg.genie_close = true;
+                    a.cfg.genie_min = true;
+                    a.open_prefs();
+                    h = a.prefs.as_ref().unwrap().surf.hwnd;
+                    a.tick();
+                    assert!(matches!(a.prefs_motion, Some(PrefsMotion::Opening(_))) && icon(a));
+                });
+                pump(900);
+                with(settled);
+                unsafe { SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None); }
+                pump(100);
+                with(|a| {
+                    assert!(matches!(a.prefs_motion, Some(PrefsMotion::Leaving(_))));
+                    assert!(unsafe { IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() });
+                    let (cards, ..) = a.collect_win_cards(false, 0, 0, &[]);
+                    assert_eq!(cards.iter().filter(|c| c.entry == wincard::Entry::Prefs && c.iconic).count(), 1);
+                    wincard::activate(a, wincard::Entry::Prefs);
+                    assert!(matches!(a.prefs_motion, Some(PrefsMotion::Opening(_))));
+                });
+                pump(900);
+                with(settled);
+                with(|a| a.in_prefs(|a| a.setting(popup::Act::Win(1))));
+                pump(900);
+                assert!(unsafe { IsIconic(h) }.as_bool());
+                unsafe { let _ = ShowWindow(h, SW_RESTORE); }
+                pump(900);
+                with(settled);
+                unsafe { SendMessageW(h, WM_CLOSE, None, None); }
+                with(|a| assert!(a.prefs.is_none() && icon(a) && matches!(a.prefs_motion, Some(PrefsMotion::Leaving(_)))));
+                pump(100);
+                with(|a| {
+                    a.open_prefs();
+                    assert!(matches!(a.prefs_motion, Some(PrefsMotion::Pending(Some(_)))));
+                    a.tick();
+                    assert!(matches!(a.prefs_motion, Some(PrefsMotion::Opening(_))));
+                    h = a.prefs.as_ref().unwrap().surf.hwnd;
+                });
+                emit(Ev::Blur(h.0 as isize));
+                with(settled);
+                unsafe { SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None); }
+                pump(900);
+                with(|a| {
+                    assert!(!icon(a) && a.prefs_motion.is_none());
+                    a.cfg.genie_open = false;
+                    a.open_prefs();
+                    assert!(a.prefs_motion.is_none() && a.prefs.as_ref().unwrap().fade.moving());
+                });
+                pump(500);
+                with(|a| {
+                    settled(a);
+                    a.cfg.genie = false;
+                    a.in_prefs(|a| a.setting(popup::Act::Win(1)));
+                    assert!(a.prefs_motion.is_none() && a.prefs.as_ref().unwrap().fade.moving());
+                });
+                pump(500);
+                with(|a| {
+                    assert!(unsafe { IsIconic(a.prefs.as_ref().unwrap().surf.hwnd) }.as_bool());
+                    a.prefs_click();
+                });
+                pump(500);
+                with(|a| {
+                    settled(a);
+                    a.cfg.panel_fx = false;
+                    a.in_prefs(|a| a.setting(popup::Act::Win(1)));
+                    assert!(unsafe { IsIconic(a.prefs.as_ref().unwrap().surf.hwnd) }.as_bool());
+                    a.prefs_click();
+                    settled(a);
+                    assert!(wincard::close(a, wincard::Entry::Prefs));
+                    assert!(a.prefs.is_none() && !icon(a));
+                });
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+                say("设置窗口切换、反向、还原、退场和动画回退通过".into());
+            }
             // 设置窗口真的显示在屏幕上走一遍：打开、改大小、最小化再打开、显卡坏了、关闭淡出；各存一张屏幕上的样子
             "setlive" => {
                 use windows::Win32::UI::WindowsAndMessaging::*;

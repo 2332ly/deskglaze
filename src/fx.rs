@@ -33,6 +33,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY,
 use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod prefs;
+pub use prefs::PrefsFlight;
+
 /// 窗口收进去的位置（屏幕物理像素）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
@@ -2085,6 +2088,15 @@ impl Gpu {
             let dxgi: IDXGIDevice = dev.cast().stage("DXGI.cast")?;
             // 最多排一帧：跟手，也让「画过几帧」和「上了屏」对得上
             if let Ok(d) = dxgi.cast::<IDXGIDevice1>() { let _ = d.SetMaximumFrameLatency(1); }
+            let home = home(h);
+            let area = RECT { right: home.left + 16, bottom: home.top + 16, ..home };
+            Self::canvas(dev, ctx, dxgi, screen(), area, with_studio)
+        }
+    }
+
+    fn canvas(dev: ID3D11Device, ctx: ID3D11DeviceContext, dxgi: IDXGIDevice, desk: RECT, area: RECT, with_studio: bool) -> Result<Gpu> {
+        let none = windows::core::Error::empty;
+        unsafe {
             let (v, p) = shaders()?;
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
             dev.CreateVertexShader(v, None, Some(&mut vs)).stage("CreateVertexShader")?;
@@ -2106,9 +2118,6 @@ impl Gpu {
             };
             let (vb, cb) = (buf(MAX_V * 16, D3D11_BIND_VERTEX_BUFFER)?, buf(size_of::<Consts>(), D3D11_BIND_CONSTANT_BUFFER)?);
 
-            let desk = screen();
-            let home = home(h);
-            let area = RECT { right: home.left + 16, bottom: home.top + 16, ..home };
             let face = Face::new(&dev, area)?;
             let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).stage("DCompositionCreateDevice")?;
             // 置顶画布一建出来就带 WS_EX_TOPMOST，避免首次显示系统偶发未置顶
