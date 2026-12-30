@@ -1006,6 +1006,7 @@ impl App {
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
             let h = surf.hwnd;
             if matches!(kind, Kind::Apps) { crate::drop::watch(h, crate::drop::Accept::Groups); }
+            if matches!(&kind,Kind::Panel(id) if self.plugins.accepts_files(id)){crate::drop::watch(h,crate::drop::Accept::Files);}
             // 只有应用搜索和启动设置需要输入法
             if !matches!(kind, Kind::Apps | Kind::LaunchSettings(_)) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
@@ -1404,7 +1405,8 @@ impl App {
     fn show_note(&mut self, n: Note) {
         // 弹过的留给灵动岛的通知页回看，不管是弹在岛上还是横幅
         if self.island.is_some() { notify::remember(&n); }
-        if self.isle_note(&n) { return; }
+        let interactive=n.plug().is_some_and(|id|self.plugins.showing_notice(id));
+        if !interactive && self.isle_note(&n) { return; }
         self.open(Kind::Toast(n), At::Corner(self.cfg.toast_pos));
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
@@ -2101,6 +2103,19 @@ impl App {
                 g.text(&n.body.replace(['\n', '\r'], " "), R::new(M + 66.0, M + 44.0, 258.0, 20.0), 12.5, false, Al::L, fg);
                 let c = R::new(M + 312.0, M + 6.0, 20.0, 20.0);
                 if r.has(mx, my) { g.glyph(0xE711, c, 9.0, fg2); hits.push((c, if n.plug().is_some() { Act::None } else { Act::NoteDel(n.id) })); }
+                if let Some(id)=n.plug(){
+                    let actions=self.plugins.notice_buttons(id);
+                    if !actions.is_empty(){
+                        let w=318.0/actions.len() as f32;
+                        for (i,(label,act)) in actions.iter().enumerate(){
+                            let button=R::new(M+14.0+i as f32*w,M+74.0,w-6.0,29.0);
+                            g.fill(button,g.soft(9.0),if button.has(mx,my){g.accent}else{g.card()});
+                            g.text(label,button,12.0,true,Al::C,if button.has(mx,my){white}else{fg});
+                            hits.push((button,Act::PlugAct(id.into(),act.clone())));
+                        }
+                        return (340.0,115.0,0.0)
+                    }
+                }
                 (340.0, 74.0, 0.0)
             }
         }

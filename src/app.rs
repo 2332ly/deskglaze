@@ -52,6 +52,7 @@ pub const T_SHOP: usize = 21;
 /// 图标还在读时让微光动起来
 pub const T_LOAD: usize = 77;
 pub const T_PANEL: usize = 22;
+const T_PLUGIN_METER: usize = 23;
 pub const T_DESK: usize = 24;
 pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
@@ -1367,11 +1368,17 @@ impl App {
     /// 运行到期的插件并安排下一次；没有启用插件时不留任何定时器
     pub fn plug_tick(&mut self) {
         if self.away() { return self.home(|a| a.plug_tick()); }
+        self.plugins.sound_policy(self.full||self.cfg.dnd);
         if self.all_full() { return self.untimer(T_PLUG); }
         let fill = self.dock_fill();
         let bar = self.shows_plugs() || fill;
         self.plugins.theme(self.g.dark);
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar, self.cfg.tray_host);
+        if std::mem::take(&mut self.plugins.watches_removed) {
+            self.session_watch();
+            self.sync_clip_watch();
+            self.anim();
+        }
         let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
         // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
@@ -1406,6 +1413,7 @@ impl App {
         tray::set_slots(slots);
         if changed { self.draw_bars(); }
         self.plug_tick();
+        self.session_watch();
         self.island_sync();
         self.anim();
         self.layer_sync();
@@ -1420,7 +1428,12 @@ impl App {
         let visible = active && isle.is_some() && self.isle_hears();
         // Sampling audio is independent of lyric updates and requires a visible meter.
         let run = active && (bar.is_some() || visible && isle.is_some_and(|i| i.eq.is_some()));
-        crate::beat::want(run);
+        let meter=!self.full && self.plugins.watching("spectrum") && !sys::saver();
+        if meter!=self.plugins.meter.is_some(){
+            if meter {self.timer(T_PLUGIN_METER,67);} else {self.untimer(T_PLUGIN_METER);}
+            self.plugins.meter=meter.then_some([u16::MAX;5]);
+        }
+        crate::beat::want(run||meter);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
@@ -1775,6 +1788,7 @@ impl App {
     }
     /// 换上刚枚举到的窗口
     fn adopt(&mut self, w: Vec<Win>) {
+        self.plugins.apps_changed(&self.wins,&w);
         let mut fg_changed = false;
         let f = unsafe { GetForegroundWindow() };
         if !f.0.is_null() && taskbar::pid_of(f) != std::process::id() {
@@ -2630,6 +2644,15 @@ impl App {
                 if !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
                 notify::poll();
                 self.isle_second();
+                self.plugins.sound_policy(self.full||self.cfg.dnd);
+                if self.plugins.full.replace(self.full).is_some_and(|old|old!=self.full) {
+                    self.plugins.signal("fullscreen.changed",if self.full{"true"}else{"false"});
+                    self.anim();
+                }
+                if self.plugins.watching("idle.changed"){
+                    let idle=sys::last_input().1>300_000;
+                    if self.plugins.idle.replace(idle)!=Some(idle){self.plugins.signal("idle.changed",if idle{"true"}else{"false"});}
+                }
                 if let Some(id)=self.prefs_mut().filter(|v|!v.min).and_then(|v|v.page.clone()) {
                     self.plugins.live.event(&id,"metrics","{}");
                 }
@@ -2744,6 +2767,17 @@ impl App {
             }
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
             Ev::Timer(T_PANEL_IN) => self.on_pop(|a| a.panel_input_flush()),
+            Ev::Timer(T_PLUGIN_METER) => {
+                if self.full { self.anim(); }
+                else if let Some(previous)=self.plugins.meter {
+                    let bands=crate::beat::bands().unwrap_or_default().map(|v|(v*1000.).round() as u16);
+                    if previous!=bands {
+                        self.plugins.meter=Some(bands);
+                        let payload=serde_json::to_string(&bands.map(|v|v as f32/1000.)).unwrap();
+                        self.plugins.signal("spectrum",&payload);
+                    }
+                }
+            }
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
             Ev::Timer(T_CALDAV) => { self.calendar_tick(); }
@@ -2787,6 +2821,7 @@ impl App {
                 self.redraw_all();
             }
             Ev::Power => {
+                self.anim();
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
                 self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上
@@ -2858,7 +2893,16 @@ impl App {
             Ev::ShellDrop(h, targets, x, y) => if h == self.dock.surf.hwnd.0 as isize {
                 self.dock_shell_drop(targets, x, y);
             } else if self.is_pop(h) { self.apps_shell_drop(targets, x, y); },
-            Ev::Drop(h, f, x, y) => if h == self.dock.surf.hwnd.0 as isize { self.dock_drop(f, x, y) } else { self.isle_drop(f) },
+            Ev::Drop(h,f,x,y)=>{
+                if h==self.dock.surf.hwnd.0 as isize {self.dock_drop(f,x,y);}
+                else if let Some(l)=self.layers.iter().find(|l|l.surf.hwnd.0 as isize==h&&l.takes_files){
+                    self.plugins.file_drop(&l.plug,&l.name,&f);
+                }else if self.pop.as_ref().is_some_and(|p|p.surf.hwnd.0 as isize==h){
+                    if let Some(id)=self.panel_id(){self.plugins.file_drop(&id,"panel",&f);}
+                }else if self.island.as_ref().is_some_and(|i|i.surf.hwnd.0 as isize==h){
+                    if !self.isle_plug().is_some_and(|id|self.plugins.file_drop(&id,"island",&f)){self.isle_drop(f)}
+                }
+            }
             Ev::Over(h, x, y, shell) => self.drag_over(h, x, y, shell),
             Ev::Out(h) => self.drag_out(h),
             Ev::Start => { self.start_at = Instant::now(); self.start_check(); }
@@ -3246,7 +3290,13 @@ impl App {
                 self.each(|a| if a.dock.bin_full != full { a.dock.bin_full = full; changed = true; });
                 if changed { self.dirty_docks(); }
             }
-            NOTE_CLIP => self.isle_clip(),
+            NOTE_CLIP => { self.plugins.signal("clipboard.changed","{}"); self.isle_clip(); }
+            NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
+            NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
+            NOTE_RESUME=>self.plugins.signal("system.resume","{}"),
+            NOTE_SUSPEND=>self.plugins.signal("system.suspend","{}"),
+            NOTE_ATTACH=>self.plugins.signal("device.connected","{}"),
+            NOTE_DETACH=>self.plugins.signal("device.disconnected","{}"),
             NOTE_SHELF => self.isle_gone(),
             NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
             NOTE_MON => self.mon_tick(),
@@ -3258,6 +3308,7 @@ impl App {
             NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),
             NOTE_CALENDAR => {
+                self.plugins.signal("calendar.changed","{}");
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Clock, .. })) { a.draw_pop(); });
                 // 设置页开着时也要刷新来源的错误提示与状态
                 if self.prefs.is_some() { self.draw_prefs(); }

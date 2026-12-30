@@ -207,6 +207,26 @@ fn enumerate(devices: &IMMDeviceEnumerator) -> Option<Vec<Group>> {
     Some(groups)
 }
 
+/// Called from the plugin MTA worker. Opaque ids avoid disclosing executable paths.
+pub(crate) fn plugin(arg:&str)->Result<serde_json::Value,String>{
+    use serde_json::{json,Value};
+    let req:Value=serde_json::from_str(arg).map_err(|_|"mixer request")?;
+    let groups=enumerate(&crate::sys::enumerator().ok_or("audio unavailable")?).ok_or("sessions unavailable")?;
+    let id=|g:&Group|crate::dock::tag_of(&g.row.key);
+    if let Some(key)=req["id"].as_u64(){
+        let g=groups.iter().find(|g|id(g) as u64==key).ok_or("session ended")?;
+        let volume=req["volume"].as_f64().filter(|v|(0.0..=1.0).contains(v));
+        let mute=req["mute"].as_bool();
+        if volume.is_none() && mute.is_none(){return Err("volume or mute required".into());}
+        for c in &g.controls {unsafe{
+            if let Some(v)=volume{ c.SetMasterVolume(v as f32,std::ptr::null()).map_err(|e|e.to_string())?;}
+            if let Some(v)=mute{ c.SetMute(v,std::ptr::null()).map_err(|e|e.to_string())?;}
+        }}
+        return Ok(json!(true))
+    }
+    Ok(Value::Array(groups.iter().take(128).map(|g|json!({"id":id(g),"name":g.row.name,"volume":g.row.level,"mute":g.row.muted,"active":g.row.active})).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,8 @@ pub const MENU: usize = 30;
 /// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键、选行预览（sel_act、preview_act、esc_act）、只写管道、desk.hints 下拉建议、图层插件之间的 desk.peers 和 desk.send，8 起 space 事件里有 Dock 图标和顶栏各块的位置（dock.items、bar.parts），能用 desk.dock.poke 拨图标
 /// 9 起图层能单独设置材质、底色浓度和模糊度，画布支持 #RRGGBBAA。
 /// 10 起提供公共灵动岛、命令、独立进程、跨插件服务和原生能力。
-pub const API: &str = "10";
+/// 11 起提供音效、桌面自动化、拖放、服务发现与流式连接。
+pub const API: &str = "11";
 pub const MAC_NAMES: &str = "macos-zh";
 const MAC_MANIFEST: &str = include_str!("../examples/plugins/macos-zh/plugin.ini");
 /// 中文命名沿用原来的启用记录，只在外观主题中管理。
@@ -30,12 +31,13 @@ pub fn listed(id: &str) -> bool { id != MAC_NAMES }
 mod extensions;
 mod activities;
 mod bridge;
+mod platform;
 pub(crate) mod folder;
 pub use extensions::*;
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
-pub const PERMISSIONS: &[&str]=&["net","run","window","media","layer","layout","ipc","bus","audio","clipboard","apps","files","wallpaper","island","notifications","manage","devices"];
+pub const PERMISSIONS: &[&str]=&["net","run","window","media","layer","layout","ipc","bus","audio","clipboard","apps","files","wallpaper","island","notifications","manage","devices","sound","calendar","spectrum"];
 pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if PERMISSIONS.contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
 /// 单个权限的白话说法
 pub fn perm_label(p: &str) -> &'static str {
@@ -56,6 +58,9 @@ pub fn perm_label(p: &str) -> &'static str {
         "notifications" => t!("perm.notifications"),
         "manage" => t!("perm.manage"),
         "devices" => t!("perm.devices"),
+        "sound" => t!("perm.sound"),
+        "calendar" => t!("perm.calendar"),
+        "spectrum" => t!("perm.spectrum"),
         _ => t!("perm.window"),
     }
 }
@@ -78,6 +83,9 @@ pub fn perm_short(p: &str) -> &'static str {
         "notifications" => t!("perm.short.notifications"),
         "manage" => t!("perm.short.manage"),
         "devices" => t!("perm.short.devices"),
+        "sound" => t!("perm.short.sound"),
+        "calendar" => t!("perm.short.calendar"),
+        "spectrum" => t!("perm.short.spectrum"),
         _ => t!("perm.short.window"),
     }
 }
@@ -685,6 +693,7 @@ impl Plugin {
         }
         p.isle_on |= p.ext.surface("island");
         if p.ext.surface("control") { p.shape.get_or_insert(0); }
+        p.ext.muted=sets.iter().any(|s|s.0==id && s.1==":sound" && s.2=="0");
         if p.ext.dock.is_some() {
             let hidden=|key:&str|sets.iter().any(|s|s.0==id && s.1==key && s.2=="0");
             p.ext.hide_bar=hidden(":bar");
@@ -733,8 +742,8 @@ impl Plugin {
     fn load_msg(&self, sets: &[(String, String, String)]) -> String {
         use crate::live::{object, quote};
         let v = self.vals(sets);
-        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"perms\":[{}],\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
-            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","))
+        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"perms\":[{}],\"level\":{},\"quiet\":{},\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
+            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","), self.api, self.ext.muted || self.ext.quiet)
     }
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
@@ -1266,7 +1275,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 选择不可用时按稳定的插件 ID 回退。
@@ -1308,13 +1317,16 @@ impl Host {
         if !self.list.iter().any(|p| p.id == MAC_NAMES) {
             self.list.push(Plugin::parse(MAC_NAMES, PathBuf::new(), MAC_MANIFEST.into(), &[]));
         }
+        let lost_service=old.iter().any(|p| p.services().next().is_some());
         for mut p in old {
+            self.watches_removed |= p.ext.platform.is_some();
             p.invalidate_tasks();
             self.live.forget_sets(&p.id);
             self.sets_out.retain(|s| s.0 != p.id);
         }
         self.list.sort_by(|a, b| a.id.cmp(&b.id));
         self.sync(&c.plugins, force);
+        if lost_service { self.signal("plugins.changed","{}"); }
     }
     /// 设置变了：只重新载入受影响的插件
     pub fn set(&mut self, sets: &[(String, String, String)]) -> bool {
@@ -1332,6 +1344,9 @@ impl Host {
                     self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
                 }
                 n.keep(p);
+                if n.ext.muted!=p.ext.muted {
+                    self.live.event(&n.id,"soundPolicy",if n.ext.muted||self.quiet{"true"}else{"false"});
+                }
                 // 权限变化必须重建 JS 上下文；有效的待回写项仍按已更新的字段校验。
                 if p.perms!=n.perms { n.next=Some(Instant::now()); layout=true; }
                 n.field_opts.retain(|k, _| n.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
@@ -1349,15 +1364,19 @@ impl Host {
         layout
     }
     pub fn sync(&mut self, on: &[String], force: bool) {
+        let mut service_change=false;
         for p in &mut self.list {
             let want = on.contains(&p.id);
             if want != p.on || force {
+                service_change|=p.services().next().is_some();
+                self.watches_removed |= p.ext.platform.is_some();
                 self.live.forget_sets(&p.id);
                 self.sets_out.retain(|s| s.0 != p.id);
                 p.on = want;
                 p.reset();
             }
         }
+        if service_change {self.signal("plugins.changed","{}");}
     }
     pub fn reset_sets(&mut self, id: &str) {
         self.sets_out.retain(|s| s.0 != id);
@@ -1543,6 +1562,15 @@ impl Host {
         }
         let keep: Vec<&str> = self.list.iter().filter(|p| p.active_for(self.active_provider.as_deref()) && !p.js.is_empty() && !p.too_new() && p.runnable(bar, tray, isle)).map(|p| p.id.as_str()).collect();
         self.live.keep(&keep);
+        let mut lost_service=false;
+        for p in &mut self.list {
+            if (p.ext.platform.is_some() || p.ext.stats.is_some()) && !self.live.has(&p.id) {
+                lost_service |= p.services().next().is_some();
+                self.watches_removed |= p.ext.platform.is_some();
+                p.ext.platform=None;
+                p.ext.stats=None;
+            }
+        }
         let provider = &self.active_provider;
         // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常；插槽插件仅在顶栏与托盘接管同时开启时执行一次性 run=
         for p in self.list.iter_mut().filter(|p| p.active_for(provider.as_deref()) && p.runnable(bar, tray, isle)) {
@@ -1557,10 +1585,16 @@ impl Host {
                 // 停用过再启用的还没安排；失败停下的等主人刷新
                 if p.fails >= 3 || !timed && p.next.is_some() { continue; }
                 // 重新载入从头开始：子进程只发变了的部分，旧内容留着会对不上
-                if self.live.has(&p.id) { p.reset(); (changed[p.place as usize], changed[2]) = (true, true); }
+                if self.live.has(&p.id) {
+                    lost_service |= p.services().next().is_some();
+                    self.watches_removed |= p.ext.platform.is_some();
+                    p.reset();
+                    (changed[p.place as usize], changed[2]) = (true, true);
+                }
                 p.next = None;
                 p.space.clear();
                 if p.is_provider() { self.island_snapshot.clear(); self.island_pending = None; changed[2]=true; p.bar.text=crate::media::get(|n|n.name()).unwrap_or_default(); }
+                p.ext.quiet=self.quiet;
                 self.born.push(p.id.clone());
                 if let Err(e) = self.live.launch(p.ext.isolated, ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
@@ -1609,6 +1643,7 @@ impl Host {
                 enqueue(p.task(if wake { "wake" } else { "" }, ""), ui.0 as isize);
             }
         }
+        if lost_service { self.signal("plugins.changed","{}"); }
         changed
     }
     /// 有没有插件在显示倒计时
@@ -1689,13 +1724,14 @@ impl Host {
             p.next_act(ui.0 as isize);
         }
         use crate::live::What;
+        let mut lost_service=false;
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.active_for(self.active_provider.as_deref()) && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
             changed |= !matches!(m.what, What::Out(..) | What::Rpc(..) | What::Stats(..) | What::Found(..) | What::Layer(..) | What::Poke(..) | What::Set(..) | What::Hints(..));
             match m.what {
                 What::Rpc(_,req) => if self.requests.len()<128 && p.ext.allow_request() {self.requests.push((p.id.clone(),req));},
-                What::Stats(stats) => {p.ext.stats=stats; self.hints_dirty=true;}
+                What::Stats(stats) => {p.ext.stats=serde_json::from_str(&stats).ok(); self.hints_dirty=true;}
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(mut o) => {
                     let only_frame = p.is_provider() && p.err.is_empty() && p.ext.dock.is_none()
@@ -1716,7 +1752,7 @@ impl Host {
                 }
                 What::Poke(n, by, on) => if p.may("layer") && self.pokes.len() < 64 { self.pokes.push((n, by, on)); },
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
-                What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
+                What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { if let Some(s)=p.ext.platform.as_mut(){s.pending=None;} self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
                 What::Hints(_, k, items) => {
@@ -1742,9 +1778,15 @@ impl Host {
                     if !p.visible() { p.bar = Line { icon: 0xE7BA, color: Some(0xFF9F0A), ..Default::default() }; }
                 }
                 // 重新载入；反复出问题时 Link 会拒绝启动
-                What::Dead => { p.ext.clear_live(); p.next = Some(Instant::now()); },
+                What::Dead => {
+                    lost_service |= p.services().next().is_some();
+                    self.watches_removed |= p.ext.platform.is_some();
+                    p.ext.clear_live();
+                    p.next = Some(Instant::now());
+                },
             }
         }
+        if lost_service { self.signal("plugins.changed","{}"); }
         (changed, frame)
     }
 }

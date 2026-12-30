@@ -35,7 +35,7 @@ const LOST: u128 = 220;
 
 /// 要改的几项；gone 是拿掉
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Put { pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>,
+pub struct Put { pub files:Option<bool>,pub opacity:Option<f32>,pub scale:Option<f32>,pub rotate:Option<f32>,pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>,
     /** 外层是本次是否更新，内层为空恢复跟随 */ pub material: Option<Option<u8>>, pub alpha: Option<Option<f32>>, pub blur: Option<Option<f32>>,
     /** 鼠标离多近时告诉插件，0 是不用 */ pub near: Option<f32>, /** 放在哪块屏，空的是主位 */ pub screen: Option<String>, pub gone: bool }
 impl Put {
@@ -43,7 +43,7 @@ impl Put {
     pub fn join(&mut self, n: &mut Put) -> bool {
         if self.name != n.name || self.gone || n.gone { return false; }
         macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { self.$k = n.$k.take(); })* } }
-        over!(x y w h draw hit deep glass material alpha blur near screen);
+        over!(x y w h draw hit deep glass material alpha blur near screen files opacity scale rotate);
         true
     }
 }
@@ -99,6 +99,7 @@ impl Appearance {
 }
 
 pub struct Layer {
+    pub takes_files:bool, opacity:f32, zoom:f32, rotation:f32,
     appearance: Appearance,
     /// 放在哪块屏，空的是主位；见 view::tag
     screen: String,
@@ -183,7 +184,7 @@ impl Layer {
         self.surf.patch(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |px, _| px.fill(0));
         (self.dirty, self.reel) = (true, Reel::default());
     }
-    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
+    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { if self.takes_files{crate::drop::watch(s.hwnd,crate::drop::Accept::Files);} (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
     /// 换到缩放不同的屏
     fn fit(&mut self, g: &Gfx, scale: f32) {
         if self.surf.scale == scale && !self.stale { return; }
@@ -202,7 +203,7 @@ impl Layer {
     }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { appearance: Appearance::default(), screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
+        Some(Layer { takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
     }
 }
 
@@ -528,6 +529,19 @@ impl App {
             }
             l.dirty |= was.2 != l.glass;
             l.dirty |= l.appearance.update(&p);
+            if let Some(want)=p.files{
+                let allow=want && self.plugins.list.iter().any(|x|x.id==plug&&x.api>=11&&x.may("files"));
+                if allow!=l.takes_files{
+                    l.takes_files=allow;
+                    if allow{crate::drop::watch(l.surf.hwnd,crate::drop::Accept::Files);}
+                    else{unsafe{let _=windows::Win32::System::Ole::RevokeDragDrop(l.surf.hwnd);}}
+                }
+            }
+            let old=(l.opacity,l.zoom,l.rotation);
+            l.opacity=p.opacity.unwrap_or(l.opacity).clamp(0.,1.);
+            l.zoom=p.scale.unwrap_or(l.zoom).clamp(0.001,8.);
+            l.rotation=p.rotate.unwrap_or(l.rotation).rem_euclid(360.);
+            l.dirty |= old!=(l.opacity,l.zoom,l.rotation);
             l.near = p.near.unwrap_or(l.near).clamp(0.0, 4000.0);
             if let Some(d) = p.draw.filter(|d| *d != l.draw) { (l.draw, l.dirty) = (d, true); }
             l.dirty |= l.size != size;
@@ -578,7 +592,7 @@ impl App {
             let (x, y) = pos(q, s, l.at);
             let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
             let was_shown = l.surf.shown.get();
-            let reel = (l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| crate::panel::pic_file(&p.id, &p.dir, f).map_or(0, |f| self.icons.pic_stamp(&f.to_string_lossy()).0)).collect::<Vec<_>>());
+            let reel = (l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| crate::panel::pic_file(&p.id, &p.dir, f).map_or(0, |f| self.icons.pic_stamp(&f.to_string_lossy()).0)).collect::<Vec<_>>());
             if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
                 l.surf.place(x, y, size.0, size.1);
                 l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
@@ -617,14 +631,14 @@ impl App {
                 })
             } else { 0 };
             let pick = l.pick.is_some();
-            l.surf.draw(&self.g, |g| {
+            l.surf.draw_a(&self.g,(l.opacity*255.).round() as u8, |g| {
                 if let Some(r) = glass {
                     // 明确指定材质时，整套风格的描边、渐变等不再覆盖它。
                     if l.appearance.material.is_some() { g.glass_plate(full, r, look); }
                     else { g.plate(full, r, look); }
                 }
                 g.ink.set(ink);
-                canvas::draw(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None });
+                g.transformed(full,l.zoom,l.rotation,||canvas::draw(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None }));
                 g.ink.set(0);
                 if pick {
                     let r = glass.unwrap_or(12.0);
@@ -931,7 +945,7 @@ mod tests {
     }
     fn test_layer() -> Layer {
         Layer {
-            appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
+            takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
             draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),
             grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None,
         }

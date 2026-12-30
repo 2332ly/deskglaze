@@ -170,6 +170,12 @@ pub const NOTE_USAGE: usize = 69;
 pub const NOTE_MIXER: usize = 70;
 pub const NOTE_FILE_SEARCH: usize = 71;
 pub const NOTE_BLUETOOTH: usize = 72;
+pub const NOTE_LOCK: usize=73;
+pub const NOTE_UNLOCK: usize=74;
+pub const NOTE_RESUME: usize=75;
+pub const NOTE_SUSPEND: usize=76;
+pub const NOTE_ATTACH: usize=77;
+pub const NOTE_DETACH: usize=78;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -366,7 +372,18 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
             if view::follows() { emit(Ev::Text) }
         }
-        WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
+        WM_WTSSESSION_CHANGE => match wp.0 {
+            7=>emit(Ev::Note(NOTE_LOCK)),8=>emit(Ev::Note(NOTE_UNLOCK)),_=>{}
+        },
+        WM_DEVICECHANGE if APP_CTL.get()==Some(&(h.0 as isize))=>match wp.0 {
+            0x8000=>emit(Ev::Note(NOTE_ATTACH)),0x8004=>emit(Ev::Note(NOTE_DETACH)),_=>{}
+        },
+        WM_POWERBROADCAST => {
+            if APP_CTL.get()==Some(&(h.0 as isize)){
+                match wp.0 {4=>emit(Ev::Note(NOTE_SUSPEND)),18=>emit(Ev::Note(NOTE_RESUME)),_=>{}}
+            }
+            emit(Ev::Power); return LRESULT(1);
+        }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { sys::mic_restore(); shutdown_clean(false); } }

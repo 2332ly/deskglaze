@@ -553,6 +553,21 @@ impl Gfx {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
         unsafe { self.rt.PushLayer(&q, None); std::mem::ManuallyDrop::drop(&mut q.geometricMask); }
     }
+    /// 只变换画布内容，不改变图层窗口大小。
+    pub fn transformed(&self,r:R,k:f32,degrees:f32,draw:impl FnOnce()){
+        if k==1.0 && degrees==0.0 {return draw()}
+        let (x,y)=(r.x+r.w*0.5,r.y+r.h*0.5);
+        let (s,c)=degrees.to_radians().sin_cos();
+        let (a,b)=(c*k,s*k);
+        let local=Matrix3x2{M11:a,M12:b,M21:-b,M22:a,M31:x-x*a+y*b,M32:y-x*b-y*a};
+        unsafe {
+            let mut old=Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            self.rt.SetTransform(&(local*old));
+            draw();
+            self.rt.SetTransform(&old);
+        }
+    }
     /// f 里画的东西绕 (x, y) 整体放大 k 倍
     pub fn zoom(&self, (x, y): (f32, f32), k: f32, f: impl FnOnce()) {
         if self.dry.get() || (k - 1.0).abs() < 0.0005 { return f(); }
