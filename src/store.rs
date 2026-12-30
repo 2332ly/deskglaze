@@ -6,14 +6,19 @@
 use crate::catalog::{self, Pick, StoreDoc};
 use crate::dist::{self, Role};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// 设置窗口里这一页的标识；下载源的选择也以它为名存在配置里
 pub const PAGE: &str = ":store";
+/// 商店插件详情子页前缀（如 ":store:paper-plane"）
+pub const DETAIL: &str = ":store:";
+pub fn detail_page(id: &str) -> String { format!("{DETAIL}{id}") }
+pub fn detail_id(page: &str) -> Option<&str> { page.strip_prefix(DETAIL).filter(|s| !s.is_empty()) }
+pub fn in_store(page: Option<&str>) -> bool { page.is_some_and(|s| s == PAGE || detail_id(s).is_some()) }
 /// 下载源：自动、GitHub、jsDelivr、加速 1、加速 2、自定义
 pub const SOURCES: [&str; 6] = ["source.auto", "GitHub", "jsDelivr", "source.mirror1", "source.mirror2", "source.custom"];
 pub const REPO: &str = "perfree/deskglaze-plugins";
@@ -50,10 +55,26 @@ pub enum Have { No, Same, Differs, /** 装着的比目录里的新 */ Newer, /**
 #[derive(Clone, Debug, PartialEq)]
 pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have, /** 签名目录里选中的版本；旧清单没有 */ pub pick: Option<Pick>, /** 要更新的程序才能用 */ pub old: bool, /** 精选里排第几 */ pub best: Option<usize>, /** 装过多少次，没有数据是 0 */ pub installs: u64, /** 从商店装好以后，主人改过 */ pub touched: bool }
-#[derive(Default)]
-pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Vec<(String, Instant)>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant>, /** 只能看：目录过期了，或者只有旧清单 */ pub look: bool, /** 装着的里面被撤销的 (插件, 原因) */ pub banned: Vec<(String, String)>, /** 等主人再点一次确认的，见 catalog::key */ pub ask: String, /** 上次安装、更新失败的原因 */ pub oops: String }
-pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), kinds: vec![], top: String::new(), when: None, look: false, banned: vec![], ask: String::new(), oops: String::new() });
+pub struct Entry { pub id: String, pub name: String, pub desc: String, pub about: Vec<String>, pub notes: Vec<String>, pub news: Vec<String>, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 严格比对用版本键，不因 24 字符截断碰撞 */ pub version_key: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have, /** 签名目录里选中的版本；旧清单没有 */ pub pick: Option<Pick>, /** 要更新的程序才能用 */ pub old: bool, /** 精选里排第几 */ pub best: Option<usize>, /** 装过多少次，没有数据是 0 */ pub installs: u64, /** 从商店装好以后，主人改过 */ pub touched: bool }
+#[derive(Clone, Default)]
+pub struct Shop { pub list: Arc<Vec<Entry>>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Arc<Vec<String>>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Arc<Vec<(String, Instant)>>, pub busy: Option<String>, tag: String, kinds: Arc<Vec<Kind>>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant>, /** 只能看：目录过期了，或者只有旧清单 */ pub look: bool, /** 装着的里面被撤销的 (插件, 原因) */ pub banned: Arc<Vec<(String, String)>>, /** 等主人再点一次确认的，见 catalog::key */ pub ask: String, /** 上次安装、更新失败的原因及归属插件 ID */ pub oops: String, pub oops_id: String, /** 当前目录身份（用于语言热切换时防止跨版本覆盖） */ doc_id: String }
+pub static SHOP: LazyLock<Mutex<Shop>> = LazyLock::new(|| Mutex::new(Shop::default()));
+
+/// 当前是否正等待指定插件的二次风险确认
+fn has_ask_for_in(s: &Shop, id: &str) -> bool {
+    !s.ask.is_empty() && s.ask.starts_with(id) && s.ask.as_bytes().get(id.len()) == Some(&b' ')
+}
+pub fn has_ask_for(id: &str) -> bool {
+    has_ask_for_in(&SHOP.lock().unwrap(), id)
+}
+/// 清理商店二次风险确认态；若传入 keep_id 且当前正等待该插件确认则保留
+fn clear_ask_in(s: &mut Shop, keep_id: Option<&str>) {
+    if s.ask.is_empty() { return; }
+    if !keep_id.is_some_and(|id| has_ask_for_in(s, id)) { s.ask.clear(); }
+}
+pub fn clear_ask(keep_id: Option<&str>) {
+    clear_ask_in(&mut SHOP.lock().unwrap(), keep_id);
+}
 
 fn old_dir() -> PathBuf { crate::config::dir().join("plugins-old") }
 fn old_pics() -> PathBuf { crate::config::dir().join("store-cache") }
@@ -100,10 +121,14 @@ impl Shop {
         v.push(OTHER);
         v.into_iter().map(|k| (k.into(), self.label(k), used.iter().filter(|u| **u == k).count())).collect()
     }
-    /// 名称、说明、作者、分类里包含每一个搜索词；pick：空是全部，HAVE 是已安装，其他是分类
+    /// 名称、说明、简介、备注、作者、分类里包含每一个搜索词；pick：空是全部，HAVE 是已安装，其他是分类
     pub fn fits(&self, e: &Entry, pick: &str, find: &str) -> bool {
-        let all = format!("{} {} {} {} {} {}", e.name, e.desc, e.by, e.id, e.kind, self.label(&e.kind)).to_lowercase();
-        (match pick { "" => true, HAVE => e.have != Have::No, BEST => e.best.is_some(), k => e.kind == k }) && find.to_lowercase().split_whitespace().all(|w| all.contains(w))
+        let ok_tab = match pick { "" => true, HAVE => e.have != Have::No, BEST => e.best.is_some(), k => e.kind == k };
+        if !ok_tab { return false; }
+        let q = find.trim();
+        if q.is_empty() { return true; }
+        let all = format!("{} {} {} {} {} {} {} {}", e.name, e.desc, e.about.join(" "), e.notes.join(" "), e.by, e.id, e.kind, self.label(&e.kind)).to_lowercase();
+        q.to_lowercase().split_whitespace().all(|w| all.contains(w))
     }
 }
 
@@ -111,10 +136,13 @@ struct Index { tag: String, time: u64, top: String, kinds: Vec<Kind>, list: Vec<
 fn parse(s: &str) -> Option<Index> { parse_in(crate::lang::code(), s) }
 fn parse_in(code: &str, s: &str) -> Option<Index> {
     let (mut tag, mut time, mut top, mut kinds, mut v) = (String::new(), 0, String::new(), Vec::<Kind>::new(), Vec::<Entry>::new());
+    // 跟踪当前条目是否已读到当前语言的多行 about/note/news，防止中英混拼
+    let mut loc_mask = 0u8;
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
-            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: OTHER.into(), run: false, version: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false, best: None, installs: 0, touched: false });
+            loc_mask = 0;
+            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), about: vec![], notes: vec![], news: vec![], by: String::new(), kind: OTHER.into(), run: false, version: String::new(), version_key: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false, best: None, installs: 0, touched: false });
             continue;
         }
         let (k, x) = l.split_once('=')?;
@@ -124,17 +152,31 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
             if let (Some(c), Some(k)) = (k.strip_prefix("tag."), kinds.last_mut()) { k.names.push((c.into(), x.trim().chars().take(24).collect())); }
         }
         // name.en= 这样的行只在对应语言下使用；清单里排在原文后面，直接盖掉
-        let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None => k };
+        let (k, is_loc) = match k.split_once('.') { Some((k, c)) if c == code => (k, true), Some(_) => continue, None => (k, false) };
+        let push_prose = |dst: &mut Vec<String>, bit: u8, max_lines: usize, max_chars: usize, mask: &mut u8| {
+            let line: String = x.chars().filter(|c| !c.is_control()).take(max_chars).collect();
+            let line = line.trim();
+            if line.is_empty() { return; }
+            if is_loc {
+                if (*mask & bit) == 0 { dst.clear(); *mask |= bit; }
+            } else if (*mask & bit) != 0 {
+                return;
+            }
+            if dst.len() < max_lines { dst.push(line.to_string()); }
+        };
         match (k, v.last_mut()) {
             ("ref", None) => tag = x.into(),
             ("time", None) => time = x.parse().ok()?,
             ("top", None) => top = x.into(),
             ("author", Some(e)) => e.by = x.chars().take(24).collect(),
             ("name", Some(e)) => e.name = x.chars().take(24).collect(),
-            ("desc", Some(e)) => e.desc = x.into(),
+            ("desc", Some(e)) => e.desc = x.chars().filter(|c| !c.is_control()).take(400).collect(),
+            ("about", Some(e)) => push_prose(&mut e.about, 1, 8, 400, &mut loc_mask),
+            ("note", Some(e)) => push_prose(&mut e.notes, 2, 6, 320, &mut loc_mask),
+            ("news", Some(e)) => push_prose(&mut e.news, 4, 6, 320, &mut loc_mask),
             ("tag", Some(e)) => e.kind = kind(x),
             ("run", Some(e)) => e.run = x == "1",
-            ("version", Some(e)) => e.version = crate::plugin::ver(x),
+            ("version", Some(e)) => { e.version = crate::plugin::ver(x); e.version_key = crate::plugin::ver_key(x); }
             ("api", Some(e)) => e.api = x.parse().unwrap_or(0),
             ("permissions", Some(e)) => e.perms = crate::plugin::perms(x),
             // 图片只在商店里显示，不随插件安装
@@ -187,8 +229,22 @@ fn check(e: &mut Entry) -> Have {
     if !d.join("plugin.ini").is_file() { return Have::No; }
     if e.files.iter().all(|f| fits(&d.join(&f.name), &f.sha)) { Have::Same } else { Have::Differs }
 }
+/// 装着的比目录里的新但已被撤销时，特判为 Differs 以便安装较旧的可用版本
+fn apply_banned_have(have: Have, id: &str, banned: &[(String, String)]) -> Have {
+    if have == Have::Newer && banned.iter().any(|b| b.0 == id) { Have::Differs } else { have }
+}
+/// 异步核对/安装写回时的包身份精确匹配（兼顾旧清单 files 与签名目录 pack.sha）
+fn same_entry_pkg(a: &Entry, ver: &str, files: &[File], pack_sha: Option<&str>) -> bool {
+    a.version == ver && a.files == files && a.pick.as_ref().map(|p| p.pack.sha.as_str()) == pack_sha
+}
 /// 第几次核对；装好、卸载了插件也加一，还没做完的那次就作废
 static TURN: AtomicU32 = AtomicU32::new(0);
+/// 实际发生安装/卸载导致本地磁盘插件变化时的代次，防止后台清单刷新覆盖最新已装状态
+static DISK_TURN: AtomicU32 = AtomicU32::new(0);
+/// 界面语言切换代次，防止慢速旧语言后台任务覆盖新语言目录
+static LANG_TURN: AtomicU64 = AtomicU64::new(0);
+/// 目录版本提交代次，防止 relocalize 覆盖并发完成的在线新目录
+static CAT_TURN: AtomicU64 = AtomicU64::new(0);
 /// 在后台重新核对已装的插件，好了重画设置窗口。要把每个文件读一遍，插件多时得一两秒，不能在界面线程上做；
 /// 核对时也不占着 SHOP，界面随时要用。商店还没打开过时，先用上次存下的清单，不联网
 pub fn scan(ui: isize) {
@@ -198,13 +254,29 @@ pub fn scan(ui: isize) {
         let _one = ONE.lock().unwrap();
         // 连着点了几下，只做最后一次
         if TURN.load(SeqCst) != n { return; }
-        let mut v = SHOP.lock().unwrap().list.clone();
-        if v.is_empty() { warm(); return tell(ui, crate::NOTE_PICS); }
-        for e in &mut v { e.have = check(e); }
+        let (list, banned) = {
+            let s = SHOP.lock().unwrap();
+            ((*s.list).clone(), (*s.banned).clone())
+        };
+        if list.is_empty() { warm(); return tell(ui, crate::NOTE_PICS); }
+        let mut checked = Vec::with_capacity(list.len());
+        for mut e in list {
+            let (orig_ver, orig_files, orig_sha) = (e.version.clone(), e.files.clone(), e.pick.as_ref().map(|p| p.pack.sha.clone()));
+            let raw_have = check(&mut e);
+            e.have = apply_banned_have(raw_have, &e.id, &banned);
+            checked.push((orig_ver, orig_files, orig_sha, raw_have, e));
+        }
         {
             let mut s = SHOP.lock().unwrap();
             if TURN.load(SeqCst) != n { return; }
-            for e in v { if let Some(x) = s.list.iter_mut().find(|x| x.id == e.id && x.version == e.version && x.files == e.files) { (x.have, x.pick, x.touched) = (e.have, e.pick, e.touched); } }
+            let cur_banned = Arc::clone(&s.banned);
+            let list = Arc::make_mut(&mut s.list);
+            for (orig_ver, orig_files, orig_sha, raw_have, e) in checked {
+                let have = apply_banned_have(raw_have, &e.id, &cur_banned);
+                if let Some(x) = list.iter_mut().find(|x| x.id == e.id && same_entry_pkg(x, &orig_ver, &orig_files, orig_sha.as_deref())) {
+                    (x.have, x.pick, x.touched) = (have, e.pick, e.touched);
+                }
+            }
         }
         tell(ui, crate::NOTE_PICS);
     });
@@ -310,7 +382,7 @@ fn pics(mut left: Vec<Want>) {
     let _ = std::fs::create_dir_all(&d);
     let mark = |v: &mut Vec<Want>| v.retain(|w| {
         let ok = std::fs::read(pic(&w.file)).is_ok_and(|b| sha(&b) == w.file.sha);
-        if ok { touch(&pic(&w.file)); SHOP.lock().unwrap().pics.push(w.file.sha.clone()); }
+        if ok { touch(&pic(&w.file)); Arc::make_mut(&mut SHOP.lock().unwrap().pics).push(w.file.sha.clone()); }
         !ok
     });
     // 旧缓存里有同一张就不用下载
@@ -334,8 +406,9 @@ fn pics(mut left: Vec<Want>) {
         mark(&mut left);
     }
     let mut s = SHOP.lock().unwrap();
-    s.fail.retain(|x| x.1.elapsed() < AGAIN);
-    s.fail.extend(left.iter().map(|w| (format!("{}{}", w.src, w.file.sha), Instant::now())));
+    let fail = Arc::make_mut(&mut s.fail);
+    fail.retain(|x| x.1.elapsed() < AGAIN);
+    fail.extend(left.iter().map(|w| (format!("{}{}", w.src, w.file.sha), Instant::now())));
 }
 /// 删掉清单里已经没有的图片
 fn tidy(list: &[Entry]) {
@@ -343,7 +416,7 @@ fn tidy(list: &[Entry]) {
     for f in std::fs::read_dir(pic_dir()).into_iter().flatten().flatten() { if f.file_name() != INDEX && !f.path().extension().is_some_and(|e| e == "part") && !keep.contains(&f.path()) { let _ = std::fs::remove_file(f.path()); } }
     // 图片越来越多时只留最近看过的，再看到时重新下载
     let gone = thin(&pic_dir(), PICS_MAX, is_sum);
-    SHOP.lock().unwrap().pics.retain(|s| !gone.iter().any(|g| g.starts_with(s.as_str())));
+    Arc::make_mut(&mut SHOP.lock().unwrap().pics).retain(|s| !gone.iter().any(|g| g.starts_with(s.as_str())));
     if pic_dir() != old_pics() { drop_old(&old_pics(), &pic_dir(), &keep.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>()); }
 }
 /// 商店图片一共最多占多少
@@ -385,49 +458,123 @@ pub(crate) fn thin(d: &Path, max: u64, mine: impl Fn(&str) -> bool) -> Vec<Strin
 }
 
 const INDEX: &str = "index.txt";
-/// first：只在还没有清单时放上去，不盖掉刚取回来的
-fn show(x: &Index, first: bool) {
-    let mut list = x.list.clone();
-    for e in &mut list { e.have = check(e); }
-    let mut s = SHOP.lock().unwrap();
-    if first && !s.list.is_empty() { return; }
-    (s.tag, s.top, s.kinds, s.list) = (x.tag.clone(), x.top.clone(), x.kinds.clone(), list);
-    // 有了签名目录，旧清单就只能看
-    s.look = dist::on(Role::Store);
-}
-fn show_signed(g: &dist::Good<StoreDoc>, first: bool) {
-    let root = crate::config::dir();
-    let (mut list, banned) = (g.doc.list(crate::lang::code()), g.doc.banned(&root));
-    for e in &mut list {
-        e.have = check(e);
-        // 装着的那个被撤销了：旧一点的也可以换上
-        if e.have == Have::Newer && banned.iter().any(|b| b.0 == e.id) { e.have = Have::Differs; }
-        if !g.late { catalog::claim(&root, e); }
+/// first：只在还没有清单时放上去，不盖掉刚取回来的；磁盘状态或语言在核对期间变化时自动重检重译
+fn show_raw(text: &str, first: bool) -> Option<Index> {
+    if first && !SHOP.lock().unwrap().list.is_empty() { return None; }
+    let doc_id = format!("l:{}", sha(text.as_bytes()));
+    for _ in 0..8 {
+        let dt = DISK_TURN.load(SeqCst);
+        let lt = LANG_TURN.load(SeqCst);
+        let code = crate::lang::code();
+        let mut x = parse_in(code, text)?;
+        for e in &mut x.list { e.have = check(e); }
+        let mut s = SHOP.lock().unwrap();
+        if first && !s.list.is_empty() { return Some(x); }
+        if DISK_TURN.load(SeqCst) != dt || LANG_TURN.load(SeqCst) != lt { continue; }
+        CAT_TURN.fetch_add(1, SeqCst);
+        (s.tag, s.top, s.kinds, s.list, s.doc_id) = (x.tag.clone(), x.top.clone(), Arc::new(x.kinds.clone()), Arc::new(x.list.clone()), doc_id);
+        // 有了签名目录，旧清单就只能看
+        s.look = dist::on(Role::Store);
+        return Some(x);
     }
-    let mut s = SHOP.lock().unwrap();
-    if first && !s.list.is_empty() { return; }
-    (s.tag, s.top, s.kinds, s.list, s.banned, s.look) = (String::new(), g.doc.top(), g.doc.kinds(), list, banned, g.late);
+    None
 }
-fn kept_old() -> Option<Index> { std::fs::read_to_string(old_pics().join(INDEX)).ok().and_then(|t| parse(&t)) }
+fn show_signed(g: &dist::Good<StoreDoc>, first: bool) -> bool {
+    if first && !SHOP.lock().unwrap().list.is_empty() { return true; }
+    let root = crate::config::dir();
+    let doc_id = format!("s:{}:{}", g.serial, g.sha);
+    for _ in 0..8 {
+        let dt = DISK_TURN.load(SeqCst);
+        let lt = LANG_TURN.load(SeqCst);
+        let code = crate::lang::code();
+        let (mut list, banned) = (g.doc.list(code), g.doc.banned(&root));
+        for e in &mut list {
+            e.have = apply_banned_have(check(e), &e.id, &banned);
+            if !g.late { catalog::claim(&root, e); }
+        }
+        let mut s = SHOP.lock().unwrap();
+        if first && !s.list.is_empty() { return true; }
+        if DISK_TURN.load(SeqCst) != dt || LANG_TURN.load(SeqCst) != lt { continue; }
+        CAT_TURN.fetch_add(1, SeqCst);
+        (s.tag, s.top, s.kinds, s.list, s.banned, s.look, s.doc_id) = (String::new(), g.doc.top(), Arc::new(g.doc.kinds()), Arc::new(list), Arc::new(banned), g.late, doc_id);
+        return true;
+    }
+    false
+}
+fn kept_old_raw() -> Option<String> { std::fs::read_to_string(old_pics().join(INDEX)).ok() }
 /// 取签名目录。取不到就继续用上次的
 fn refresh_signed(ui: isize, src: usize, own: &str, asked: bool) {
     let kept = dist::cached::<StoreDoc>();
-    match &kept { Some(g) => show_signed(g, false), None => if let Some(x) = kept_old() { show(&x, false) } }
+    match &kept { Some(g) => { let _ = show_signed(g, false); } None => if let Some(t) = kept_old_raw() { let _ = show_raw(&t, false); } }
     tell(ui, crate::NOTE_STORE);
     let r = dist::latest::<StoreDoc>(src, own, asked);
-    if let Ok(g) = &r { show_signed(g, false); }
+    let shown = r.as_ref().is_ok_and(|g| show_signed(g, false));
     let mut s = SHOP.lock().unwrap();
     s.loading = false;
     match r {
-        Ok(_) => { s.when = Some(Instant::now()); let list = s.list.clone(); drop(s); tidy(&list); }
+        Ok(_) => {
+            if shown {
+                s.when = Some(Instant::now());
+                let list = Arc::clone(&s.list);
+                drop(s);
+                tidy(&list);
+            }
+        }
         Err(dist::Bad::Net) => s.err = if s.list.is_empty() { t!("store.err.list") } else { t!("store.err.old") }.into(),
         Err(e) => s.err = e.text().into(),
     }
 }
 /// 插件页也要用分类和还有几个没装
 fn warm() {
-    if dist::on(Role::Store) { if let Some(g) = dist::cached::<StoreDoc>() { return show_signed(&g, true); } }
-    if let Some(x) = kept_old() { show(&x, true); }
+    if dist::on(Role::Store) { if let Some(g) = dist::cached::<StoreDoc>() { let _ = show_signed(&g, true); return; } }
+    if let Some(t) = kept_old_raw() { let _ = show_raw(&t, true); }
+}
+/// 仅在语言代次、目录提交代次与目录身份完全一致时，原地刷新当前目录中同版本条目的本地化展示字段，绝不覆盖结构与状态字段
+fn apply_relocalize_in(s: &mut Shop, turns: (&AtomicU64, u64, &AtomicU64, u64), doc_id: &str, kinds: Vec<Kind>, fresh: &[Entry]) -> bool {
+    let (lang_turn, lt, cat_turn, ct) = turns;
+    if lang_turn.load(SeqCst) != lt || cat_turn.load(SeqCst) != ct || s.doc_id.is_empty() || s.doc_id != doc_id {
+        return false;
+    }
+    s.kinds = Arc::new(kinds);
+    for e in Arc::make_mut(&mut s.list) {
+        if let Some(f) = fresh.iter().find(|f| f.id == e.id && f.version_key == e.version_key) {
+            e.name = f.name.clone();
+            e.desc = f.desc.clone();
+            e.by = f.by.clone();
+            e.about = f.about.clone();
+            e.notes = f.notes.clone();
+            e.news = f.news.clone();
+        }
+    }
+    true
+}
+/// 切换界面语言后，直接用本地已缓存的清单原地重算各条目的本地化展示文案，无竞态且无需联网
+pub fn relocalize(ui: isize) {
+    // 即使当前目录尚未加载完成也先推进语言代次，确保在途首次加载写回前重按新语言生成
+    let lt = LANG_TURN.fetch_add(1, SeqCst) + 1;
+    let (ct, want_doc) = {
+        let s = SHOP.lock().unwrap();
+        if s.list.is_empty() || s.doc_id.is_empty() { return; }
+        (CAT_TURN.load(SeqCst), s.doc_id.clone())
+    };
+    let _ = go(ui, move || {
+        if LANG_TURN.load(SeqCst) != lt || CAT_TURN.load(SeqCst) != ct { return; }
+        let code = crate::lang::code();
+        let loaded = if want_doc.starts_with("s:") {
+            dist::cached::<StoreDoc>().map(|g| (format!("s:{}:{}", g.serial, g.sha), g.doc.kinds(), g.doc.list(code)))
+        } else if want_doc.starts_with("l:") {
+            kept_old_raw().and_then(|t| {
+                let id = format!("l:{}", sha(t.as_bytes()));
+                let x = parse_in(code, &t)?;
+                Some((id, x.kinds, x.list))
+            })
+        } else {
+            None
+        };
+        let Some((doc_id, kinds, fresh)) = loaded else { return };
+        let mut s = SHOP.lock().unwrap();
+        apply_relocalize_in(&mut s, (&LANG_TURN, lt, &CAT_TURN, ct), &doc_id, kinds, &fresh);
+    });
 }
 /// 最新的清单 (内容, 是否可能过时)。都来自 GitHub 或 jsDelivr
 fn latest() -> Option<(String, bool)> {
@@ -452,29 +599,34 @@ pub fn refresh(ui: isize, force: bool, gap: u64, src: usize, own: &str) {
         let mut s = SHOP.lock().unwrap();
         if s.loading || s.busy.is_some() || !force && s.when.is_some_and(|t| t.elapsed() < Duration::from_secs(gap)) { return; }
         (s.loading, s.err) = (true, String::new());
-        s.fail.clear();
+        s.ask.clear();
+        Arc::make_mut(&mut s.fail).clear();
     }
     let own = own.to_string();
     let ok = go(ui, move || {
         if dist::on(Role::Store) { return refresh_signed(ui, src, &own, force); }
         // 先显示上次的，再去取新的
-        let kept = std::fs::read_to_string(pic_dir().join(INDEX)).ok().and_then(|t| parse(&t));
-        if let Some(k) = &kept { show(k, false); tell(ui, crate::NOTE_STORE); }
+        let kept = std::fs::read_to_string(pic_dir().join(INDEX)).ok().and_then(|t| Some((parse(&t)?, t)));
+        if let Some((_, t)) = &kept { let _ = show_raw(t, false); tell(ui, crate::NOTE_STORE); }
         let new = latest();
         let (net, late) = match &new { Some((_, late)) => (true, *late), None => (false, false) };
         // 取到的可能是旧缓存：只有更新的才换上
         let best = match (new.and_then(|(t, _)| Some((parse(&t)?, t))), kept) {
-            (Some((n, _)), Some(k)) if n.time < k.time => Some(k),
-            (Some((n, t)), _) => { let _ = std::fs::create_dir_all(pic_dir()); let _ = std::fs::write(pic_dir().join(INDEX), t); Some(n) }
+            (Some((n, _)), Some((k, kt))) if n.time < k.time => Some((k, kt)),
+            (Some((n, t)), _) => { let _ = std::fs::create_dir_all(pic_dir()); let _ = std::fs::write(pic_dir().join(INDEX), &t); Some((n, t)) }
             (None, k) => k,
         };
-        if let Some(x) = &best { show(x, false); }
+        let shown = best.as_ref().and_then(|(_, t)| show_raw(t, false));
         {
             let mut s = SHOP.lock().unwrap();
             (s.loading, s.late) = (false, late);
-            if net { s.when = Some(Instant::now()); } else { s.err = if best.is_some() { t!("store.err.old") } else { t!("store.err.list") }.into(); }
+            if net {
+                if shown.is_some() { s.when = Some(Instant::now()); }
+            } else {
+                s.err = if best.is_some() { t!("store.err.old") } else { t!("store.err.list") }.into();
+            }
         }
-        if let Some(x) = best.filter(|_| net) { tidy(&x.list); }
+        if let Some(x) = shown.filter(|_| net) { tidy(&x.list); }
     });
     if !ok { SHOP.lock().unwrap().loading = false; }
 }
@@ -532,7 +684,7 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str, tally: bool) {
         // 有风险的要点两次；第二次点的必须还是同一份
         if catalog::doubt(&e) && s.ask != catalog::key(&e) { s.ask = catalog::key(&e); return; }
         s.ask.clear();
-        (s.busy, s.err, s.oops) = (Some(id.into()), String::new(), String::new());
+        (s.busy, s.oops, s.oops_id) = (Some(id.into()), String::new(), String::new());
         (e, s.tag.clone())
     };
     let own = own.to_string();
@@ -541,13 +693,22 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str, tally: bool) {
     let ok = go(ui, move || {
         let r = if e.pick.is_some() { catalog::install(&e, src, &own) } else { put(&e, |f| load(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), f.size, |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0)) };
         if first && r.is_ok() { count(&e.id); }
-        let mut s = SHOP.lock().unwrap();
-        s.busy = None;
-        if let Err(x) = r { s.err = t!("store.err.install", e.name, x); s.oops = s.err.clone(); }
-        let h = check(&mut e);
-        if h == Have::Same { s.banned.retain(|b| b.0 != e.id); }
-        TURN.fetch_add(1, SeqCst);
-        if let Some(x) = s.list.iter_mut().find(|x| x.id == e.id) { x.have = h; }
+        let (orig_ver, orig_files, orig_sha) = (e.version.clone(), e.files.clone(), e.pick.as_ref().map(|p| p.pack.sha.clone()));
+        let raw_have = check(&mut e);
+        let matched = {
+            let mut s = SHOP.lock().unwrap();
+            s.busy = None;
+            if let Err(x) = r { s.oops = t!("store.err.install", e.name, x); s.oops_id = e.id.clone(); }
+            if raw_have == Have::Same { Arc::make_mut(&mut s.banned).retain(|b| b.0 != e.id); }
+            let h = apply_banned_have(raw_have, &e.id, &s.banned);
+            DISK_TURN.fetch_add(1, SeqCst);
+            TURN.fetch_add(1, SeqCst);
+            if let Some(x) = Arc::make_mut(&mut s.list).iter_mut().find(|x| x.id == e.id && same_entry_pkg(x, &orig_ver, &orig_files, orig_sha.as_deref())) {
+                (x.have, x.pick, x.touched) = (h, e.pick, e.touched);
+                true
+            } else { false }
+        };
+        if !matched { scan(ui); }
     });
     if !ok { SHOP.lock().unwrap().busy = None; }
 }
@@ -576,14 +737,29 @@ fn aside(id: &str) -> std::io::Result<PathBuf> {
     catalog::olds::note_id(&crate::config::dir(), id, &to.file_name().unwrap_or_default().to_string_lossy());
     Ok(to)
 }
-pub fn remove(id: &str) -> bool { !id.is_empty() && !id.contains(['/', '\\', ':']) && id != ".." && id != "." && aside(id).is_ok() && {
-    catalog::forget(id);
-    let mut s = SHOP.lock().unwrap();
-    TURN.fetch_add(1, SeqCst);
-    s.banned.retain(|b| b.0 != id);
-    if let Some(e) = s.list.iter_mut().find(|e| e.id == id) { e.have = Have::No; }
-    true
-} }
+fn remove_with(shop: &Mutex<Shop>, disk_turn: &AtomicU32, turn: &AtomicU32, id: &str, do_aside: impl FnOnce(&str) -> bool, do_forget: impl FnOnce(&str)) -> bool {
+    if id.is_empty() || id.contains(['/', '\\', ':']) || id == ".." || id == "." { return false; }
+    {
+        let mut s = shop.lock().unwrap();
+        if s.busy.is_some() { return false; }
+        s.busy = Some(id.into());
+    }
+    let ok = do_aside(id);
+    if ok { do_forget(id); }
+    let mut s = shop.lock().unwrap();
+    s.busy = None;
+    if ok {
+        disk_turn.fetch_add(1, SeqCst);
+        turn.fetch_add(1, SeqCst);
+        Arc::make_mut(&mut s.banned).retain(|b| b.0 != id);
+        if s.oops_id == id { s.oops.clear(); s.oops_id.clear(); }
+        if let Some(e) = Arc::make_mut(&mut s.list).iter_mut().find(|e| e.id == id) { e.have = Have::No; }
+    }
+    ok
+}
+pub fn remove(id: &str) -> bool {
+    remove_with(&SHOP, &DISK_TURN, &TURN, id, |id| aside(id).is_ok(), catalog::forget)
+}
 
 #[cfg(test)]
 mod tests {
@@ -671,14 +847,14 @@ mod tests {
         let f = format!("file=plugin.ini|{}|5\n", "a".repeat(64));
         // 清单开头列出的分类：先后、译名都听它的
         let x = parse(&format!("ref=v\ntag=游戏\ntag.en=Games\ntag=其他\ntag=系统\ntag.en=PC\n\n[a]\ntag=游戏\n{f}[b]\ntag=新的\n{f}[c]\n{f}")).unwrap();
-        let s = Shop { kinds: x.kinds, ..Default::default() };
+        let s = Shop { kinds: x.kinds.into(), ..Default::default() };
         let used: Vec<&str> = x.list.iter().map(|e| e.kind.as_str()).collect();
         let v = s.kinds(&used);
         assert_eq!(v.iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["游戏", "系统", "音乐", "时间", "效率", "生活", "主题", "新的", "其他"]);
         assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| (k.0.as_str(), k.2)).collect::<Vec<_>>(), [("游戏", 1), ("新的", 1), ("其他", 1)]);
         assert_eq!((s.label_in("en", "游戏"), s.label_in("en", "系统"), s.label_in("zh", "游戏"), s.label_in("en", "新的")), ("Games".into(), "PC".into(), "游戏".into(), "新的".into()));
         // 旧清单没有列：用自带的先后，插件写的新分类照样有
-        let t = Shop { list: x.list.clone(), ..Default::default() };
+        let t = Shop { list: x.list.clone().into(), ..Default::default() };
         assert_eq!((t.kind_of("a", "系统"), t.kind_of("没有", "系统"), t.kind_of("没有", "")), (x.list[0].kind.clone(), "系统".into(), OTHER.into()));
         let v = Shop::default().kinds(&["新的", "音乐"]);
         assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| k.0.as_str()).collect::<Vec<_>>(), ["音乐", "新的"]);
@@ -715,6 +891,68 @@ mod tests {
         assert!(!remove("..") && !remove("") && !remove("a/b") && !remove("c:"));
     }
     #[test]
+    fn detail_routing() {
+        assert_eq!(detail_page("paper-plane"), ":store:paper-plane");
+        assert_eq!(detail_id(":store:paper-plane"), Some("paper-plane"));
+        assert_eq!(detail_id(":store:"), None);
+        assert_eq!(detail_id(":store"), None);
+        assert_eq!(detail_id("paper-plane"), None);
+        assert!(in_store(Some(PAGE)));
+        assert!(in_store(Some(":store:paper-plane")));
+        assert!(!in_store(Some("paper-plane")));
+        assert!(!in_store(None));
+        // 在完全局部的 Shop 与代次原子变量上验证卸载互斥、空闲态非法 ID 拦截及 clear_ask_in，零全局状态/磁盘副作用
+        let shop = Mutex::new(Shop::default());
+        let (local_dt, local_turn) = (AtomicU32::new(0), AtomicU32::new(0));
+        let mut demo = parse(&format!("ref=v1\ntime=7\n[demo]\nfile=plugin.ini|{}|5\n", "a".repeat(64))).unwrap().list.pop().unwrap();
+        demo.have = Have::Same;
+        {
+            let mut s = shop.lock().unwrap();
+            Arc::make_mut(&mut s.list).push(demo);
+            s.oops = "err".into();
+            s.oops_id = "demo".into();
+            Arc::make_mut(&mut s.banned).push(("demo".into(), "why".into()));
+        }
+        let (mut aside_calls, mut forget_calls) = (0usize, 0usize);
+        // 空闲态单独验证非法 ID 校验（不被 busy 掩盖）
+        for bad in ["../evil", "", "a/b", "c:", ".", ".."] {
+            assert!(!remove_with(&shop, &local_dt, &local_turn, bad, |_| { aside_calls += 1; true }, |_| { forget_calls += 1; }));
+        }
+        assert_eq!((aside_calls, forget_calls), (0, 0));
+        // 忙碌态互斥阻止卸载，回调必须为 0
+        shop.lock().unwrap().busy = Some("other".into());
+        assert!(!remove_with(&shop, &local_dt, &local_turn, "demo", |_| { aside_calls += 1; true }, |_| { forget_calls += 1; }));
+        assert_eq!((aside_calls, forget_calls), (0, 0));
+        // 空闲态正常卸载更新局部状态与局部代次
+        shop.lock().unwrap().busy = None;
+        assert!(remove_with(&shop, &local_dt, &local_turn, "demo", |_| { aside_calls += 1; true }, |_| { forget_calls += 1; }));
+        assert_eq!((aside_calls, forget_calls), (1, 1));
+        assert_eq!((local_dt.load(SeqCst), local_turn.load(SeqCst)), (1, 1));
+        {
+            let mut s = shop.lock().unwrap();
+            assert!(s.busy.is_none());
+            assert_eq!(s.list[0].have, Have::No);
+            assert!(s.oops.is_empty() && s.oops_id.is_empty() && s.banned.is_empty());
+            // 在局部 Shop 上验证 has_ask_for_in 与 clear_ask_in 生命周期
+            s.ask = "demo sha []".into();
+            assert!(has_ask_for_in(&s, "demo"));
+            assert!(!has_ask_for_in(&s, "dem"));
+            assert!(!has_ask_for_in(&s, "demo2"));
+            clear_ask_in(&mut s, Some("demo"));
+            assert!(!s.ask.is_empty());
+            clear_ask_in(&mut s, Some("other"));
+            assert!(s.ask.is_empty());
+            assert!(!has_ask_for_in(&s, "demo"));
+        }
+        // 验证撤销版本特判在 scan/install 路径中保留，且同版本不同 pack.sha 不会被旧扫描结果覆盖
+        let banned = vec![("revoked".into(), "bad".into())];
+        assert_eq!(apply_banned_have(Have::Newer, "revoked", &banned), Have::Differs);
+        assert_eq!(apply_banned_have(Have::Newer, "other", &banned), Have::Newer);
+        let entry = parse(&format!("ref=v1\ntime=7\n[demo]\nfile=plugin.ini|{}|5\n", "a".repeat(64))).unwrap().list.pop().unwrap();
+        assert!(same_entry_pkg(&entry, &entry.version, &entry.files, None));
+        assert!(!same_entry_pkg(&entry, &entry.version, &entry.files, Some("different_sha")));
+    }
+    #[test]
     fn sources() {
         assert_eq!(sha(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         for i in 0..SOURCES.len() { let v = urls(i, "", "v1", "a/plugin.ini"); assert!(v.len() >= 2 && v.iter().all(|u| u.starts_with("https://") && u.ends_with("a/plugin.ini")), "{i}"); }
@@ -724,9 +962,46 @@ mod tests {
 
     #[test]
     fn languages() {
-        let s = &format!("ref=v\n[a]\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
-        let p = |c: &str| { let x = parse_in(c, s).unwrap().list.remove(0); (x.name, x.desc, x.kind) };
-        assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), "效率".into()), ("To-do".into(), "记事".into(), "效率".into())));
+        let s = &format!("ref=v\n[a]\nauthor=示例团队\nauthor.en=Example Team\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\nabout=详细第一段\nabout=详细第二段\nabout.en=Detail one\nnote=仅存本机\nnews=修复闪退\nnews.en=Fixed crash\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
+        let zh = parse_in("zh", s).unwrap().list.remove(0);
+        let en = parse_in("en", s).unwrap().list.remove(0);
+        assert_eq!((zh.name.as_str(), zh.desc.as_str(), zh.kind.as_str()), ("待办", "记事", "效率"));
+        assert_eq!((en.name.as_str(), en.desc.as_str(), en.kind.as_str()), ("To-do", "记事", "效率"));
+        assert_eq!(zh.about, vec!["详细第一段", "详细第二段"]);
+        assert_eq!(en.about, vec!["Detail one"]);
+        assert_eq!(en.notes, vec!["仅存本机"]);
+        assert_eq!((&zh.news, &en.news), (&vec!["修复闪退".to_string()], &vec!["Fixed crash".to_string()]));
+        let shop = Shop::default();
+        assert!(shop.fits(&zh, "", "第二段"));
+        assert!(shop.fits(&zh, "", "仅存本机"));
+        assert!(!shop.fits(&zh, "", "不存在词"));
+        // 旧清单 desc 同样过滤控制字符并限制到 400 字，防止异常超长描述阻塞 UI 排版
+        let long_desc = format!("甲\x07{}", "测".repeat(450));
+        let capped = parse_in("zh", &s.replace("desc=记事", &format!("desc={long_desc}"))).unwrap().list.remove(0);
+        assert_eq!(capped.desc.chars().count(), 400);
+        assert!(!capped.desc.chars().any(char::is_control));
+        // relocalize 代次与目录身份守卫：过期语言/新目录并发写入均被拒绝，命中时仅原地刷新文案并保留状态字段
+        let mut s_box = Shop::default();
+        let mut e_zh = zh.clone();
+        e_zh.have = Have::Same;
+        s_box.list = Arc::new(vec![e_zh]);
+        s_box.banned = Arc::new(vec![("rev".into(), "why".into())]);
+        s_box.look = true;
+        s_box.ask = "a sha []".into();
+        s_box.doc_id = "s:2:deadbeef".into();
+        let (lt, ct) = (AtomicU64::new(3), AtomicU64::new(5));
+        assert!(!apply_relocalize_in(&mut s_box, (&lt, 2, &ct, 5), "s:2:deadbeef", vec![], std::slice::from_ref(&en)));
+        assert!(!apply_relocalize_in(&mut s_box, (&lt, 3, &ct, 4), "s:2:deadbeef", vec![], std::slice::from_ref(&en)));
+        assert!(!apply_relocalize_in(&mut s_box, (&lt, 3, &ct, 5), "s:1:old", vec![], std::slice::from_ref(&en)));
+        assert_eq!(s_box.list[0].name, "待办");
+        assert!(apply_relocalize_in(&mut s_box, (&lt, 3, &ct, 5), "s:2:deadbeef", vec![Kind::new("效率", "Work")], std::slice::from_ref(&en)));
+        assert_eq!(s_box.list[0].name, "To-do");
+        assert_eq!(s_box.list[0].by, "Example Team");
+        assert_eq!(s_box.list[0].about, vec!["Detail one"]);
+        assert_eq!(s_box.list[0].news, vec!["Fixed crash"]);
+        assert_eq!(s_box.list[0].have, Have::Same);
+        assert_eq!(s_box.banned.as_slice(), &[("rev".to_string(), "why".to_string())]);
+        assert!(s_box.look && s_box.ask == "a sha []");
         // 没见过的分类照原样留着，没写的归到「其他」
         let k = |t: &str| parse(&s.replace("tag=效率", t)).unwrap().list.remove(0).kind;
         assert_eq!((k("tag=主题"), k("tag=没有"), k("tag=")), ("主题".into(), "没有".into(), "其他".into()));

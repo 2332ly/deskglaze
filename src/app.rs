@@ -1207,7 +1207,7 @@ impl App {
                 _ => log(&format!("没有这种面板样式: {t}")),
             },
             ":settings" => self.open_by_code(4),
-            t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
+            t if t.starts_with(":settings:") => { let _ = self.open_plugin_settings(&t[":settings:".len()..]); }
             ":control" => self.open_by_code(1),
             ":monitor" => self.open_by_code(10),
             ":taskmgr" => tasks::launch(self.cfg.task_manager_target(), ""),
@@ -1358,6 +1358,7 @@ impl App {
             if same { self.cfg.lunar = crate::lang::zh(); }
             self.cfg.localize();
             self.plugins.load(&self.cfg, true);
+            crate::store::relocalize(self.ctl.0 as isize);
         }
         // 主题插件的设置、启用状态先更新，外观才是新的
         self.plugins.set(&self.cfg.sets);
@@ -2673,7 +2674,7 @@ impl App {
                 if self.is_pop(h) { self.pop_key(k) }
             }
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
-            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.finish_prefs(),
+            Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { let _ = self.finish_prefs(); }
             Ev::Blur(h) if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) && self.is_pop(h) => self.switcher_cancel(),
             Ev::Blur(h) => if self.is_pop(h) {
                 // 焦点跟随鼠标时，从面板移到顶栏的途中可能短暂激活后面的游戏。
@@ -2688,7 +2689,8 @@ impl App {
                 if self.layer_mouse(h, "cancel", 0) { return; }
                 if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }
                 if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
-                    return self.finish_prefs();
+                    let _ = self.finish_prefs();
+                    return;
                 }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
                 else if self.is_pop(h) && matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { self.switcher.mouse_press = None; }
@@ -2754,7 +2756,7 @@ impl App {
         if k != self.scale {
             let same = (&i.id, s) == (&self.id, self.screen);
             // 设置窗口要关掉：没写完的先存下
-            if !same { self.finish_prefs(); }
+            if !same { let _ = self.finish_prefs(); }
             let was = std::mem::replace(&mut self.scale, k);
             // 只是缩放变了：设置窗口留着，左上角不动。多半正是在里面调的
             if same {
@@ -3094,6 +3096,7 @@ impl App {
                     self.plugins.refresh(&id);
                 }
                 self.plug_tick();
+                self.sanitize_prefs_plugin_edit();
                 self.draw_prefs();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
@@ -3119,11 +3122,12 @@ impl App {
                     self.island_update();
                     self.isle_pops();
                     self.dirty_docks();
+                    self.sanitize_prefs_plugin_edit();
                     self.draw_prefs();
                     self.plug_tick();
                     self.next_toast();
                     for (t, a) in std::mem::take(&mut self.plugins.opens) {
-                        if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
+                        if let Some(id) = t.strip_prefix(":settings:") { let _ = self.open_plugin_settings_from_script(id); }
                         else { self.command(&t, &a); }
                     }
                 } else {

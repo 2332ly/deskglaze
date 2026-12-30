@@ -709,7 +709,7 @@ impl App {
         }
         let (plug, name, off) = (l.plug.clone(), l.name.clone(), l.off);
         if what == "up" && b == 1 {
-            if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) { let mut m = self.layer_menu(k); m.extend(self.plugin_menu(i)); self.at_view(p.at, |a| a.toggle(popup::Kind::Menu(m), popup::At::Point(x, y))); }
+            if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) { let mut m = self.layer_menu(k); m.extend(self.layer_plugin_menu(i, x, y)); self.at_view(p.at, |a| a.toggle(popup::Kind::Menu(m), popup::At::Point(x, y))); }
         }
         self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{:.1},\"y\":{:.1},\"button\":{b}{more}}}", crate::live::quote(&name), x - off.0, y - off.1));
         if land { self.layer_draw(); }

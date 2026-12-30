@@ -509,6 +509,17 @@ pub fn run() {
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
             "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
+            "laymenu" => {
+                let mut at = None;
+                with(|a| at = a.layers.iter().find(|l| l.plug == v).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2)));
+                let Some((h, x, y)) = at else { say(format!("没有图层 {v}")); continue };
+                *CURSOR.lock().unwrap() = Some((x, y));
+                with(|a| { a.layer_mouse(h, "down", 1); });
+                pump(30);
+                with(|a| { a.layer_mouse(h, "up", 1); });
+                *CURSOR.lock().unwrap() = None;
+                pump(300);
+            }
             // 商店：选分类、输入搜索词
             "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.into())))); pump(200); }
             "plugkind" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugKind(v.into())))); pump(200); }
@@ -811,7 +822,35 @@ pub fn run() {
             "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
             "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }
             // 目录里还没有精选和安装次数时，先放几个假的看样子
-            "storehot" => { for (i, e) in store::SHOP.lock().unwrap().list.iter_mut().enumerate() { e.installs = (i as u64 * 7919) % 23_000; e.best = ["island", "lyrics", "weather", "todo"].iter().position(|x| *x == e.id); } with(|a| a.draw_prefs()); pump(200); }
+            "storehot" => { for (i, e) in std::sync::Arc::make_mut(&mut store::SHOP.lock().unwrap().list).iter_mut().enumerate() { e.installs = (i as u64 * 7919) % 23_000; e.best = ["island", "lyrics", "weather", "todo"].iter().position(|x| *x == e.id); } with(|a| a.draw_prefs()); pump(200); }
+            // 为离屏视觉自检填充多段简介、作者备注与版本更新描述（id 或 id/up 模拟有新版本）
+            "storedemo" => {
+                let (id, mode) = v.split_once('/').unwrap_or((v, ""));
+                let mut s = store::SHOP.lock().unwrap();
+                if let Some(e) = std::sync::Arc::make_mut(&mut s.list).iter_mut().find(|e| e.id == id) {
+                    e.about = vec![
+                        "十五大百变折纸桌宠：天空、水陆、奇幻三大派系支持混编与二级折叠，最多 12 只同屏编队飞行。".into(),
+                        "内置多实例桌面机关工坊，可同时摆放风车、跳板、花环、气球与双漩涡虫洞，并与同屏桌宠联动。".into(),
+                    ];
+                    e.notes = vec![
+                        "长按折纸拖动后快速左右摇晃即可捏成纸团盲盒换模；纸飞机可向后拉动触发弹弓发射。".into(),
+                        "破坏模式与窗口角落贴纸默认关闭，可在设置页或桌面小部件右键菜单按需开启。".into(),
+                    ];
+                    e.news = vec![
+                        "新增商店详情页完整简介、作者备注与版本更新说明展示。".into(),
+                        "独立空投礼盒投递队列，7–12 只满编时烟花与礼盒不再被其他特效挤掉。".into(),
+                        "优化弹弓捏持判定与跨屏准星同步，顶栏免打扰模式保持高刷流畅。".into(),
+                    ];
+                    if mode == "up" {
+                        e.version = "1.2.5".into();
+                        e.version_key = plugin::ver_key("1.2.5");
+                        e.have = store::Have::Differs;
+                    }
+                }
+                drop(s);
+                with(|a| a.draw_prefs());
+                pump(150);
+            }
             // 模拟主人改过文件
             "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(0); pump(1500); storewait(1); }
             "storedrop" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugDrop(v.into())))); pump(300); storewait(1); say(format!("卸载 {v}: 还在={} 旧文件夹 {}", plugin::user_dir().join(v).exists(), std::fs::read_dir(config::dir().join("plugins-old")).map(|d| d.count()).unwrap_or(0))); }

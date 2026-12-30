@@ -23,6 +23,7 @@ pub struct El {
     /** Select 以紧凑下拉按钮形式显示，并可与相邻按钮/下拉并排 */ pub drop: bool,
     /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
     /** 行级预览动作（显式选行后按 Space 触发）与输入框选行变更、Esc 拦截回调（存在 sel_act 即启用默认不选行模式） */ pub preview_act: String, pub sel_act: String, pub esc_act: String,
+    /** 子级缩进与左侧导引条 */ pub indent: bool,
 }
 
 /// 等插件更新面板最多多久（毫秒）
@@ -69,7 +70,7 @@ pub fn tag(k: &str) -> Option<Tag> {
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
 /// 只有文字、没有选项的元素
 pub fn blank(tag: Tag, r: &str) -> El {
-    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new() }
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new(), indent: false }
 }
 fn read(tag: Tag, r: &str) -> Option<El> {
     let mut e = blank(tag, r);
@@ -101,6 +102,7 @@ pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
             "dim" => e.dim = true,
             "bold" => e.bold = true,
             "fit" => e.fit = true,
+            "indent" => e.indent = v != "0",
             "level" if e.tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
             "bare" if e.tag == Tag::Isle => e.bare = v != "0",
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
@@ -221,28 +223,33 @@ fn flow(v: &[El], first: usize, (x0, y, cw): (f32, f32, f32), lines: &dyn Fn(&El
         // 相邻的按钮、紧凑下拉并排，格子并排
         let inline = |x: &El| x.tag == Tag::Button || (x.tag == Tag::Select && x.drop);
         if inline(e) {
-            let run = v[i..].iter().take_while(|x| inline(x)).count();
-            for (r, c) in v[i..i + run].chunks(4).enumerate() {
-                let bw = (w - 8.0 * (c.len() - 1) as f32) / c.len() as f32;
-                for k in 0..c.len() { at.push((first + i + r * 4 + k, R::new(x + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
+            let run = v[i..].iter().take_while(|x| inline(x) && x.indent == e.indent).count();
+            let ind = e.indent && w >= 72.0;
+            let (rx, rw) = if ind { (x + 13.0, w - 13.0) } else { (x, w.max(20.0)) };
+            let cols = (((rw + 8.0) / 36.0).floor() as usize).clamp(1, 4);
+            for (r, c) in v[i..i + run].chunks(cols).enumerate() {
+                let bw = ((rw - 8.0 * (c.len() - 1) as f32) / c.len() as f32).max(16.0);
+                for k in 0..c.len() { at.push((first + i + r * cols + k, R::new(rx + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
                 y += 34.0;
             }
             i += run;
             continue;
         }
-        let run = v[i..].iter().take_while(|x| x.tag == e.tag).count();
+        let run = v[i..].iter().take_while(|x| x.tag == e.tag && (e.tag != Tag::Cell || x.indent == e.indent)).count();
         if e.tag == Tag::Cell {
             let s = &v[i..i + run];
             let n = if e.cols > 0 { e.cols } else { run.min(6) };
+            let ind = e.indent && w >= 72.0;
+            let (rx, rw) = if ind { (x + 13.0, w - 13.0) } else { (x, w.max(20.0)) };
             let h = cell_h(s);
-            for (k, _) in s.iter().enumerate() { at.push((first + i + k, R::new(x + (k % n) as f32 * w / n as f32, y + (k / n) as f32 * h, w / n as f32, h))); }
+            for (k, _) in s.iter().enumerate() { at.push((first + i + k, R::new(rx + (k % n) as f32 * rw / n as f32, y + (k / n) as f32 * h, rw / n as f32, h))); }
             y += run.div_ceil(n) as f32 * h;
             i += run;
             continue;
         }
         let h = match e.tag {
             Tag::Big => 50.0,
-            Tag::Text => lines(e, w) as f32 * (text_size(e) + 6.0) + 2.0,
+            Tag::Text => lines(e, if e.indent && w >= 72.0 { w - 13.0 } else { w.max(20.0) }) as f32 * (text_size(e) + 6.0) + 2.0,
             Tag::Row => if e.sub.is_empty() { 30.0 } else { 42.0 },
             Tag::Bar => 32.0,
             Tag::Chart => {
@@ -439,6 +446,7 @@ impl App {
         nav.clear();
         let mut typed = false;
         let mut repeats = std::collections::HashMap::new();
+        let mut last_inline_bar: Option<(f32, f32)> = None;
         for (i, r) in &l.at {
             let (e, base_r) = (&v[*i], *r);
             let r = shift(base_r);
@@ -469,6 +477,26 @@ impl App {
             let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !opt_sel && !pending && p.sel == 0 && idx == 0);
             let ink = e.color.map(|c| rgba(c, 1.0)).unwrap_or(if e.dim { fg2 } else { fg });
             let tone = e.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
+            let row_indented = e.tag == Tag::Button || (e.tag == Tag::Select && e.drop) || e.tag == Tag::Cell;
+            let card_inner = l.cards.iter().find(|c| c.has(base_r.x + 1.0, base_r.y + 1.0)).map_or(r.w, |c| c.w - 2.0 * PAD);
+            let can_indent = if row_indented { card_inner >= 72.0 } else { r.w >= 72.0 };
+            let r = if e.indent && can_indent {
+                if row_indented {
+                    let same_row = last_inline_bar.is_some_and(|(py, pr)| (base_r.y - py).abs() < 0.5 && ((base_r.x - pr).abs() < 1.0 || (base_r.x - (pr + 8.0)).abs() < 1.0));
+                    last_inline_bar = Some((base_r.y, base_r.x + base_r.w));
+                    if !same_row {
+                        g.fill(R::new(r.x - 10.5, r.y + 5.0, 2.5, (r.h - 10.0).max(8.0)), 1.25, C { a: 0.55, ..tone });
+                    }
+                    r
+                } else {
+                    last_inline_bar = None;
+                    g.fill(R::new(r.x + 2.5, r.y + 5.0, 2.5, (r.h - 10.0).max(8.0)), 1.25, C { a: 0.55, ..tone });
+                    R::new(r.x + 13.0, r.y, (r.w - 13.0).max(20.0), r.h)
+                }
+            } else {
+                last_inline_bar = None;
+                r
+            };
             let icon = |q: R, size: f32, c: C| match e.wx { Some((code, day)) => crate::weather::icon(g, q, &crate::weather::Now { temp: 0, code, day }, if g.lit() { rgba(0xF2F4F8, 1.0) } else { rgba(0x8E98A8, 1.0) }), None if e.icon != 0 => g.glyph(e.icon, q, size, c), _ => {} };
             let has = e.icon != 0 || e.wx.is_some();
             let mut hit = r;
@@ -843,5 +871,27 @@ mod tests {
         assert!(l.at[1].1.y == l.at[2].1.y && l.at[10].1.y > l.at[9].1.y && l.at[10].1.x == l.at[3].1.x);
         assert!(l.at[3..].iter().all(|a| { let c = l.cards[1]; a.1.y >= c.y && a.1.y + a.1.h <= c.y + c.h && a.1.x >= c.x && a.1.x + a.1.w <= c.x + c.w + 0.01 }));
         assert_eq!(lay(&[], 0.0, 100.0, |_, _| 1).h, 0.0);
+        // 缩进并排按钮：整行右移 13px 且等宽铺到右边缘，中间不留多余导引槽
+        let ind = parse("button 左 | indent=1\nbutton 右 | indent=1".lines());
+        let li = lay(&ind, 10.0, 300.0, |_, _| 1);
+        let (b0, b1) = (li.at[0].1, li.at[1].1);
+        assert_eq!((b0.y, b0.x), (b1.y, 10.0 + PAD + 13.0));
+        assert!((b0.w - b1.w).abs() < 0.01 && ((b1.x + b1.w) - (10.0 + 300.0 - PAD)).abs() < 0.01);
+        // 极窄栏缩进 4 按钮不产生负宽且不越界
+        let narrow = parse("button 1 | indent=1\nbutton 2 | indent=1\nbutton 3 | indent=1\nbutton 4 | indent=1".lines());
+        let ln = lay(&narrow, 0.0, 70.0, |_, _| 1);
+        let c = ln.cards[0];
+        assert!(ln.at.iter().all(|(_, r)| r.w > 0.0 && r.x >= c.x && r.x + r.w <= c.x + c.w + 0.01));
+        // 8 列缩进 Cell 在 220px 卡片上整行缩进后再切分列：不重叠、不越界；混合缩进 Cell 自动分行
+        let raw: Vec<String> = (1..=8).map(|i| format!("cell {i} | cols=8 indent=1")).chain(["cell a | cols=2".into(), "cell b | cols=2 indent=1".into()]).collect();
+        let cells = parse(raw.iter().map(String::as_str));
+        let lc = lay(&cells, 10.0, 200.0, |_, _| 1);
+        let card = lc.cards[0];
+        assert!((lc.at[0].1.x - (card.x + PAD + 13.0)).abs() < 0.01);
+        for pair in lc.at[..8].windows(2) {
+            assert!(pair[0].1.x + pair[0].1.w <= pair[1].1.x + 0.01);
+        }
+        assert!(lc.at[7].1.x + lc.at[7].1.w <= card.x + card.w - PAD + 0.01);
+        assert!(lc.at[9].1.y > lc.at[8].1.y);
     }
 }

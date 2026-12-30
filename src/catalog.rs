@@ -23,10 +23,10 @@ pub struct StoreDoc { top: Option<String>, /** 精选，按先后 */ #[serde(def
 #[derive(Clone, Debug, Deserialize)]
 struct Category { name: String, en: String }
 #[derive(Clone, Debug, Deserialize)]
-pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, releases: Vec<Release> }
+pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, #[serde(default)] about: BTreeMap<String, Vec<String>>, #[serde(default)] notes: BTreeMap<String, Vec<String>>, releases: Vec<Release> }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
+struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, #[serde(default)] news: BTreeMap<String, Vec<String>>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Source { /** 老插件：插件仓库里固定的提交 */ Legacy { repo: String, #[serde(rename = "ref")] at: String }, /** 作者自己仓库的发布 */ GithubRelease { repo: String, tag: String } }
@@ -93,8 +93,8 @@ impl Pick {
 }
 /// 能运行别的程序，等于什么都能做
 pub fn risky(e: &Entry) -> bool { e.run || e.perms.iter().any(|p| p == "run") || e.pick.as_ref().is_some_and(|p| p.caps.iter().any(|c| c == "external-open")) }
-/// 主人确认的是哪一份：插件、包、权限有一样变了就要重新确认
-pub fn key(e: &Entry) -> String { format!("{} {} {:?} {:?} {:?}", e.id, e.pick.as_ref().map_or("", |p| &p.pack.sha), e.perms, e.pick.as_ref().map(|p| &p.caps), e.have) }
+/// 主人确认的是哪一份：插件、包、权限、能力和新增权限有一样变了就要重新确认
+pub fn key(e: &Entry) -> String { format!("{} {} {:?} {:?} {:?} {:?}", e.id, e.pick.as_ref().map_or("", |p| &p.pack.sha), e.perms, e.pick.as_ref().map(|p| &p.caps), e.pick.as_ref().map(|p| &p.more), e.have) }
 /// 点了安装还要再确认一次：会运行程序、多要了权限、会盖掉主人改过的
 pub fn doubt(e: &Entry) -> bool { e.pick.as_ref().is_some_and(|p| risky(e) || e.have == Have::Edited || !p.more.is_empty()) }
 
@@ -107,9 +107,24 @@ impl StoreDoc {
             // 照发布时排的先后，第一个能用的；都不能用就列出最新的，说明要更新程序
             let r = p.releases.iter().filter(good).find(|r| r.fits()).or_else(|| p.releases.iter().find(good))?;
             let say = |m: &BTreeMap<String, String>, n: usize| m.get(code).or(m.get("zh")).map(|s| s.chars().filter(|c| !c.is_control()).take(n).collect()).unwrap_or_else(|| p.id.clone());
+            let clean_vec = |v: &[String], max_lines: usize, max_chars: usize| -> Vec<String> {
+                v.iter()
+                    .map(|s| s.chars().filter(|c| !c.is_control()).take(max_chars).collect::<String>())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(max_lines)
+                    .collect()
+            };
+            let say_list = |m: &BTreeMap<String, Vec<String>>, max_lines: usize, max_chars: usize| -> Vec<String> {
+                if let Some(v) = m.get(code) {
+                    let out = clean_vec(v, max_lines, max_chars);
+                    if !out.is_empty() { return out; }
+                }
+                m.get("zh").map(|v| clean_vec(v, max_lines, max_chars)).unwrap_or_default()
+            };
             Some(Entry {
-                id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 100), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
-                run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
+                id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 400), about: say_list(&p.about, 8, 400), notes: say_list(&p.notes, 6, 320), news: say_list(&r.news, 6, 320), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
+                run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), version_key: plugin::ver_key(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
                 best: self.featured.iter().position(|x| *x == p.id), installs: self.installs.get(&p.id).copied().unwrap_or(0), touched: false, perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
                 pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), more: vec![] }),
             })
@@ -355,6 +370,27 @@ mod tests {
         assert_eq!((e.best, e.installs), (None, 0));
         let e = doc(|v| { v["featured"] = json!(["x", "js-clock"]); v["installs"] = json!({ "js-clock": 42 }); }).list("zh").remove(0);
         assert_eq!((e.best, e.installs), (Some(1), 42));
+        // 多段简介、作者备注与按版本绑定的更新说明；新版不兼容回退旧版时，news 精确对齐选中版本
+        let rich = doc(|v| {
+            v["plugins"][0]["about"] = json!({ "zh": ["第一段简介", "第二段简介"], "en": ["Intro 1", "Intro 2"] });
+            v["plugins"][0]["notes"] = json!({ "zh": ["作者备注"], "en": ["   "] });
+            let mut hi = v["plugins"][0]["releases"][0].clone();
+            hi["version"] = json!("2.0.0");
+            hi["api"] = json!(99);
+            hi["package"]["sha256"] = json!("e".repeat(64));
+            hi["news"] = json!({ "zh": ["未来大版本更新"] });
+            let mut old = v["plugins"][0]["releases"][0].clone();
+            old["news"] = json!({ "zh": ["1.0 初始版本"], "en": ["1.0 initial"] });
+            v["plugins"][0]["releases"] = json!([hi, old]);
+        });
+        let ez = rich.list("zh").remove(0);
+        assert_eq!(ez.about, vec!["第一段简介", "第二段简介"]);
+        assert_eq!(ez.notes, vec!["作者备注"]);
+        assert_eq!(ez.news, vec!["1.0 初始版本"]);
+        let ee = rich.list("en").remove(0);
+        assert_eq!(ee.about, vec!["Intro 1", "Intro 2"]);
+        assert_eq!(ee.notes, vec!["作者备注"], "空白 en 列表应回退 zh");
+        assert_eq!(ee.news, vec!["1.0 initial"]);
     }
     #[test]
     fn choosing() {
