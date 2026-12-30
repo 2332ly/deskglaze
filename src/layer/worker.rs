@@ -177,6 +177,11 @@ impl Renderer {
 
 impl Scene {
     fn layout(&mut self, layout: Layout, ctl: HWND) {
+        // 按住时也可能切进游戏。不能等到窗口收到松手才把插件降回后台。
+        if self.game_first != layout.game_first {
+            self.game_first = layout.game_first;
+            if self.layers.iter().any(|l| l.down) { interactive(!self.game_first); }
+        }
         let before = self.cfg.render;
         self.cfg.o = layout.opts;
         self.cfg.tones = layout.tones;
@@ -435,6 +440,10 @@ fn wait_ms(now: Instant, deadlines: [Option<Instant>; 3], more: bool, painting: 
     ms.clamp(1, timeout as u128) as u32
 }
 
+fn frame_rate(game_first: bool, hz: u32) -> u32 {
+    if game_first { 20 } else { hz.clamp(60, 240) }
+}
+
 unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     OleInitialize(None)?;
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -459,6 +468,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         wide: init.wide,
         files: init.files,
         displays: vec![],
+        game_first: false,
         tall: 0,
         peers: Default::default(),
         layers: vec![],
@@ -570,9 +580,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 .iter()
                 .map(|(_, p)| p.hz)
                 .max()
-                .unwrap_or(60)
-                .clamp(60, 240);
-            next = now + Duration::from_secs_f64(1. / hz as f64);
+                .unwrap_or(60);
+            next = now + Duration::from_secs_f64(1. / frame_rate(scene.game_first, hz) as f64);
             if let Some(resume) = scene.layer_schedule.resume {
                 next = next.max(resume);
             }
@@ -613,6 +622,21 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_limits_plugin_frames_and_old_layouts_default_to_desktop() {
+        let mut layout = serde_json::to_value(test_layout()).unwrap();
+        layout.as_object_mut().unwrap().remove("game_first");
+        let old: Layout = serde_json::from_value(layout.clone()).unwrap();
+        assert!(!old.game_first);
+        assert_eq!(frame_rate(old.game_first, 144), 144);
+        layout["game_first"] = true.into();
+        let playing: Layout = serde_json::from_value(layout).unwrap();
+        assert_ne!(playing, old);
+        assert_eq!(frame_rate(playing.game_first, 240), 20);
+        assert_eq!(frame_rate(playing.game_first, 60), 20);
+        assert_eq!(frame_rate(old.game_first, 360), 240);
+    }
 
     #[test]
     fn idle_canvas_waits_for_messages_without_polling() {

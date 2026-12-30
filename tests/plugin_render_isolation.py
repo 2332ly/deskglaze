@@ -59,6 +59,43 @@ def responds(hwnd):
     return bool(ctypes.windll.user32.SendMessageTimeoutW(hwnd, 0, 0, 0, 2, 200, None))
 
 
+def check_drag_priority(proc, hwnd):
+    """Use only the test window. Never send input to the desktop or a running game."""
+    process = ctypes.c_void_p(proc._handle)
+    normal = subprocess.NORMAL_PRIORITY_CLASS
+    low = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+
+    def expect(priority):
+        deadline = time.monotonic() + .15
+        while ctypes.windll.kernel32.GetPriorityClass(process) != priority:
+            assert time.monotonic() < deadline, f"expected priority class {priority}"
+            time.sleep(.002)
+
+    def press(down):
+        message = 0x0201 if down else 0x0202  # WM_LBUTTONDOWN / WM_LBUTTONUP
+        assert ctypes.windll.user32.SendMessageTimeoutW(hwnd, message, int(down), 0x10001, 2, 400, None)
+
+    expect(low)
+    press(True)
+    expect(normal)
+    send(proc, t="event", name="@layout", data=dict(layout(), game_first=True))
+    expect(low)  # Losing priority must not depend on releasing the mouse.
+    press(False)
+    press(True)
+    until = time.monotonic() + .08
+    while time.monotonic() < until:
+        assert ctypes.windll.kernel32.GetPriorityClass(process) == low
+        time.sleep(.003)
+    press(False)
+    send(proc, t="event", name="@layout", data=dict(layout(), game_first=False))
+    time.sleep(.05)
+    press(True)
+    expect(normal)
+    press(False)
+    expect(low)
+    print("Game mode cancelled the drag boost and blocked further boosts until exit.")
+
+
 def paint(proc, ticket):
     send(proc, t="paint", data=dict(ticket=ticket, size=[512, 512], scale=1, zoom=1, ink=0,
                                     ops=[{"Rect": [[0, 0, 512, 512, 0], {"Rgb": 0xff0000}]}]))
@@ -82,7 +119,7 @@ def test(exe):
             return subprocess.Popen([str(exe.resolve()), "--plugin-host"], cwd=root,
                                     env=dict(os.environ, APPDATA=folder),
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
+                                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 
         # A panel-only worker can stop polling once it has released its last canvas.
         (root / "panel.js").write_text("// No desktop layers.\n", encoding="utf-8")
@@ -117,6 +154,7 @@ def test(exe):
                 check_pixels(a)
                 assert responds(first)
                 print("A blocked and recovered. B drew four valid frames without blocking.", a.pid, b.pid)
+                check_drag_priority(b, second)
             finally:
                 for proc in (a, b):
                     if proc.poll() is None:

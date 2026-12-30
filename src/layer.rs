@@ -350,6 +350,7 @@ struct Scene {
     dir: std::path::PathBuf,
     bridge: worker::Bridge,
     wide: bool, files: bool, tall: i32,
+    game_first: bool,
     displays: Vec<(String, Spot)>,
     peers: std::collections::HashMap<String, Vec<crate::live::PeerLayer>>,
     layers: Vec<Layer>,
@@ -363,6 +364,8 @@ struct Scene {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Layout {
     screens: Vec<Display>, opts: crate::config::Opts, tones: Option<[(u32, u32); 2]>, dark: bool, tall: i32,
+    #[serde(default)]
+    game_first: bool,
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Display { tag: String, mon: isize, rect: [i32; 4], scale: f32, hz: u32, full: bool }
@@ -391,7 +394,7 @@ pub(crate) fn test_layout() -> Layout {
     Layout {
         screens: vec![Display { tag:"test".into(), mon:0, rect:[-24000,-24000,-22720,-23280], scale:1., hz:60, full:false }],
         opts: crate::config::Opts { desk_ink:false, accent_auto:false, ..Default::default() },
-        tones:None, dark:false, tall:0,
+        tones:None, dark:false, tall:0, game_first:false,
     }
 }
 
@@ -435,6 +438,7 @@ impl App {
                 scale: p.scale, hz: p.hz, full: p.full,
             }).collect(),
             opts: self.cfg.o, tones: self.cfg.tones, dark: self.g.dark, tall: self.slot_tall(),
+            game_first: self.game.game_first,
         };
         self.plugins.live.layout(layout);
     }
@@ -1052,7 +1056,7 @@ impl Scene {
             if self.layers[k].deep && held(VK_CONTROL) { self.bridge.notice(Notice::Pick(self.layers[k].name.clone())); return true; }
             self.bridge.notice(Notice::Clear);
             self.layer_draw();
-            worker::interactive(true);
+            if !self.game_first { worker::interactive(true); }
         }
         let peers = if self.layers[k].deep && self.layers[k].down && self.layers[k].drag && !held(VK_MENU) { self.layer_peers(k) } else { vec![] };
         let l = &mut self.layers[k];

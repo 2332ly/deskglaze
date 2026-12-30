@@ -83,6 +83,7 @@ pub const T_LAYER: usize = 39;
 const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 pub const T_UPDATE: usize = 40;
 pub const T_CALDAV: usize = 51;
+const T_UI_BOOST: usize = 52;
 pub const T_SAVE: usize = 42;
 /// 收起滚轮调音量时的音量条，见 osd.rs
 pub const T_OSD: usize = 43;
@@ -692,7 +693,7 @@ pub struct App {
     pub wins: Vec<Win>,
     pub fg: isize,
     capture_paused: Option<bool>,
-    game: crate::compat::Foreground,
+    pub(crate) game: crate::compat::Foreground,
     pub mru: Vec<isize>,
     pub flash: HashSet<isize>,
     pub tray_blink: tray::UnreadBlink,
@@ -1502,10 +1503,13 @@ impl App {
         let active = !self.full && media::playing() && !sys::saver();
         let visible = active && isle.is_some() && self.isle_hears();
         // Sampling audio is independent of lyric updates and requires a visible meter.
-        let run = active && (bar.is_some() || visible && isle.is_some_and(|i| i.eq.is_some()));
-        let meter=!self.full && self.plugins.watching("spectrum") && !sys::saver();
+        let run = !self.game.game_first && active && (bar.is_some() || visible && isle.is_some_and(|i| i.eq.is_some()));
+        let meter=!self.game.game_first && !self.full && self.plugins.watching("spectrum") && !sys::saver();
         if meter!=self.plugins.meter.is_some(){
-            if meter {self.timer(T_PLUGIN_METER,67);} else {self.untimer(T_PLUGIN_METER);}
+            if meter {self.timer(T_PLUGIN_METER,67);} else {
+                self.untimer(T_PLUGIN_METER);
+                if self.game.game_first { self.plugins.signal("spectrum", "[0,0,0,0,0]"); }
+            }
             self.plugins.meter=meter.then_some([u16::MAX;5]);
         }
         crate::beat::want(run||meter);
@@ -2316,7 +2320,14 @@ impl App {
     /// 每次都重算暂停条件，覆盖启动时已全屏、同一窗口切换全屏及断开副屏。
     fn sync_capture(&mut self, settings_changed: bool) {
         let (main, rest) = (self.full_win, &self.rest);
-        let game_changed = self.game.update(self.cfg.game_mode, |id| id == main || rest.iter().any(|v| v.full_win == id));
+        let was = self.game.game_first;
+        // 在全屏游戏上主动唤出面板时，界面临时可见，仍要让出 CPU。
+        let protect = self.any_full() || self.dock.panel_game != 0 || rest.iter().any(|v| v.dock.panel_game != 0);
+        let game_changed = self.game.update(self.cfg.game_mode, protect, |id| id == main || rest.iter().any(|v| v.full_win == id));
+        if was != self.game.game_first {
+            self.publish_displays();
+            self.anim();
+        }
         if settings_changed || game_changed || self.capture_paused.is_none() {
             notify::preview::watch(&self.cfg, !self.game.active);
         }
@@ -2515,6 +2526,20 @@ impl App {
     pub fn handle(&mut self, e: Ev) {
         #[cfg(feature = "shot")]
         let _slow = crate::shot::trace(&e);
+        // 普通应用在前台时，只给直接交互留一小段优先时间。定时器不随每次鼠标移动重置。
+        match &e {
+            Ev::Move(..) | Ev::Down(..) | Ev::Dbl(..) | Ev::Wheel(..) | Ev::Key(..) | Ev::Hotkey(..) => {
+                if self.game.ui_priority(true) && unsafe { SetTimer(Some(self.ctl), T_UI_BOOST, 250, None) } == 0 {
+                    self.game.ui_priority(false);
+                }
+            }
+            Ev::Timer(T_UI_BOOST) => {
+                self.untimer(T_UI_BOOST);
+                self.game.ui_priority(false);
+                return;
+            }
+            _ => {}
+        }
         // 先找到事件属于哪块屏；不属于任何界面的（定时器、系统通知）在主位处理
         let to = match &e {
             Ev::Move(h, ..) | Ev::Leave(h) | Ev::Down(h, ..) | Ev::Up(h, ..) | Ev::Dbl(h, ..) | Ev::Wheel(h, _) | Ev::Key(h, _) | Ev::Char(h, _) | Ev::Blur(h) | Ev::Focus(h) | Ev::Cancel(h) | Ev::ImeFallback(h) | Ev::ShellDrop(h, ..) | Ev::Drop(h, ..) | Ev::Over(h, ..) | Ev::Out(h) => self.view_of(*h),
