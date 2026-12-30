@@ -1336,9 +1336,15 @@ impl Who {
     pub fn instance_pid(&self) -> Option<u32> {
         self.instance(&ICONS.lock().unwrap()).map(|i| i.seat.pid)
     }
-    /// 开着几份时，这一份在托盘里的名字，带着编号。只有一份、或者认不出是哪一份的没有
-    pub fn label(&self) -> Option<String> {
-        self.instance(&ICONS.lock().unwrap()).map(|i| numbered(&i.name(), i.seat.n))
+    /// 微信通知使用界面语言的名称。确认多开时再附上对应的托盘编号。
+    pub fn notification_label(&self) -> Option<String> {
+        let icons = ICONS.lock().unwrap();
+        let instance = self.instance(&icons);
+        if crate::compat::wechat(&self.exe) {
+            let name = t!("app.wechat");
+            return Some(instance.map_or_else(|| name.into(), |i| numbered(name, i.seat.n)));
+        }
+        instance.map(|i| numbered(&i.name(), i.seat.n))
     }
 }
 /// 图标开始闪烁的程序，由界面线程取走
@@ -2722,21 +2728,28 @@ pub mod tests {
         // 图标都借桌面窗口登记，点得到；30 号没说过点击发给谁
         let open = |v: &[u32]| {
             let (mut l, mut k) = (vec![], vec![]);
-            for &p in v { sit(&mut l, Icon { hwnd: hw, uid: p, cbmsg: if p == 30 { 0 } else { 5 }, ..wx(p, p as u64) }, &mut k, Instant::now()); }
+            for &p in v { sit(&mut l, Icon { hwnd: hw, uid: p, tip: "Weixin".into(), cbmsg: if p == 30 { 0 } else { 5 }, ..wx(p, p as u64) }, &mut k, Instant::now()); }
             *ICONS.lock().unwrap() = l;
         };
         // 只开着一个：不用分，窗口在别的进程里的也算它的
         open(&[10]);
-        assert!(who(10).same(&exe, 11) && who(10).label().is_none());
+        assert!(who(10).same(&exe, 11));
+        assert_eq!(who(10).notification_label().as_deref(), Some("微信"));
         open(&[10, 20, 30]);
         assert!(!who(10).same(&exe, 20) && who(10).same(&exe.to_lowercase(), 10) && !who(10).same("D:\\qq.exe", 10));
-        assert_eq!([10, 20, 30].map(|p| who(p).label().unwrap()), ["微信（1）", "微信（2）", "微信（3）"]);
+        assert_eq!([10, 20, 30].map(|p| who(p).notification_label().unwrap()), ["微信（1）", "微信（2）", "微信（3）"]);
         // 认不出是哪一份的，按整个程序算
-        for p in [0, 40] { assert!(who(p).same(&exe, 20) && who(20).same(&exe, p) && who(p).label().is_none(), "{p}"); }
+        for p in [0, 40] {
+            assert!(who(p).same(&exe, 20) && who(20).same(&exe, p), "{p}");
+            assert_eq!(who(p).notification_label().as_deref(), Some("微信"));
+        }
         // 按程序找到的总是第一个，要指名才找得到后面的
         assert_eq!(target_for(&exe), Some((hw, 10)));
         assert_eq!([10, 20, 30, 40].map(|p| target_of(&who(p)).map(|t| t.1)), [Some(10), Some(20), None, None]);
         ICONS.lock().unwrap().clear();
+        let label = |exe: &str| Who { exe: exe.into(), pid: 0 }.notification_label();
+        assert_eq!(label(r"C:\Apps\WECHAT.EXE").as_deref(), Some("微信"));
+        assert_eq!(label("WeChatAppEx.exe"), None);
         assert_eq!(["微信（2）", "微信", "工具（测试版）", "（）", "甲（1）（12）"].map(bare), ["微信", "微信", "工具（测试版）", "（）", "甲（1）"]);
     }
     #[test]

@@ -1228,10 +1228,10 @@ impl App {
             notify::put_local(&name, who, true, Some((msg.title, msg.body)));
         }
     }
-    /// 开着几份的用托盘里的名字，带着编号，看得出是哪一份
+    /// 优先使用本地化名称或带编号的托盘名称。
     fn chat_name(&self, who: &Who) -> String {
         let exe = who.exe.as_str();
-        who.label().or_else(|| self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w)))
+        who.notification_label().or_else(|| self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| self.name_of(w)))
             .or_else(|| tray::ICONS.lock().unwrap().iter().find(|i| i.exe.eq_ignore_ascii_case(exe)).map(|i| i.name()))
             .unwrap_or_else(|| std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().into())
     }

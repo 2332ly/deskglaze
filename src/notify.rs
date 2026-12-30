@@ -313,9 +313,14 @@ fn read(n: &UserNotification, apps: &mut Apps, rows: &[Row]) -> Option<Note> {
     let mut t = v.as_ref().and_then(|v| v.GetBinding(&KnownNotificationBindings::ToastGeneric().ok()?).ok()).map(texts).unwrap_or_default();
     // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
-    let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
+    let app = system_app_name(app, &aumid);
     let (title, body) = notification_text(&app, &aumid, t);
     Some(Note { pid: 0, id, app, aumid, title, body, time })
+}
+
+fn system_app_name(app: String, aumid: &str) -> String {
+    if chat_name(&app) || chat_name(aumid) { return t!("app.wechat").into(); }
+    if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app }
 }
 
 fn notification_text(app: &str, aumid: &str, texts: Vec<String>) -> (String, String) {
@@ -1129,6 +1134,15 @@ mod tests {
         assert_eq!(get().0.body, "第二条");
         clear_disabled_previews(&crate::config::Opts::default());
         assert!(!waiting(exe));
+    }
+    #[test]
+    fn wechat_notification_names() {
+        for (app, id) in [("Weixin", ""), ("WeChat", "Tencent.WeChat"), ("", "Tencent.Weixin"), ("微信", "")] {
+            assert_eq!(system_app_name(app.into(), id), t!("app.wechat"));
+        }
+        assert_eq!(system_app_name("微信输入法".into(), "Tencent.WeType"), "微信输入法");
+        assert_eq!(system_app_name("企业微信".into(), "WXWork.exe"), "企业微信");
+        assert_eq!(system_app_name(String::new(), "Other.Mail"), "Mail");
     }
     #[test]
     fn wechat_tray_and_taskbar_flash_share_one_arrival() {
