@@ -2132,6 +2132,9 @@ fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Op
     }
 }
 
+#[cfg(all(test, not(feature = "shot")))]
+pub(crate) mod switcher_handles;
+
 #[cfg(test)]
 mod tests {
     use super::*;

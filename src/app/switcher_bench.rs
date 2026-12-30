@@ -126,9 +126,7 @@ fn frame(a: &App, name: &str) {
     }
 }
 
-#[test]
-#[ignore = "uses a Windows desktop and Direct2D, run in a separate test process"]
-fn switcher_profile() {
+fn init_bench() -> (App, [HWND; 3]) {
     unsafe extern "system" fn plain(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         DefWindowProcW(h, msg, wp, lp)
     }
@@ -161,6 +159,13 @@ fn switcher_profile() {
     };
     a.scale = 1.25;
     println!("backend={} scale={} glass={}", a.g.kind, a.scale, a.g.has_glass());
+    (a, [ctl, top, bot])
+}
+
+#[test]
+#[ignore = "uses a Windows desktop and Direct2D, run in a separate test process"]
+fn switcher_profile() {
+    let (mut a, [ctl, top, bot]) = init_bench();
     let mut sid = 10_000;
     let mut windows = vec![];
     let icon = a.g.bitmap(64, &[255; 64 * 64 * 4]).unwrap();
@@ -274,6 +279,143 @@ fn switcher_profile() {
             let _ = DestroyWindow(h);
         }
     }
+}
+
+#[test]
+#[ignore = "uses six hidden Windows fixtures with Direct2D, run each case in isolation"]
+fn switcher_handles() {
+    use crate::gfx::switcher_handles::snapshot;
+    let case = std::env::var("DG_PROBE").unwrap_or("arrows".into());
+    println!("probe={case}");
+    let (mut a, controls) = init_bench();
+    assert_eq!(a.g.kind, RENDER_GPU);
+    let mut windows = vec![];
+    let icon = a.g.bitmap(64, &[240; 64 * 64 * 4]).unwrap();
+    for i in 0..6 {
+        let h = window(false);
+        let hwnd = h.0 as isize;
+        windows.push(h);
+        let key = format!("Test{i}");
+        a.icons.map.borrow_mut().insert(key.clone(), Some(icon.clone()));
+        a.wins.push(Win {
+            hwnd,
+            mon: a.mon,
+            title: format!("Alt+Tab test {}", i + 1),
+            exe: key.clone(),
+            key,
+            ..Default::default()
+        });
+        tasks::seed_preview(hwnd, 448, 252, vec![240; 448 * 252 * 4]);
+    }
+    drop(icon);
+    a.mru = a.wins.iter().map(|w| w.hwnd).collect();
+    a.tasks.z_order = a.mru.clone();
+    a.fg = a.mru[0];
+    snapshot("before", Some(&a.g));
+    for i in 1..=100 {
+        a.switcher_step_session(1, i, true);
+        assert!(a.switcher.pending_show);
+        a.switcher_clear_state();
+    }
+    snapshot("quick", Some(&a.g));
+    if case == "warm" || case == "layered-first" {
+        if case == "warm" {
+            let mut s = Surface::swift(&a.g, crate::SURF_CLASS, true, a.scale).unwrap();
+            assert!(s.direct());
+            s.place(0, 0, 1000, 750);
+            let paint = |g: &Gfx| {
+                g.fill(R::new(20., 20., 760., 560.), 18., rgba(0x123456, 0.9));
+                g.text("Settings", R::new(40., 40., 120., 36.), 16., false, Al::L, rgba(0xffffff, 1.));
+            };
+            assert!(s.draw_hidden(&a.g, 255, paint));
+            snapshot("other-first", Some(&a.g));
+            s.shown.set(true);
+            assert!(s.draw_parts(&a.g, &[R::new(30., 30., 160., 50.)], |g, _, _| paint(g)));
+            snapshot("other-dirty", Some(&a.g));
+        } else {
+            let s = Surface::new(&a.g, crate::SURF_CLASS, true, a.scale).unwrap();
+            a.switcher_cache = Some(Popup::new(Kind::Switcher, s, At::Center));
+            open(&mut a);
+            a.switcher_key(0x27);
+            close(&mut a);
+            a.switcher_cache = None;
+            a.g.slim();
+            a.g.slim();
+        }
+        a.g.relax();
+        snapshot("warmed", Some(&a.g));
+    }
+    if case == "layered" {
+        let s = Surface::new(&a.g, crate::SURF_CLASS, true, a.scale).unwrap();
+        a.switcher_cache = Some(Popup::new(Kind::Switcher, s, At::Center));
+    }
+    for i in 1..=101 {
+        open(&mut a);
+        if i == 1 {
+            let s = &a.pop.as_ref().unwrap().surf;
+            println!("panel={}x{} direct={}", s.w, s.h, s.direct());
+            assert_eq!(s.direct(), case != "layered");
+            snapshot("first", Some(&a.g));
+        }
+        match case.as_str() {
+            "arrows" | "warm" | "layered-first" | "layered" | "idle" => {
+                a.switcher_key(0x27);
+                assert_eq!(a.switcher.sel, 2);
+            }
+            "redraw" => a.draw_pop(),
+            "open" => {}
+            _ => panic!("unknown probe {case}"),
+        }
+        if i == 1 {
+            snapshot("second", Some(&a.g));
+        }
+        close(&mut a);
+        if i == 1 {
+            snapshot("closed", Some(&a.g));
+        }
+    }
+    let stopped = Instant::now();
+    let wait_until = |seconds| std::thread::sleep(Duration::from_secs(seconds).saturating_sub(stopped.elapsed()));
+    snapshot("repeat", Some(&a.g));
+    // Isolate the normal small-panel order without a foreground window or timer dispatch.
+    if case == "idle" {
+        wait_until(5);
+        a.g.relax();
+        snapshot("trim-cached", Some(&a.g));
+        wait_until(10);
+    }
+    a.switcher_cache = None;
+    snapshot("released", Some(&a.g));
+    if case == "idle" {
+        wait_until(13);
+        snapshot("idle", Some(&a.g));
+        let t = Instant::now();
+        a.g.relax();
+        println!("post-release Flush+Trim={} us", t.elapsed().as_micros());
+        snapshot("trim-after", Some(&a.g));
+    }
+    a.g.slim();
+    a.g.slim();
+    a.g.relax();
+    snapshot("trim", Some(&a.g));
+    if case == "warm" {
+        for _ in 0..20 {
+            open(&mut a);
+            a.switcher_key(0x27);
+            close(&mut a);
+            a.switcher_cache = None;
+            a.g.relax();
+        }
+        snapshot("recreated", Some(&a.g));
+    }
+    drop(a);
+    tasks::clear_shots();
+    unsafe {
+        for h in windows.into_iter().chain(controls) {
+            let _ = DestroyWindow(h);
+        }
+    }
+    snapshot("app-dropped", None);
 }
 
 /// Real compositor check, only samples the center of the two test tiles.

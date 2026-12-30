@@ -23,6 +23,12 @@ struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, target: ID2D1Bitmap1, w
 fn none() -> windows::core::Error { windows::core::Error::empty() }
 
 impl Swap {
+    #[cfg(all(test, not(feature = "shot")))]
+    pub(crate) fn test_buffers(&self) -> Result<(ID3D11Texture2D, ID3D11Texture2D)> {
+        let f = self.face.as_ref().ok_or_else(none)?;
+        unsafe { Ok((f.chain.GetBuffer(1)?, f.chain.GetBuffer(0)?)) }
+    }
+
     /// 下一次 BeginDraw 前截取旧卡片。只复制卡片，不保留第三张面板纹理。
     pub fn snapshot(&self, dc: &ID2D1DeviceContext, rect: D2D_RECT_U) -> Result<ID2D1Bitmap> {
         let f = self.face.as_ref().ok_or_else(none)?;
