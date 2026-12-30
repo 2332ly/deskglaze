@@ -43,7 +43,7 @@ fn plug_card(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, q: &crate::plugin::Pl
     60.0
 }
 pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32, icon: u32, a: Act) {
-    // 细轨道 + 胶囊滑块；icon 为 0 时不画左侧图标
+    // 设置页用圆形滑块，其余面板用胶囊。两种样式沿用相同的 26px 拖动热区。
     let lead = if icon == 0 { 0.0 } else { 28.0 };
     if icon != 0 { g.glyph(icon, R::new(x, y, 22.0, 26.0), 14.0, g.fg()); }
     let r = R::new(x + lead, y, w - lead, 26.0);
@@ -52,7 +52,11 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
     g.fill(t, 2.5, g.track());
     // 在最左边时不露出一截
     if k > 0.5 { g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent); }
-    g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
+    if matches!(a, Act::Slide(_) | Act::PlugSlide(_)) {
+        g.knob(R::new(r.x + k + 4.0, y + 4.0, 18.0, 18.0));
+    } else {
+        g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
+    }
     hits.push((r, a));
 }
 

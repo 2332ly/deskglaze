@@ -2,7 +2,7 @@
 
 只改 [data/donors.json](../data/donors.json)。微信和支付宝仍用软件内置的个人收款码，名单由作者核对收款后更新。软件不读取收款消息或账单。
 
-从设置侧栏或「关于软件」页顶部进入「支持作者」，可扫码捐赠、查看累计榜和最近捐赠。也可在设置中搜索「捐赠」或「收款码」。
+从设置侧栏或「关于」页顶部进入「支持作者」，可扫码捐赠、查看累计榜和最近捐赠。也可在设置中搜索「捐赠」或「收款码」。
 
 ## 加一笔捐赠
 
@@ -38,6 +38,6 @@
 
 [donors 工作流](../.github/workflows/donors.yml) 在 PR 中仅做检查。发布任务使用现有 `app-release` 环境的 `CNB_TOKEN` 和仓库变量 `CNB_REPO`，不需要主程序签名密钥。它把同一份 JSON 上传到固定预发布标签 `donors-v1`，并匿名下载核对，独立于软件版本和更新清单。配置见[分发说明](distribution.md)。
 
-- 每次进入「支持作者」或「关于软件」，以及点击榜单旁的「刷新」时，都会请求最新名单。进行中的请求会复用。页面先显示缓存或内置名单，网络请求先访问 [CNB](https://cnb.cool/deskglaze/deskglaze/-/releases/download/donors-v1/donors.json)，失败、格式无效或日期倒退时再尝试 [GitHub](https://raw.githubusercontent.com/perfree/deskglaze/main/data/donors.json)。有效的空数组可清空旧名单。
+- 每次进入「支持作者」或「关于」，以及点击榜单旁的「刷新」时，都会请求最新名单。进行中的请求会复用。页面先显示缓存或内置名单，网络请求先访问 [CNB](https://cnb.cool/deskglaze/deskglaze/-/releases/download/donors-v1/donors.json)，失败、格式无效或日期倒退时再尝试 [GitHub](https://raw.githubusercontent.com/perfree/deskglaze/main/data/donors.json)。有效的空数组可清空旧名单。
 - 如果两个来源都不可用，保留原名单。缓存位于 `%APPDATA%\DeskGlaze\donors`。
 - 如果 CNB 同步失败，在 GitHub 的 Actions 中检查 `donors` 任务。修复权限或网络问题后，在 `main` 上手动运行该工作流补同步。
