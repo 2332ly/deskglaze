@@ -52,6 +52,8 @@ pub struct Now {
 /// 在播放却没有标题，等这么久才拿应用名顶上：有的播放器换歌时会先清空标题，马上顶上会闪一下
 const BLANK: Duration = Duration::from_millis(1500);
 const TRACK_GRACE: Duration = Duration::from_millis(800);
+// 从播放器或系统媒体键切歌时拿不到操作指令，只对 QQ 音乐短暂的 Stopped 做一次复查。
+const QQ_STOP_RECHECK: Duration = Duration::from_millis(120);
 
 /// 只在媒体线程里计时。切歌期间保留上一首完整的标题、封面和歌词。
 #[derive(Default)]
@@ -72,9 +74,9 @@ impl TrackWait {
     }
 
     // 进度、歌词、重复的空标题事件都不能延长等待时间。
-    fn hold(&mut self, now: Instant) -> Option<Instant> {
-        let end = *self.until.get_or_insert(now + TRACK_GRACE);
-        if now >= end { self.until = None; }
+    fn hold_until(&mut self, now: Instant, deadline: Instant) -> Option<Instant> {
+        let end = self.until.unwrap_or(deadline).min(deadline);
+        self.until = (now < end).then_some(end);
         self.until
     }
 
@@ -91,15 +93,16 @@ impl TrackWait {
     fn hold_skip(&mut self, old: &Now, now: Instant) -> Option<Instant> {
         let (app, until) = self.skip.as_ref()?;
         if old.app != *app || old.video || old.plain || old.local.is_some() || now >= *until { return None; }
-        self.until = Some(self.until.unwrap_or(*until).min(*until));
-        self.hold(now)
+        self.hold_until(now, *until)
     }
 
     fn smtc(&mut self, old: &Now, status: Option<Status>, title: Option<&str>, now: Instant) -> Option<Instant> {
-        // QQ 音乐在托盘中暂停会被岛隐藏。切歌时新标题和播放状态不一定同时到达。
-        if self.skip.is_some() && old.playing && !matches!(status, Some(Status::Playing | Status::Closed))
+        // QQ 音乐在托盘中一旦不再播放就会被岛隐藏。换歌时它先上报 Stopped，
+        // 接着才换标题，随后还可能在 Changing 和 Playing 之间来回切换。
+        if old.playing && !old.video && !old.plain && !matches!(status, Some(Status::Playing | Status::Closed))
             && player_id(&old.app) == "qqmusic" {
             if let Some(end) = self.hold_skip(old, now) { return Some(end); }
+            if status == Some(Status::Stopped) { return self.hold_until(now, now + QQ_STOP_RECHECK); }
         }
         // 新的暂停、停止和关闭立即生效。已暂停时主动切歌，可以保留暂停的快照。
         let can_wait = matches!(status, Some(Status::Playing | Status::Changing | Status::Opened))
@@ -111,7 +114,7 @@ impl TrackWait {
         if title == Some("") { self.blank_for(&old.app, now); }
         let loading = title == Some("") || status == Some(Status::Changing) || title.is_none() && self.until.is_some();
         if can_wait && loading && (old.playing || self.skip.is_some()) && !old.title.is_empty() && !old.plain && !old.video {
-            return self.hold(now);
+            return self.hold_until(now, now + TRACK_GRACE);
         }
         self.until = None;
         None
@@ -455,7 +458,10 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         let local = probe.then(crate::ncm::fallback).flatten();
         let was_local = get(Now::local_pid).flatten();
         let local_wait = match local {
-            Some(crate::ncm::Fallback::Loading(pid)) if was_local == Some(pid) => wait.hold(Instant::now()),
+            Some(crate::ncm::Fallback::Loading(pid)) if was_local == Some(pid) => {
+                let now = Instant::now();
+                wait.hold_until(now, now + TRACK_GRACE)
+            }
             _ => None,
         };
         let due = if let Some(crate::ncm::Fallback::Ready(local)) = local {
@@ -902,25 +908,30 @@ mod tests {
 
     #[test]
     fn qq_skip_in_tray_keeps_music_even_when_the_title_is_present() {
-        let old = Now { app: "Tencent.QQMusic".into(), ..current_track() };
         let t = Instant::now();
-        let end = t + TRACK_GRACE;
-        let mut wait = TrackWait::default();
-        wait.transport(old.app.clone(), 2, t);
-        // QQ 音乐收在托盘时，提交一次非播放状态就会让岛的音乐页消失。
-        assert!(!crate::island::player_visible(&old.app, false, &[]));
-        for (ms, state, title) in [
-            (50, Status::Paused, None),
-            (90, Status::Stopped, Some("第一首")),
-            (150, Status::Opened, Some("第二首")),
-            (200, Status::Paused, Some("第二首")),
-        ] {
-            let keep = wait.smtc(&old, Some(state), title, t + Duration::from_millis(ms));
-            assert_eq!(keep, Some(end), "intermediate status {state:?}");
-            assert!(crate::island::player_visible(&old.app, keep.is_some() && old.playing, &[]));
+        for from_island in [true, false] {
+            let mut track = Now { app: "Tencent.QQMusic".into(), ..current_track() };
+            let mut wait = TrackWait::default();
+            if from_island { wait.transport(track.app.clone(), 2, t); }
+            // 在同一个媒体会话中手动切歌的实测序列，标题没有清空过。
+            for (ms, state, title) in [
+                (45, Status::Stopped, "第一首"),
+                (60, Status::Stopped, "第二首"),
+                (76, Status::Changing, "第二首"),
+                (107, Status::Playing, "第二首"),
+                (137, Status::Changing, "第二首"),
+                (153, Status::Playing, "第二首"),
+            ] {
+                let keep = wait.smtc(&track, Some(state), Some(title), t + Duration::from_millis(ms));
+                if keep.is_none() {
+                    track.playing = state == Status::Playing;
+                    track.title = title.into();
+                }
+                assert!(crate::island::player_visible(&track.app, track.playing, &[]), "hidden at {ms}ms");
+                if ms >= 107 { assert_eq!(track.title, "第二首"); }
+            }
+            assert!(wait.skip.is_none() && wait.until.is_none());
         }
-        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), t + Duration::from_millis(240)), None);
-        assert!(wait.skip.is_none() && wait.until.is_none());
     }
 
     #[test]
@@ -930,6 +941,9 @@ mod tests {
         let t = Instant::now();
         let end = t + TRACK_GRACE;
         assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t), Some(t + QQ_STOP_RECHECK));
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t + QQ_STOP_RECHECK), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
         wait.transport(old.app.clone(), 0, t);
         assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), Some(end));
         wait.transport(old.app.clone(), 1, t);
