@@ -106,6 +106,14 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Under(f32, f32), Center, /** 屏幕中上方（Spotlight 式悬浮） */ Spot, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
 
+/// 浮岛展开会改变入口坐标。再次点击同一个模块仍应收起，右键菜单和 Dock 继续精确匹配位置。
+fn same_trigger(kind: &Kind, from: At, to: At, floating: bool) -> bool {
+    if from == to { return true; }
+    let on_bar = |at| matches!(at, At::Below(_) | At::BelowRight(_) | At::Mid(_));
+    floating && on_bar(from) && on_bar(to)
+        && matches!(kind, Kind::Clock | Kind::Control | Kind::Tray | Kind::Notes | Kind::Panel(_) | Kind::Monitor)
+}
+
 /// 子菜单展开后，鼠标在别的行上停留多久（毫秒）才收起或切换
 const MENU_STAY: u32 = 320;
 
@@ -914,7 +922,7 @@ impl App {
 
     pub fn toggle(&mut self, k: Kind, at: At) {
         if let Some(p) = &self.pop {
-            if p.kind.id() == k.id() && p.at == at { self.close_pop(); return; }
+            if p.kind.id() == k.id() && same_trigger(&k, p.at, at, self.cfg.float_islands) { self.close_pop(); return; }
         }
         if self.closed_at.take().is_some_and(|(i, t)| i == k.id() && t.elapsed() < Duration::from_millis(120)) { return; }
         self.open(k, at);
@@ -4550,6 +4558,15 @@ mod tests {
         }
         let c = crate::config::Config::parse("notes_pos=2\ntoast_pos=1");
         assert_eq!((c.notes_pos, c.toast_pos), (2, 1));
+    }
+    #[test]
+    fn floating_module_toggles_after_moving() {
+        let (from, to) = (At::BelowRight(520.), At::BelowRight(529.));
+        assert!(same_trigger(&Kind::Clock, from, to, true));
+        assert!(!same_trigger(&Kind::Clock, from, to, false));
+        assert!(!same_trigger(&Kind::Menu(vec![]), from, to, true));
+        assert!(same_trigger(&Kind::Panel("ai".into()), At::Mid(150.), At::Mid(141.), true));
+        assert!(!same_trigger(&Kind::Panel("ai".into()), At::Above(150., 40.), At::Mid(141.), true));
     }
     #[test]
     fn top_dock_only_displaces_overlapping_panels() {
