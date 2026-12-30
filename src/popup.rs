@@ -953,8 +953,6 @@ impl App {
         let hooks = if quiet { crate::quiet::prepare() } else { None };
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
-            // 原地换面板不会经过 close_pop。先停旧的监听，建新窗口失败时也不能留下它。
-            if [&self.pop, &self.sub].into_iter().flatten().any(|p| p.quiet) { crate::quiet::watch(false, self.ctl); }
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
             if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
                 self.panel_forget();
@@ -970,6 +968,8 @@ impl App {
             if over { self.take_front(); }
             self.pop = None;
             self.sub = None;
+            // 原地换面板不会经过 close_pop。同步刷新监听，保留其他活跃来源（如 Win+V 灵动岛）
+            self.sync_quiet_watch();
         }
         if matches!(&kind, Kind::Menu(v) if v.is_empty()) { crate::media::want_preview(self.any_preview_open(), self.ctl); return; }
         #[cfg(feature = "shot")]
@@ -1095,12 +1095,14 @@ impl App {
     }
 
     fn hold_chrome(&mut self, game: isize) {
-        if self.dock.panel_game != game {
+        let changed = self.dock.panel_game != game;
+        if changed {
             self.dock.panel_game = game;
-            let panel = self.pop.as_ref().filter(|_| game != 0).map_or(0, |p| p.surf.hwnd.0 as isize);
-            crate::quiet::watch_panel(panel, self.ctl);
             self.dock.dirty = true;
             self.bar.dirty = true;
+        }
+        if !self.pop.as_ref().is_some_and(|p| p.quiet) && (changed || (game != 0 && self.pop.is_some())) {
+            self.sync_quiet_watch();
         }
     }
 
@@ -1117,7 +1119,7 @@ impl App {
         self.hold_chrome(0);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
-        if p.quiet { crate::quiet::watch(false, self.ctl); }
+        if p.quiet { self.sync_quiet_watch(); }
         if p.apps_drag.is_some() { unsafe { let _ = ReleaseCapture(); } }
         // 面板用过的内存过几秒还给系统（见 T_TRIM）
         self.timer(T_TRIM, 5000);
@@ -2198,7 +2200,7 @@ impl App {
                     let ic = own.as_ref().map_or(ic, |o| o.1);
                     let a = match id {
                         _ if own.is_some() => own.as_ref().unwrap().2.clone(),
-                        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
+                        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => if self.cfg.win_v { l(":clipboard") } else { win(&[VK_V]) }, "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
                         "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l(":taskmgr"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
                         "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };

@@ -20,7 +20,7 @@ pub fn double_vk(m: u8) -> VIRTUAL_KEY { VIRTUAL_KEY(0xE9 + m as u16) }
 /// 注册时要带的修饰键：双击 Win 的键是在 Win 还按着时补发的，不写上就对不上；其他的都在松开之后才补发
 pub fn double_mod(m: u8) -> HOT_KEY_MODIFIERS { if m == 3 { MOD_WIN } else { HOT_KEY_MODIFIERS(0) } }
 /// 自己补发的按键带上这个记号，钩子见到就放行
-const MARK: usize = 0x4447_574B;
+pub(crate) const MARK: usize = 0x4447_574B;
 /// 双击修饰键的单次按下上限和两次松开最大间隔（毫秒）
 const TAP_MS: u64 = 350;
 const DOUBLE_MS: u64 = 400;
@@ -31,8 +31,14 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn test_hook_ready() -> bool { THREAD.load(SeqCst) != 0 }
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static NUMBERS: AtomicU32 = AtomicU32::new(0);
+static WIN_V: AtomicBool = AtomicBool::new(false);
+static WINV_OPEN: AtomicBool = AtomicBool::new(false);
 static DOCK_SLOTS: std::sync::Mutex<Vec<(RECT, usize)>> = std::sync::Mutex::new(Vec::new());
-thread_local! { static OWNED_DIGITS: Cell<u32> = const { Cell::new(0) }; }
+thread_local! {
+    static OWNED_DIGITS: Cell<u32> = const { Cell::new(0) };
+    static OWNED_V: Cell<bool> = const { Cell::new(false) };
+    static OWNED_CLIP_KEYS: Cell<u32> = const { Cell::new(0) };
+}
 
 pub fn dock_slots(slots: Vec<(RECT, usize)>) { *DOCK_SLOTS.lock().unwrap() = slots; }
 
@@ -64,6 +70,73 @@ fn dock_key(slot: usize, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> boo
     let mask = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT { r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() } } });
     unsafe { SendInput(&mask, size_of::<INPUT>() as i32); }
+    true
+}
+
+/// 剪贴板 Win+V 展开期间直选与翻页键映射：(位掩码, 热键 ID, 是否为数字直选键)
+fn clip_key_bit(vk: VIRTUAL_KEY) -> Option<(u32, usize, bool)> {
+    match vk {
+        VIRTUAL_KEY(c @ 0x31..=0x36) => {
+            let slot = (c - 0x31) as usize;
+            Some((1u32 << slot, crate::app::HOT_CLIP_PICK_FIRST + slot, true))
+        }
+        VK_LEFT => Some((1u32 << 6, crate::app::HOT_CLIP_PAGE_PREV, false)),
+        VK_PRIOR => Some((1u32 << 7, crate::app::HOT_CLIP_PAGE_PREV, false)),
+        VK_RIGHT => Some((1u32 << 8, crate::app::HOT_CLIP_PAGE_NEXT, false)),
+        VK_NEXT => Some((1u32 << 9, crate::app::HOT_CLIP_PAGE_NEXT, false)),
+        _ => None,
+    }
+}
+
+fn send_mask_tap() {
+    let mask = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT { r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() } } });
+    unsafe { SendInput(&mask, size_of::<INPUT>() as i32); }
+}
+
+fn win_v_key(vk: VIRTUAL_KEY, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    if vk != VK_V { return false; }
+    if OWNED_V.get() {
+        if !down { OWNED_V.set(false); }
+        return true;
+    }
+    if !down || held || !WIN_V.load(SeqCst) || !(on(VK_LWIN) ^ on(VK_RWIN))
+        || [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().any(on)
+        || is_ui_hung_now() { return false; }
+    let ui = HWND(TARGET.load(SeqCst) as _);
+    if unsafe { PostMessageW(Some(ui), WM_HOTKEY, WPARAM(crate::app::HOT_WIN_V), LPARAM(0)) }.is_err() { return false; }
+    OWNED_V.set(true);
+    SOLO.set(false);
+    send_mask_tap();
+    true
+}
+
+fn reset_owned_v_on_win_edge(vk: VIRTUAL_KEY, down: bool, held: bool) {
+    // 仅在新一轮物理 Win 按下时兜底清理可能遗留的 OWNED_V；松开 Win 时保留归属直到对应 V 松开
+    if (vk == VK_LWIN || vk == VK_RWIN) && down && !held {
+        OWNED_V.set(false);
+    }
+}
+
+fn clip_open_key(vk: VIRTUAL_KEY, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    let Some((bit, id, is_digit)) = clip_key_bit(vk) else { return false };
+    let owned = OWNED_CLIP_KEYS.get();
+    if owned & bit != 0 {
+        if !down { OWNED_CLIP_KEYS.set(owned & !bit); }
+        return true;
+    }
+    if !down || held || !WINV_OPEN.load(SeqCst) { return false; }
+    if [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().any(&on) || is_ui_hung_now() { return false; }
+    let win_held = on(VK_LWIN) || on(VK_RWIN);
+    // 方向键/翻页键在按住 Win 时放行给系统窗口贴靠；数字 1–6 允许按完 Win+V 尚未松开 Win 时连续直选
+    if !is_digit && win_held { return false; }
+    let ui = HWND(TARGET.load(SeqCst) as _);
+    if unsafe { PostMessageW(Some(ui), WM_HOTKEY, WPARAM(id), LPARAM(0)) }.is_err() { return false; }
+    OWNED_CLIP_KEYS.set(owned | bit);
+    if win_held {
+        SOLO.set(false);
+        send_mask_tap();
+    }
     true
 }
 static DOUBLE_UI: AtomicIsize = AtomicIsize::new(0);
@@ -724,6 +797,15 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // 没能补发时放行原来的松开，绝不让 Win 键卡在按下状态
                 if tap && release(vk) { return LRESULT(1); }
             }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+                reset_owned_v_on_win_edge(vk, down, held);
+            }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 && win_v_key(vk, down, held, on) {
+                return LRESULT(1);
+            }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 && clip_open_key(vk, down, held, on) {
+                return LRESULT(1);
+            }
             if k.flags.0 & LLKHF_INJECTED.0 == 0 && number_slot(k.vkCode).is_some_and(|slot| dock_key(slot, down, held, on)) {
                 return LRESULT(1);
             }
@@ -915,7 +997,7 @@ fn alt_tap() -> bool {
 }
 
 fn sync_hook(quiet: bool) {
-    let want = WIN_SOLO.load(SeqCst) || NUMBERS.load(SeqCst) != 0 || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
+    let want = WIN_SOLO.load(SeqCst) || NUMBERS.load(SeqCst) != 0 || WIN_V.load(SeqCst) || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
     let id = THREAD.load(SeqCst);
     if want == (id != 0) { return; }
     if !want {
@@ -948,6 +1030,8 @@ fn sync_hook(quiet: bool) {
         CUR_SESSION.set(0);
         ENDED_SESSION.set(0);
         let _ = UnhookWindowsHookEx(h);
+        OWNED_V.set(false);
+        OWNED_CLIP_KEYS.set(0);
     });
     THREAD.store(rx.recv().unwrap_or(0), SeqCst);
 }
@@ -974,6 +1058,18 @@ pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], numbe
     sync_hook(quiet);
 }
 
+/// 开关 Win+V 打开灵动岛剪贴板监听
+pub fn set_win_v(on: bool, quiet: bool) {
+    let prev = WIN_V.swap(on, SeqCst);
+    if !on { WINV_OPEN.store(false, SeqCst); }
+    if prev != on { sync_hook(quiet); }
+}
+
+/// 标记灵动岛剪贴板是否正由 Win+V 展开，允许数字键 1–6 与左右翻页直选
+pub fn set_winv_open(on: bool) {
+    WINV_OPEN.store(on, SeqCst);
+}
+
 /// 开关 Alt+Tab 窗口切换监听
 pub fn set_alt_tab(on: bool, quiet: bool) {
     clear_alttab_queue();
@@ -992,6 +1088,8 @@ pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
 pub fn stop() {
     clear_alttab_queue();
     NUMBERS.store(0, SeqCst);
+    WIN_V.store(false, SeqCst);
+    WINV_OPEN.store(false, SeqCst);
     WIN_SOLO.store(false, SeqCst);
     for i in 0..4 {
         DOUBLE_IDS[i].store(0, SeqCst);
@@ -1029,6 +1127,51 @@ mod tests {
         assert!(dock_key(1, true, false, |_| false));
         assert!(dock_key(1, false, false, |_| false));
         assert!(!dock_key(1, false, false, |_| false));
+    }
+
+    #[test]
+    fn win_v_and_clip_keys_keep_down_up_symmetry() {
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x31)), Some((1 << 0, crate::app::HOT_CLIP_PICK_FIRST, true)));
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x36)), Some((1 << 5, crate::app::HOT_CLIP_PICK_FIRST + 5, true)));
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x37)), None);
+        assert_eq!(clip_key_bit(VK_LEFT), Some((1 << 6, crate::app::HOT_CLIP_PAGE_PREV, false)));
+        assert_eq!(clip_key_bit(VK_RIGHT), Some((1 << 8, crate::app::HOT_CLIP_PAGE_NEXT, false)));
+        // Owned V 维持按下/松开对称
+        OWNED_V.set(true);
+        assert!(win_v_key(VK_V, true, true, |_| false));
+        assert!(win_v_key(VK_V, false, false, |_| false));
+        assert!(!win_v_key(VK_V, false, false, |_| false));
+        // 先松 Win、后松 V：Win Up 不提前清除 OWNED_V，后续 V 自动重复与 V Up 仍被对称吞掉
+        reset_owned_v_on_win_edge(VK_LWIN, true, false);
+        assert!(!OWNED_V.get());
+        OWNED_V.set(true);
+        reset_owned_v_on_win_edge(VK_LWIN, false, false);
+        assert!(OWNED_V.get());
+        assert!(win_v_key(VK_V, true, true, |_| false));
+        assert!(win_v_key(VK_V, false, false, |_| false));
+        assert!(!OWNED_V.get());
+        // 若锁屏等导致 V Up 丢失，下一轮物理 Win Down 兜底清理 OWNED_V（长按重复的 Win Down 不清）
+        OWNED_V.set(true);
+        reset_owned_v_on_win_edge(VK_LWIN, true, true);
+        assert!(OWNED_V.get());
+        reset_owned_v_on_win_edge(VK_LWIN, true, false);
+        assert!(!OWNED_V.get());
+        // 多键交叠（Right + Left 同时按下、交错松开）各自按位维持 Down/Up 对称，即使 WINV_OPEN 已关
+        WINV_OPEN.store(false, SeqCst);
+        OWNED_CLIP_KEYS.set((1 << 6) | (1 << 8));
+        assert!(clip_open_key(VK_RIGHT, true, true, |_| false));
+        assert!(clip_open_key(VK_LEFT, false, false, |_| false));
+        assert!(!clip_open_key(VK_LEFT, false, false, |_| false));
+        assert!(clip_open_key(VK_RIGHT, false, false, |_| false));
+        assert!(!clip_open_key(VK_RIGHT, false, false, |_| false));
+        assert_eq!(OWNED_CLIP_KEYS.get(), 0);
+        // 有 Ctrl/Shift/Alt 修饰键时不拦截 1..6；按住 Win 时方向键放行给系统窗口贴靠
+        WINV_OPEN.store(true, SeqCst);
+        assert!(!clip_open_key(VIRTUAL_KEY(0x31), true, false, |k| k == VK_LCONTROL));
+        assert!(!clip_open_key(VIRTUAL_KEY(0x31), true, false, |k| k == VK_LSHIFT));
+        assert!(!clip_open_key(VK_LEFT, true, false, |k| k == VK_LWIN));
+        assert!(!clip_open_key(VK_RIGHT, true, false, |k| k == VK_RWIN));
+        WINV_OPEN.store(false, SeqCst);
     }
 
     #[test]

@@ -1880,7 +1880,28 @@ pub fn run() {
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
             }
-            "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "clips" => {
+                if v == "winv" {
+                    with(|a| {
+                        a.isle.clips = [
+                            "https://example.com/docs/#section-14-very-long-demo-path",
+                            "第一行：实验结果汇总\n    第二行：带缩进备注信息",
+                            "#0A84FF",
+                            "剪贴板快速粘贴演示条目四",
+                            "剪贴板快速粘贴演示条目五",
+                            "剪贴板快速粘贴演示条目六",
+                            "第七条用于触发分页栏显示",
+                        ].map(|s| island::Clip::new(s.into())).into();
+                        a.isle_do(island::Do::ClipPin(0));
+                        a.cfg.win_v = true;
+                        a.open_island_clips(true);
+                    });
+                    pump(500);
+                } else {
+                    with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); });
+                    pump(500);
+                }
+            }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             // 配合外部测试窗口核对最大化、遮挡、全屏及跨屏切换后的实际绘制和命中状态。
             "isleavoid" => {

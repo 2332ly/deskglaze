@@ -108,6 +108,10 @@ pub const HOT_ALTTAB_PREV: usize = 0x4002;
 // 旧版管理员助手仍在 Win 松开前发送 TAP。
 const HOT_WIN_LEGACY: usize = 0x4003;
 pub(crate) const HOT_DOCK_FIRST: usize = 0x4010;
+pub(crate) const HOT_WIN_V: usize = 0x4020;
+pub(crate) const HOT_CLIP_PICK_FIRST: usize = 0x4021;
+pub(crate) const HOT_CLIP_PAGE_PREV: usize = 0x4028;
+pub(crate) const HOT_CLIP_PAGE_NEXT: usize = 0x4029;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -1303,6 +1307,7 @@ impl App {
         }
         admin::keys(win);
         self.sync_alt_tab_hotkeys();
+        self.sync_win_v_hook();
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
     /// 插件不在顶栏显示时锚在屏幕中间上方
@@ -1319,6 +1324,18 @@ impl App {
         }
     }
     fn hotkey(&mut self, i: usize) {
+        if i == HOT_WIN_V {
+            if self.cfg.win_v { self.toggle_win_v_clips(); }
+            return;
+        }
+        if (HOT_CLIP_PICK_FIRST..HOT_CLIP_PICK_FIRST + 6).contains(&i) {
+            self.pick_win_v_clip(i - HOT_CLIP_PICK_FIRST);
+            return;
+        }
+        if i == HOT_CLIP_PAGE_PREV || i == HOT_CLIP_PAGE_NEXT {
+            self.leaf_win_v_clips(i == HOT_CLIP_PAGE_NEXT);
+            return;
+        }
         if (HOT_DOCK_FIRST..HOT_DOCK_FIRST + 10).contains(&i) {
             if self.cfg.dock_numbers && self.cfg.dock_on() { self.dock_number(i - HOT_DOCK_FIRST); }
             return;
@@ -1370,6 +1387,11 @@ impl App {
             ":taskmgr" => tasks::launch(self.cfg.task_manager_target(), ""),
             ":autohide" => self.flip("autohide"),
             ":notes" => self.open_notes(),
+            ":clipboard" => {
+                let mut ok = false;
+                self.home(|a| { ok = a.island_hist_ready(); });
+                if ok { self.open_island_clips(false); } else { tasks::keys(&[VK_LWIN, VK_V]); }
+            }
             ":calendar" => self.open_by_code(2),
             ":tasks" => tasks::keys(&[VK_LWIN, VK_TAB]),
             ":desktop" | ":shot" | ":record" | ":cast" => tasks::system(target),
@@ -1570,8 +1592,9 @@ impl App {
             self.look_under();
             self.timer(T_RESERVE, 1200);
         }
-        if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab || n.dock_numbers != old.dock_numbers {
+        if n.hotkeys != old.hotkeys || n.alt_tab != old.alt_tab || n.dock_numbers != old.dock_numbers || n.win_v != old.win_v {
             if !n.alt_tab { self.switcher_cancel_any(0); self.release_switcher_cache(); }
+            if !n.win_v { self.close_win_v_clips(); }
             self.hotkeys();
         }
         if n.alt_tab_skip_full != old.alt_tab_skip_full {
@@ -1736,10 +1759,28 @@ impl App {
         }
     }
 
-    /// 收起不抢焦点的面板
+    /// 收起不抢焦点的面板与 Win+V 灵动岛剪贴板
     pub fn quiet_close(&mut self) {
+        self.close_win_v_clips();
         if !self.fades().any(|p| p.quiet) { return; }
         self.each(|a| if a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); });
+    }
+    /// 统一同步外部点击与 Esc 监听：跨主屏、副屏、全屏面板与 Win+V 灵动岛聚合判定
+    pub(crate) fn sync_quiet_watch(&self) {
+        let mut panel = self.pop.as_ref()
+            .filter(|p| !p.min && self.dock.panel_game != 0)
+            .map_or(0, |p| p.surf.hwnd.0 as isize);
+        if panel == 0 {
+            for v in &self.rest {
+                if let Some(p) = v.pop.as_ref().filter(|p| !p.min && v.dock.panel_game != 0) {
+                    panel = p.surf.hwnd.0 as isize;
+                    break;
+                }
+            }
+        }
+        let winv_open = self.isle.win_v_mode && self.island.as_ref().is_some_and(|i| i.open);
+        let pop_quiet = self.fades().any(|p| !p.min && p.quiet);
+        crate::quiet::sync(panel != 0 || winv_open || pop_quiet, panel, self.ctl);
     }
     /// 画布重建之后：存着的图片都是旧画布上的，全部丢掉重新读，再整个重画
     pub fn repaint(&mut self) {
@@ -3247,9 +3288,12 @@ impl App {
                 });
                 self.icons.apps_fill();
             }
-            NOTE_AWAY if crate::quiet::take_away() => self.each(|a| {
-                if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
-            }),
+            NOTE_AWAY if crate::quiet::take_away() => {
+                self.close_win_v_clips();
+                self.each(|a| {
+                    if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
+                });
+            }
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
             NOTE_BIN => {
                 let full = tasks::bin_cached();
@@ -3258,6 +3302,7 @@ impl App {
                 if changed { self.dirty_docks(); }
             }
             NOTE_CLIP => { self.plugins.signal("clipboard.changed","{}"); self.isle_clip(); }
+            NOTE_CLIP_COPIED => self.say(0xE8C8, 0x30D158, t!("island.copied"), ""),
             NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
             NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
             NOTE_RESUME=>{self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
@@ -3293,6 +3338,7 @@ impl App {
                 self.plug_tick();
                 self.sanitize_prefs_plugin_edit();
                 self.draw_prefs();
+                self.sync_win_v_hook();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
@@ -3341,6 +3387,10 @@ impl App {
                     self.timer(T_TRIM, 5000);
                 }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
+                if !self.island_hist_ready() && self.isle.win_v_mode {
+                    self.close_win_v_clips();
+                }
+                self.sync_win_v_hook();
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },

@@ -86,7 +86,7 @@ impl App {
                 let items=range.filter_map(|k|s.clips.get(k).map(|c|json!({
                     "index":k,"text":short(&c.text),"pinned":c.pin,"transform":smart && c.kind!=Kind::Text
                 }))).collect::<Vec<_>>();
-                json!({"items":items,"at":at,"total":total})
+                json!({"items":items,"at":at,"total":total,"winv":s.win_v_mode})
             }
             A::Shelf if p.may("files")=>{
                 let (range,at,total)=smart::leaf(s.shelf.len(),SHELF_PAGE,s.leaf);

@@ -29,6 +29,10 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 - 音乐页的 `data.muted` 需要 `audio` 权限。音量页的 `data.liveVolume` 为真时可用 `audio.volume` 和 `audio.percent` 原生图层显示实时进度和百分比。图层坐标相对整个岛，`volume` 点击区相对内容区。旧宿主继续使用 `data.volume` 绘制。
 - 使用独立配置启用新版插件后，设为 `avoid=0`，打开封面和跳动动画，运行 `deskglaze --shot islemusic isleaudio` 可检查封面点击区、静音图标、音柱和音量拖动。自检模拟音乐和静音通知，拖动时临时断开真实音频端点，不更改系统音量。
 
+### 剪贴板 `Win + V` 快捷视图
+
+- 展开剪贴板页且拥有 `clipboard` 权限时，`surface.data.winv` 表示当前是否通过 `Win + V` 打开，提供者可据此展示 `1–6` 数字快选角标。
+
 ## API 11 的耳机电量与通知
 
 配套的官方灵动岛与环轨灵动岛依赖以下扩展，DeskGlaze 0.2.7 仅支持 API 10。发布插件前先确认相应的主程序已发布。

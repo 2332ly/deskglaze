@@ -145,7 +145,7 @@ opts! {
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
+        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, isle_multi = false, isle_shots = false, isle_timers = true, dock_tray = false,
     }
     num {
@@ -984,6 +984,15 @@ mod tests {
             assert_eq!(reloaded.apps_files, mode);
         }
         assert!(!look_ok("dock_numbers", "1") && !look_ok("apps_files", "1"));
+    }
+    #[test]
+    fn win_v_settings_round_trip_and_not_look() {
+        let d = Config::default();
+        assert!(!d.win_v && d.win_v_paste);
+        let c = Config::parse("win_v=1\nwin_v_paste=0\n");
+        let reloaded = Config::parse(&c.text());
+        assert!(reloaded.win_v && !reloaded.win_v_paste);
+        assert!(!look_ok("win_v", "1") && !look_ok("win_v_paste", "0"));
     }
     #[test]
     fn alt_tab_defaults() {

@@ -179,6 +179,7 @@ pub const NOTE_RESUME: usize=75;
 pub const NOTE_SUSPEND: usize=76;
 pub const NOTE_ATTACH: usize=77;
 pub const NOTE_DETACH: usize=78;
+pub const NOTE_CLIP_COPIED: usize = 86;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -311,9 +312,9 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             emit(Ev::PrefsWindow(id, cmd));
         }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => { fx::sync_focus(); emit(Ev::Blur(id)); }
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
-        WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
+        WM_ACTIVATE => { fx::sync_focus(); let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
         WM_NCHITTEST if popup::see_through(id, x, y) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => {
@@ -469,7 +470,7 @@ pub fn notify_seam() -> bool {
     unsafe { PostMessageW(Some(HWND(ctl as _)), WM_NOTE, WPARAM(NOTE_SEAM), LPARAM(0)).is_ok() }
 }
 
-fn find_ctl() -> Option<HWND> {
+pub(crate) fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
 }
 

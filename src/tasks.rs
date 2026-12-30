@@ -1163,30 +1163,61 @@ pub fn drag_paths(v: &[String], copy_only:bool) -> bool {
     }
 }
 /// 返回是否真的放进去了
-pub fn copy_text(s: &str) -> bool {
-    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
+static LAST_SELF_CLIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PASTE_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn is_self_clip_seq(seq: u32) -> bool {
+    seq != 0 && LAST_SELF_CLIP_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
 }
+
+pub fn cancel_pending_paste() {
+    PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn copy_text(s: &str) -> bool { copy_text_seq(s).is_some() }
+
+pub fn copy_text_seq(s: &str) -> Option<u32> {
+    cancel_pending_paste();
+    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
+}
+
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
+    put_clip_seq(kind, data).is_some()
+}
+
+unsafe fn put_clip_seq(kind: u32, data: &[u8]) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { let _ = GlobalFree(Some(m)); return false; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
+    let owner = crate::find_ctl();
     // 别的程序可能正占着剪贴板，稍等几次
     let mut n = 0;
-    while OpenClipboard(None).is_err() {
+    while OpenClipboard(owner).is_err() {
         n += 1;
-        if n > 5 { let _ = GlobalFree(Some(m)); return false; }
+        if n > 5 { let _ = GlobalFree(Some(m)); return None; }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    let _ = EmptyClipboard();
+    if EmptyClipboard().is_err() {
+        let _ = GlobalFree(Some(m));
+        let _ = CloseClipboard();
+        return None;
+    }
     // 成功后内存归系统；没交出去的自己释放
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
-    if !ok { let _ = GlobalFree(Some(m)); }
+    let seq = if ok {
+        let s = GetClipboardSequenceNumber();
+        LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+        Some(s)
+    } else {
+        let _ = GlobalFree(Some(m));
+        None
+    };
     let _ = CloseClipboard();
-    ok
+    seq
 }
 /// Clipboard must already be open on the calling thread.
 pub(crate) unsafe fn clip_barred() -> bool {
@@ -1203,14 +1234,15 @@ pub(crate) unsafe fn clip_barred() -> bool {
             no
         })
 }
-/// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
+/// 剪贴板历史用的全文。密码管理器等声明「不要记录」以及自身回写的内容返回 None
 pub fn clip_note() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
+        if is_self_clip_seq(GetClipboardSequenceNumber()) { return None; }
         // 复制的程序可能还占着剪贴板
         let mut n = 0;
         while OpenClipboard(None).is_err() { n += 1; if n > 5 { return None; } std::thread::sleep(std::time::Duration::from_millis(8)); }
-        let barred = clip_barred();
+        let barred = is_self_clip_seq(GetClipboardSequenceNumber()) || clip_barred();
         let t = if barred { None } else { GetClipboardData(13).ok().and_then(|h| {
             let g = HGLOBAL(h.0);
             let p = GlobalLock(g) as *const u16;
@@ -1225,6 +1257,66 @@ pub fn clip_note() -> Option<String> {
         let _ = CloseClipboard();
         t.filter(|s| !s.trim().is_empty())
     }
+}
+
+unsafe fn wait_and_paste(target: isize, target_pid: u32, expected_seq: u32, my_gen: u64, mark: usize, ui: isize) {
+    let notify_copied = || {
+        if ui != 0 { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0)); }
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let conflict_mods = [
+        VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL,
+        VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT,
+    ];
+    // 等待 Win / Ctrl / Alt / Shift 全部松开，避免拼出 Win+Ctrl+V 或 Ctrl+Shift+V
+    let mut waited = 0u32;
+    while conflict_mods.into_iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+        if PASTE_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+        if waited >= 450 {
+            notify_copied();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        waited += 15;
+    }
+    if PASTE_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+    if expected_seq != 0 && windows::Win32::System::DataExchange::GetClipboardSequenceNumber() != expected_seq {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || fg.0 as isize != target
+        || !IsWindow(Some(fg)).as_bool()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        return;
+    }
+    let fg_pid = crate::taskbar::pid_of(fg);
+    if fg_pid != target_pid || fg_pid == std::process::id() { return; }
+    if matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return; }
+    let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: mark, ..Default::default() } },
+    };
+    let v = [mk(VK_LCONTROL, false), mk(VK_V, false), mk(VK_V, true), mk(VK_LCONTROL, true)];
+    let sent = SendInput(&v, size_of::<INPUT>() as i32);
+    if sent != v.len() as u32 {
+        // 例如目标窗口为管理员权限被 UIPI 拒绝时，提示「已复制」方便用户手动粘贴
+        notify_copied();
+    }
+}
+
+/// 等全部冲突修饰键松开、剪贴板版本未变化且前台仍是原目标窗口时，发送带记号的 Ctrl+V 自动粘贴
+pub fn send_paste_to(target: isize, target_pid: u32, expected_seq: u32, mark: usize, ctl: HWND) {
+    let my_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    if target == 0 || target_pid == 0 || target_pid == std::process::id() {
+        unsafe { if ui != 0 { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0)); } }
+        return;
+    }
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || unsafe {
+        wait_and_paste(target, target_pid, expected_seq, my_gen, mark, ui);
+    });
 }
 
 /// 剪贴板里的文字（第一行）
