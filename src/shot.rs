@@ -150,16 +150,25 @@ pub fn run() {
                         if let Some(plate) = a.dock.visible_plate() {
                             let center = ((plate.left + plate.right) / 2 - a.screen.left) as f32 / a.scale;
                             let right = (a.screen.right - a.screen.left) as f32 / a.scale - 8.;
-                            for anchor in [popup::At::Mid(center), popup::At::BelowRight(right)] {
-                                a.open_control(anchor);
-                                let p = a.pop.as_ref().unwrap();
+                            let check = |a: &app::App, p: &popup::Popup, name: &str| {
                                 let pad = (popup::M * a.scale).round() as i32;
                                 let overlap = p.surf.x + pad < plate.right && p.surf.x + p.surf.w - pad > plate.left;
                                 let top = if overlap { a.ceiling(false) } else { a.cfg.bar_top() };
                                 let expected = a.screen.top + ((top + 6.) * a.scale).round() as i32;
                                 assert!((p.surf.y + pad - expected).abs() <= 1);
-                                say(format!("control overlap={overlap} top={expected}"));
+                                say(format!("{name} overlap={overlap} top={expected}"));
+                            };
+                            for anchor in [popup::At::Mid(center), popup::At::BelowRight(right)] {
+                                a.open_control(anchor);
+                                check(a, a.pop.as_ref().unwrap(), "control");
                                 a.close_pop();
+                            }
+                            for corner in 0..=2 {
+                                let n = notify::Note { pid: 0, id: update::NOTE_SEE, app: "DeskGlaze".into(),
+                                    aumid: String::new(), title: "Test".into(), body: "Toast".into(), time: 0 };
+                                a.open(popup::Kind::Toast(n), popup::At::Corner(corner));
+                                check(a, a.toast.as_ref().unwrap(), &format!("toast {corner}"));
+                                a.toast = None;
                             }
                         }
                     }

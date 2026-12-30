@@ -1507,17 +1507,18 @@ impl App {
         };
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
         let at = match p.at { At::Free(x, y) => At::Free(x - ox, y - oy), At::Point(x, y) => At::Point(x - ox, y - oy), At::Side(l, r, y) => At::Side(l - ox, r - ox, y - oy), a => a };
-        // 顶栏在底部时向上弹出
         let clamp_x = |x: f32| x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0));
-        let hang = |x: f32, gap: f32| {
-            let y = if self.cfg.low() {
-                sh - self.cfg.bar_bot() - gap - h
-            } else if self.cfg.dock_on() && self.cfg.dock_pos == 3
+        // 顶部横幅和顶栏弹窗都按最终落点避让 Dock。底栏只改变顶栏弹窗的方向。
+        let from_top = |x: f32, gap: f32| {
+            let y = if self.cfg.dock_on() && self.cfg.dock_pos == 3
                 && !covers_dock(self.dock.visible_plate(), self.screen.left, s, clamp_x(x) + M, w) {
-                self.cfg.bar_top() + gap
-            } else { top + gap };
-            (x, y - M)
+                self.cfg.bar_top()
+            } else { top };
+            (x, y + gap - M)
         };
+        let hang = |x: f32, gap: f32| if self.cfg.low() {
+            (x, sh - self.cfg.bar_bot() - gap - h - M)
+        } else { from_top(x, gap) };
         // 全屏的应用面板铺满屏幕
         let full = matches!(p.kind, Kind::Apps) && self.view() == 2;
         let spot = matches!(p.kind, Kind::Apps) && self.view() == 6;
@@ -1535,9 +1536,9 @@ impl App {
                 At::BelowRight(x) => hang(x - w - M, 6.),
                 At::Mid(x) => hang(x - fw / 2.0, 6.),
                 At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
-                At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
-                At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
-                At::Corner(2) => (4.0 - M, top + 6.0 - M),
+                At::Corner(0) => from_top(sw - w - 4.0 - M, 6.),
+                At::Corner(1) => from_top((sw - fw) / 2.0, 6.),
+                At::Corner(2) => from_top(4.0 - M, 6.),
                 At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
                 At::Under(cx, t) => (cx - fw / 2.0, (t - M).min(sh - fh + M - 6.0)),
                 At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
@@ -4238,6 +4239,7 @@ mod tests {
         assert!(hit(301.));
         assert!(hit(999.));
         assert!(!hit(1000.));
+        assert!(covers_dock(plate, -2400, 1.5, 500., 600.));
         assert!(!covers_dock(None, -2400, 1.5, 600., 300.));
     }
     #[test]
