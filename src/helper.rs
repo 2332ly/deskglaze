@@ -3,11 +3,14 @@
 //! 协议（管道，小端）：子 → 父先发应用列表，再按请求逐个发图标；父 → 子每行一个目标。
 use crate::launcher::Item;
 use crate::tasks::{self, Pixels};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Sender};
+mod quiet;
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
+use std::os::windows::io::OwnedHandle;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 const MAX: u32 = 4 << 20;
 
@@ -77,7 +80,7 @@ pub fn child(size: i32, tile: bool, list: bool) {
 }
 
 /// 子进程由工作线程启动，界面线程不等待。(已关闭, 进程)
-type Slot = Arc<Mutex<(bool, Option<Child>)>>;
+type Slot = Arc<Mutex<(bool, Option<OwnedHandle>)>>;
 pub const MANAGER: &str = "#pick-task-manager";
 /// 选择程序或图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
 pub fn pick_file(manager: bool) {
@@ -148,6 +151,15 @@ pub fn pick_many(dir: bool) {
 }
 /// 在工作线程调用：打开选择框并等待结果
 pub fn ask_file() -> Option<String> { ask(&["--pick"]) }
+pub fn start_pins() -> Option<String> {
+    let (child, input, mut output) = quiet::spawn("--start-pins").ok()?;
+    drop(input);
+    let mut bytes = vec![];
+    let read = output.read_to_end(&mut bytes);
+    quiet::finish(child, read.is_err());
+    read.ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_string()).filter(|s| !s.is_empty())
+}
 pub fn ask(args: &[&str]) -> Option<String> {
     let c = Command::new(std::env::current_exe().ok()?).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
     unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(c.id()); }
@@ -157,10 +169,9 @@ pub fn ask(args: &[&str]) -> Option<String> {
 
 pub struct Helper { slot: Slot, tx: Sender<String>, background: Arc<AtomicBool> }
 
-fn end(mut c: Child) {
+fn end(c: OwnedHandle) {
     // 子进程只读取信息，直接结束是安全的
-    let _ = c.kill();
-    let _ = c.wait();
+    quiet::finish(c, true);
 }
 
 /// 一直读到子进程结束或内容不对
@@ -182,20 +193,28 @@ fn recycle(slot: &Slot) -> bool {
     unsafe { GetProcessMemoryInfo(HANDLE(c.as_raw_handle()), &mut m as *mut _ as _, size_of_val(&m) as u32).is_ok() && m.PrivateUsage >= 16 << 20 }
 }
 
-fn launch(slot: &Slot, tile: bool, list: bool) -> std::io::Result<(std::process::ChildStdin, BufReader<std::process::ChildStdout>)> {
+fn launch(slot: &Slot, tile: bool, list: bool) -> std::io::Result<(PipeWriter, BufReader<PipeReader>)> {
     if slot.lock().unwrap().0 { return Err(std::io::ErrorKind::Interrupted.into()); }
-    let mut c = Command::new(std::env::current_exe()?).args([if list { "--apps" } else { "--app-icons" }, if tile { "1" } else { "0" }])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let pipes = (c.stdin.take().unwrap(), BufReader::new(c.stdout.take().unwrap()));
+    let mode = if list { "--apps" } else { "--app-icons" };
+    let (c, input, output) = quiet::spawn(&format!("{mode} {}", tile as u8))?;
     let mut s = slot.lock().unwrap();
     if s.0 { drop(s); end(c); return Err(std::io::ErrorKind::Interrupted.into()); }
     s.1 = Some(c);
-    Ok(pipes)
+    Ok((input, BufReader::new(output)))
+}
+
+/// 缓存能直接画首屏时，把 Shell 枚举移到展开之后。缺图立即启动，面板已关则取消。
+fn first_request(rx: &Receiver<String>, delay: Duration) -> Result<Option<String>, RecvTimeoutError> {
+    match rx.recv_timeout(delay) {
+        Ok(key) => Ok(Some(key)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl Helper {
     /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
-    pub fn start(tile: bool, warm: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, warm: bool, cached: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
@@ -203,6 +222,10 @@ impl Helper {
         let warming = background.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+            let first = if cached && !warm {
+                let Ok(first) = first_request(&rx, Duration::from_millis(190)) else { return on_end() };
+                first
+            } else { None };
             let (mut i, mut o) = match launch(&s, tile, true) {
                 Ok(p) => p,
                 Err(e) => { if !s.lock().unwrap().0 { crate::config::log(&format!("应用列表进程启动失败: {e}")); } return on_end(); }
@@ -242,7 +265,7 @@ impl Helper {
                 read(&mut o, on_list, on_icon);
                 on_end();
             });
-            for t in rx { if writeln!(i, "{t}").is_err() { return; } }
+            for t in first.into_iter().chain(rx) { if writeln!(i, "{t}").is_err() { return; } }
         })?;
         Ok(Helper { slot, tx, background })
     }
@@ -259,6 +282,17 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_grace_preserves_first_request_and_cancels_on_close() {
+        let (tx, rx) = channel();
+        assert_eq!(first_request(&rx, Duration::ZERO), Ok(None));
+        tx.send("one".into()).unwrap();
+        tx.send("two".into()).unwrap();
+        drop(tx);
+        let first = first_request(&rx, Duration::from_secs(1)).unwrap();
+        assert_eq!(first.into_iter().chain(rx.try_iter()).collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(first_request(&rx, Duration::from_secs(1)), Err(RecvTimeoutError::Disconnected));
+    }
     #[test]
     fn protocol() {
         let v = vec![Item::new("画图", "a!b", "", ""), Item::default()];

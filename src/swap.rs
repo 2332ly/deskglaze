@@ -50,7 +50,7 @@ impl Swap {
             fade.SetOpacity2(1.0)?;
             visual.SetEffect(&fade)?;
             target.SetRoot(&visual)?;
-            comp.Commit()?;
+            // 第一次绑定交换链时再和内容一起提交，避免先提交空白视觉层。
             Ok(Swap { comp, target, visual, fade, alpha: 1.0, face: None })
         }
     }
@@ -102,9 +102,9 @@ impl Swap {
         unsafe { let _ = self.fade.SetOpacity2(a); let _ = self.comp.Commit(); }
     }
     /// 复用现有视觉层，矩阵、透明度一次提交，不建中间画布。
-    pub fn animate(&mut self, c: crate::fade::Curve, transform: crate::fade::Transform) -> Result<()> {
+    pub fn animate(&mut self, c: crate::fade::Curve, opacity: crate::fade::Curve, transform: crate::fade::Transform) -> Result<()> {
         unsafe {
-            let track = |start: f32, end: f32| -> Result<IDCompositionAnimation> {
+            let track = |c: crate::fade::Curve, start: f32, end: f32| -> Result<IDCompositionAnimation> {
                 let a = self.comp.CreateAnimation()?;
                 let [b, d, e] = c.terms();
                 let t = c.seconds;
@@ -117,14 +117,14 @@ impl Swap {
             let (tx, ty, tk) = transform.at(c.to);
             let m = self.comp.CreateMatrixTransform()?;
             if k != tk {
-                let zoom = track(k, tk)?;
+                let zoom = track(c, k, tk)?;
                 m.SetMatrixElement(0, 0, &zoom)?;
                 m.SetMatrixElement(1, 1, &zoom)?;
             }
-            if x != tx { m.SetMatrixElement(2, 0, &track(x, tx)?)?; }
-            if y != ty { m.SetMatrixElement(2, 1, &track(y, ty)?)?; }
+            if x != tx { m.SetMatrixElement(2, 0, &track(c, x, tx)?)?; }
+            if y != ty { m.SetMatrixElement(2, 1, &track(c, y, ty)?)?; }
             self.visual.SetTransform(&m)?;
-            self.fade.SetOpacity(&track(c.from, c.to)?)?;
+            self.fade.SetOpacity(&track(opacity, opacity.from, opacity.to)?)?;
             self.comp.Commit()
         }
     }

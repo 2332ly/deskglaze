@@ -482,8 +482,7 @@ impl Popup {
         if let Some(v) = &mut self.glance { v.step(); }
         if !self.fade.moving() { return; }
         self.fade.step();
-        let (a, dx, dy) = self.fade.pose(self.surf.scale);
-        self.surf.pose(a, dx, dy);
+        let a = self.fade.apply(&self.surf);
         self.sync_core(None);
         for t in &mut self.thumbs { t.fade(a); }
         if self.fade.gone() { self.surf.show(false); }
@@ -808,8 +807,12 @@ impl App {
         // 顶栏正露在全屏游戏上面：面板不拿焦点的话，前台还是游戏，马上会被当成又进了全屏，连顶栏一起收掉
         let game = if matches!(kind, Kind::Preview(_) | Kind::Toast(_) | Kind::Switcher) { 0 } else { self.panel_game() };
         let over = kind.quiet() && game != 0;
+        let quiet = kind.quiet() && !over;
+        let hooks = if quiet { crate::quiet::prepare() } else { None };
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
+            // 原地换面板不会经过 close_pop。先停旧的监听，建新窗口失败时也不能留下它。
+            if [&self.pop, &self.sub].into_iter().flatten().any(|p| p.quiet) { crate::quiet::watch(false, self.ctl); }
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
             if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
                 self.panel_forget();
@@ -840,7 +843,6 @@ impl App {
             #[cfg(feature = "shot")]
             crate::shot::APP_LAP.set([(start.elapsed() - usage).as_secs_f32(), usage.as_secs_f32(), 0.0, 0.0]);
         }
-        let quiet = kind.quiet() && !over;
         let toast = matches!(kind, Kind::Toast(_));
         let switcher = matches!(kind, Kind::Switcher);
         // 每次从任意入口打开日历面板都先读本地缓存、再后台刷新一次
@@ -902,6 +904,7 @@ impl App {
         }
         // 新统计若在建窗期间已经到达，首帧就用上。没到也不等。
         if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.used.collect(); }
+        if let Some(hooks) = hooks { hooks.activate(self.ctl); }
         #[cfg(feature = "shot")]
         let before = start.elapsed();
         self.draw_pop();
@@ -918,8 +921,7 @@ impl App {
                 crate::switcher::OpenOutcome::Failed => { self.switcher_handle_draw_failed(); return; }
             }
         }
-        if quiet { crate::quiet::watch(true, self.ctl); }
-        else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
+        if !quiet && !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
         self.apps_focus();
         self.dock.dirty = true;
     }

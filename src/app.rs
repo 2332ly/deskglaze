@@ -264,6 +264,7 @@ impl Icons {
         // 留着的那份和 APPS 里的列表是一起的
         let cached = match spare { Some(c) => Some((None, c)), None => Cache::load(tile).map(|(v, c)| (Some(v), c)) };
         self.apps_tile.set(tile);
+        let defer_scan = !warm && cached.as_ref().is_some_and(|(_, c)| !c.old);
         APPS_NEW.store(cached.is_none(), SeqCst);
         if let Some((v, c)) = cached { if let Some(v) = v { *APPS.lock().unwrap() = v; } *self.cache.borrow_mut() = Some(c); }
         self.warming.set(warm);
@@ -272,7 +273,7 @@ impl Icons {
         let gen = APPS_GEN.load(SeqCst);
         let ui = ctl.0 as isize;
         let h = crate::helper::Helper::start(
-            tile, warm,
+            tile, warm, defer_scan,
             move |v| {
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let mut a = APPS.lock().unwrap();
@@ -2253,8 +2254,7 @@ impl App {
         for p in [&mut self.pop, &mut self.sub, &mut self.prefs, &mut self.toast].into_iter().chain(self.rest.iter_mut().flat_map(|v| [&mut v.pop, &mut v.sub])).flatten() { p.fade_step(); }
         if let Some(o) = self.osd.as_ref().filter(|_| self.osd_fade.moving()) {
             self.osd_fade.step();
-            let (a, x, y) = self.osd_fade.pose(o.scale);
-            o.pose(a, x, y);
+            self.osd_fade.apply(o);
         }
         let dock = std::mem::take(&mut self.relay_dock);
         if std::mem::take(&mut self.relay) { self.each(|a| { a.layout_dock(); a.bar.dirty = true; }); }
@@ -3102,7 +3102,7 @@ impl App {
                 });
                 self.icons.apps_fill();
             }
-            NOTE_AWAY => self.each(|a| {
+            NOTE_AWAY if crate::quiet::take_away() => self.each(|a| {
                 if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
             }),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },

@@ -1593,7 +1593,7 @@ impl App {
         let bounds = r;
         let r = if big {
             let left = if shared { r.x } else { (w - i.full.0) / 2.0 };
-            R::new(left, r.y - (1.0 - show) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
+            R::new(left, r.y - motion::lift(p, split) * spec.map_or(10., |m|m.lift), i.full.0, i.full.1)
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
         let words = big && i.open && matches!(act, A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));

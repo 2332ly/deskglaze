@@ -1,5 +1,5 @@
-//! 弹层和退场层共用一条时间曲线。直接合成时把曲线交给系统，
-//! 事件线程用同一条曲线反算命中区域。分层窗口只挪动和调透明度。
+//! 透明度先到位，位置和缩放继续减速。内容与玻璃使用同一对曲线，
+//! 事件线程按位移曲线反算命中区域。分层窗口只挪动和调透明度。
 use crate::gfx::Surface;
 use crate::popup::{At, Kind};
 use std::cell::{Cell, RefCell};
@@ -19,6 +19,16 @@ pub fn on() -> bool { SPEED.get() > 0.0 }
 pub(crate) struct Curve { pub from: f32, pub to: f32, pub seconds: f32, pub slope: f32 }
 
 impl Curve {
+    fn redirect(self, at: f32, to: f32, seconds: f32, initial: f32) -> Self {
+        let (from, velocity) = self.sample(at);
+        let delta = to - from;
+        // 反向时沿用瞬时速度，限制刹车距离，防止冲出边界。
+        let slope = if delta == 0. { 0. } else if velocity == 0. { initial } else {
+            let limit = (3. * (1. - delta.abs()) / delta.abs()).min(0.45);
+            (velocity * seconds / delta).clamp(-limit, 3.)
+        };
+        Self { from, to, seconds, slope }
+    }
     fn sample(self, elapsed: f32) -> (f32, f32) {
         if elapsed >= self.seconds { return (self.to, 0.); }
         let t = elapsed / self.seconds;
@@ -42,23 +52,42 @@ impl Curve {
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Transform { pub x: f32, pub y: f32, pub shrink: f32 }
 impl Transform {
-    pub fn at(self, alpha: f32) -> (f32, f32, f32) {
-        let rest = 1. - alpha;
+    pub fn at(self, progress: f32) -> (f32, f32, f32) {
+        let rest = 1. - progress;
         (self.x * rest, self.y * rest, 1. - self.shrink * rest)
     }
 }
 
 pub struct Fade {
-    curve: Curve, elapsed: f32, last: Option<Instant>,
+    curve: Curve, opacity: Curve, elapsed: f32, last: Option<Instant>,
     times: (f32, f32), from: (f32, f32), native: Option<Transform>,
 }
 
 impl Fade {
     pub fn new() -> Fade {
+        let curve = Curve { from: if on() { 0. } else { 1. }, to: 1., seconds: 0.16, slope: 3. };
         Fade {
-            curve: Curve { from: if on() { 0. } else { 1. }, to: 1., seconds: 0.16, slope: 3. },
+            curve, opacity: curve,
             elapsed: 0., last: None, times: (0.16, 0.13), from: (0., 0.), native: None,
         }
+    }
+    // 两条曲线共用时钟，只有退场时一起结束。原地淡入保持原速度。
+    fn timings(&self, opening: bool, seconds: f32) -> (f32, f32, f32) {
+        match (self.slides(), opening) {
+            (true, true) => (2., 2.5, (seconds * 0.54).min(0.100)),
+            (true, false) => (0.65, 1.2, seconds),
+            (false, true) => (3., 3., seconds),
+            (false, false) => (1.8, 1.8, seconds),
+        }
+    }
+    fn opening(&mut self) {
+        self.curve.seconds = self.times.0;
+        let (travel, fade, seconds) = self.timings(true, self.times.0);
+        self.curve.slope = travel;
+        self.opacity = Curve { slope: fade, seconds, ..self.curve };
+    }
+    fn slides(&self) -> bool {
+        self.from != (0., 0.) || self.native.is_some_and(|t| t.shrink != 0. || t.x != 0. || t.y != 0.)
     }
     /// 只在打开时选方向。尺寸异步变化时保持原来的运动轨迹。
     pub fn style(&mut self, kind: &Kind, at: At, rect: crate::gfx::R, low: bool, full: bool, surf: &Surface) {
@@ -74,9 +103,10 @@ impl Fade {
             _ => (0., vertical),
         };
         let (times, offset) = match kind {
-            Kind::Control => ((0.190, 0.140), (0., 14. * vertical)),
-            Kind::Notes => ((0.200, 0.150), (20., 0.)),
-            Kind::Apps if !full => ((0.210, 0.155), (edge.0 * 6., edge.1 * 6.)),
+            // 合成器在窗口内移动整层，位移不能超出面板的透明边距。
+            Kind::Control => ((0.176, 0.124), (0., 10. * vertical)),
+            Kind::Notes => ((0.188, 0.130), (11., 0.)),
+            Kind::Apps if !full => ((0.190, 0.132), (edge.0 * 8., edge.1 * 8.)),
             Kind::Menu(_) => ((0.135, 0.100), (edge.0 * 6., edge.1 * 6.)),
             Kind::Tray | Kind::Clock | Kind::Wifi | Kind::Monitor | Kind::Panel(_) =>
                 ((0.170, 0.125), (edge.0 * 9., edge.1 * 9.)),
@@ -86,38 +116,40 @@ impl Fade {
             _ => ((0.160, 0.130), (0., 0.)),
         };
         self.times = times;
-        self.curve.seconds = times.0;
-        if surf.heavy() { return; } // Windows 10 亚克力窗口不跟着位移
-        self.from = offset;
-        if surf.direct() && matches!(kind, Kind::Apps | Kind::Control | Kind::Notes) {
+        self.from = if surf.heavy() { (0., 0.) } else { offset };
+        self.native = None;
+        if !surf.heavy() && surf.direct() && matches!(kind, Kind::Apps | Kind::Control | Kind::Notes) {
             let (x, y, shrink) = if matches!(kind, Kind::Apps) && !full {
                 let x = match at {
                     At::Above(x, _) | At::Under(x, _) | At::Below(x) | At::BelowRight(x) | At::Mid(x) => x - rect.x,
                     _ => (1. + edge.0) * rect.w * 0.5,
                 };
                 let y = match at { At::Beside(y, ..) => y - rect.y, _ => (1. + edge.1) * rect.h * 0.5 };
-                (x.clamp(0., rect.w) * 0.03, y.clamp(0., rect.h) * 0.03, 0.03)
+                // 围绕入口展开，大面板限制最远一边的行程。
+                let k = (34. / rect.w.max(rect.h).max(1.)).min(0.045);
+                (x.clamp(0., rect.w) * k, y.clamp(0., rect.h) * k, k)
             } else { (offset.0, offset.1, 0.) };
             self.native = Some(Transform { x: x * surf.scale, y: y * surf.scale, shrink });
             self.from = (0., 0.);
         }
+        self.opening();
     }
-    fn alpha(&self) -> f32 { self.curve.sample(self.elapsed).0 }
+    fn alpha(&self) -> f32 { self.opacity.sample(self.elapsed).0 }
     pub fn moving(&self) -> bool { self.curve.from != self.curve.to && self.elapsed < self.curve.seconds }
     pub fn gone(&self) -> bool { self.curve.to == 0. && !self.moving() }
     fn aim(&mut self, to: f32, fresh: bool) {
-        let (from, velocity) = if fresh { (0., 0.) } else { self.curve.sample(self.elapsed) };
-        let delta = to - from;
-        let base = if to == 1. { self.times.0 } else { self.times.1 };
-        let seconds = base * delta.abs().sqrt().max(0.35);
-        // 反向时沿用瞬时速度，限制刹车距离，防止冲出透明度边界。
-        let slope = if delta == 0. { 0. } else if velocity == 0. {
-            if to == 1. { 3. } else { 1.8 }
+        if fresh {
+            self.curve = Curve { from: 0., to, seconds: self.times.0, slope: 3. };
+            self.opening();
         } else {
-            let limit = (3. * (1. - delta.abs()) / delta.abs()).min(0.45);
-            (velocity * seconds / delta).clamp(-limit, 3.)
-        };
-        self.curve = Curve { from, to, seconds, slope };
+            let opening = to == 1.;
+            let base = if opening { self.times.0 } else { self.times.1 };
+            let distance = (to - self.curve.sample(self.elapsed).0).abs().max((to - self.alpha()).abs());
+            let seconds = base * distance.sqrt().max(0.35);
+            let (travel, fade, duration) = self.timings(opening, seconds);
+            self.curve = self.curve.redirect(self.elapsed, to, seconds, travel);
+            self.opacity = self.opacity.redirect(self.elapsed, to, duration, fade);
+        }
         self.elapsed = 0.;
         self.last = None;
     }
@@ -136,8 +168,11 @@ impl Fade {
     fn launch(&mut self, surf: &Surface) {
         if !self.moving() { return; }
         if let (Some(transform), Some(mut curve)) = (self.native, self.curve.remaining(self.elapsed)) {
-            curve.seconds /= SPEED.get().max(0.5);
-            if !surf.animate(curve, transform) { self.native = None; }
+            let mut opacity = self.opacity.remaining(self.elapsed).unwrap_or(Curve { from: curve.to, ..curve });
+            let speed = SPEED.get().max(0.5);
+            curve.seconds /= speed;
+            opacity.seconds /= speed;
+            if !surf.animate(curve, opacity, transform) { self.native = None; }
         }
         self.last = Some(Instant::now());
     }
@@ -152,10 +187,20 @@ impl Fade {
         if self.moving() && self.native.is_some() && self.last.is_some() { self.step(); }
     }
     fn go(&mut self, dt: f32) { self.elapsed = (self.elapsed + dt).min(self.curve.seconds); }
+    fn offset(&self, progress: f32, scale: f32) -> (i32, i32) {
+        let far = (1. - progress) * scale;
+        ((self.from.0 * far).round() as i32, (self.from.1 * far).round() as i32)
+    }
     pub fn pose(&self, scale: f32) -> (f32, i32, i32) {
+        let (dx, dy) = self.offset(self.curve.sample(self.elapsed).0, scale);
+        (self.alpha(), dx, dy)
+    }
+    pub fn apply(&self, surf: &Surface) -> f32 {
+        let progress = self.curve.sample(self.elapsed).0;
+        let (dx, dy) = self.offset(progress, surf.scale);
         let a = self.alpha();
-        let far = (1. - a) * scale;
-        (a, (self.from.0 * far).round() as i32, (self.from.1 * far).round() as i32)
+        surf.pose(a, dx, dy, progress);
+        a
     }
 }
 
@@ -243,6 +288,7 @@ pub fn resume(kind: &crate::popup::Kind, rect: (i32, i32, i32, i32), fade: &mut 
     if let Some(mut old) = old {
         old.fade.sync_native();
         fade.curve = old.fade.curve;
+        fade.opacity = old.fade.opacity;
         fade.elapsed = old.fade.elapsed;
         fade.enter(false);
     }
@@ -254,8 +300,7 @@ pub fn tick() {
         let mut g = g.borrow_mut();
         for x in g.iter_mut() {
             x.fade.step();
-            let (a, dx, dy) = x.fade.pose(x.surf.scale);
-            x.surf.pose(a, dx, dy);
+            let a = x.fade.apply(&x.surf);
             for t in &mut x.thumbs { t.fade(a); }
         }
         let (dead, live) = g.drain(..).partition(|x| x.fade.gone());
@@ -320,21 +365,51 @@ mod tests {
     }
 
     #[test]
+    fn reveal_finishes_while_panel_is_still_travelling() {
+        set(1.);
+        for duration in [0.135, 0.176, 0.188, 0.190] {
+            let mut f = Fade::new();
+            f.from = (0., -10.);
+            f.times = (duration, 0.124);
+            f.opening();
+            f.go(0.050);
+            let (a, _, y) = f.pose(1.);
+            assert!(a > 0.78 && y <= -4);
+            f.go(0.051);
+            let before = f.pose(1.);
+            assert_eq!(before.0, 1.);
+            assert!(f.moving() && before.2 < 0);
+            f.leave();
+            assert_eq!(f.pose(1.), before);
+            f.go(0.030);
+            let closing = f.pose(1.);
+            assert!(closing.0 < 1.);
+            f.enter(false);
+            assert_eq!(f.pose(1.), closing);
+            f.go(1.);
+            assert_eq!(f.pose(1.), (1., 0, 0));
+        }
+    }
+
+    #[test]
     fn rapid_reversals_do_not_jump_or_overshoot() {
         set(1.);
         for hz in [60., 120., 144., 240.] {
             let mut f = Fade::new();
             f.from = (20., 0.);
+            f.opening();
             for i in 0..40 {
                 f.go((i % 5 + 1) as f32 / hz);
                 let before = f.pose(1.25);
                 if i % 2 == 0 { f.leave(); } else { f.enter(false); }
                 assert_eq!(before, f.pose(1.25));
-                let [b, c, d] = f.curve.terms();
-                for j in 0..=100 {
-                    let t = j as f32 / 100.;
-                    let p = f.curve.from + (f.curve.to - f.curve.from) * t * (b + t * (c + t * d));
-                    assert!((-0.00001..=1.00001).contains(&p));
+                for curve in [f.curve, f.opacity] {
+                    let [b, c, d] = curve.terms();
+                    for j in 0..=100 {
+                        let t = j as f32 / 100.;
+                        let p = curve.from + (curve.to - curve.from) * t * (b + t * (c + t * d));
+                        assert!((-0.00001..=1.00001).contains(&p));
+                    }
                 }
             }
             f.go(1.);

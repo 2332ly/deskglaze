@@ -53,9 +53,15 @@ pub fn first_dt() -> f32 {
     1.0 / crate::view::HZ.load(std::sync::atomic::Ordering::Relaxed).clamp(60, 240) as f32
 }
 
+/// 合成器偶尔错过一帧时，避免把整段阻塞时间变成一次突跳。
+/// 混合刷新率的桌面上仍允许较慢的屏幕按 60Hz 更新。
+fn step_dt(elapsed: f32, frame: f32) -> f32 {
+    elapsed.min((frame * 2.).max(1. / 60.))
+}
+
 /// 收起与放大各自从端点起步。途中反向沿用当前进度。
 pub fn approach(v: f32, to: f32, elapsed: f32, tau: f32) -> f32 {
-    let dt = if v == 0.0 || v == 1.0 { first_dt().min(0.008) } else { elapsed.min(0.034) };
+    let dt = if v == 0.0 || v == 1.0 { first_dt().min(0.008) } else { step_dt(elapsed, first_dt()) };
     let n = v + (to - v) * (1.0 - (-dt / tau).exp());
     if (n - to).abs() < 0.004 { to } else { n }
 }
@@ -225,7 +231,7 @@ impl Glide {
     pub fn roll(&self, now: f32, max: f32) -> f32 {
         let Some(to) = self.wheel.get().map(|t| t.clamp(0.0, max)) else { self.beat.set(None); return now };
         if self.still.get() || self.held.get() || self.precise.get() { self.cancel_wheel(); return to; }
-        let dt = self.beat.replace(Some(Instant::now())).map_or_else(first_dt, |t| t.elapsed().as_secs_f32().min(0.05));
+        let dt = self.beat.replace(Some(Instant::now())).map_or_else(first_dt, |t| step_dt(t.elapsed().as_secs_f32(), first_dt()));
         let x = now + (to - now) * (1.0 - (-dt * speed() / 0.032).exp());
         if (to - x).abs() < 0.4 { self.cancel_wheel(); return to; }
         self.rolled.set(Some(x));
@@ -300,6 +306,15 @@ impl Carry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_frame_does_not_turn_into_a_large_scroll_or_hover_jump() {
+        for hz in [60., 90., 120., 144., 240.] {
+            let frame = 1. / hz;
+            assert_eq!(super::step_dt(frame, frame), frame);
+            assert_eq!(super::step_dt(1. / 60., frame), 1. / 60.);
+            assert!(super::step_dt(0.050, frame) <= (2. * frame).max(1. / 60.));
+        }
+    }
     use super::*;
     use std::time::Duration;
     #[test]

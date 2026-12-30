@@ -113,11 +113,16 @@ pub(super) fn expansion(height: f32, compact: f32, full: f32, resizing_page: boo
 }
 
 pub(super) fn opacity(p: f32, split: f32) -> f32 {
-    smooth(if p < split {
-        1. - p / split
-    } else {
-        (p - split) / (1. - split)
-    })
+    // Keep the provider's swap point and clock. Fade just around that point
+    // so the departing or arriving view stays legible during the rest of travel.
+    const WIDTH: f32 = 0.10;
+    smooth(((p - split).abs() / WIDTH).min(1.))
+}
+
+/// Keep the provider's vertical offset easing over the full expansion. Tying it
+/// to the shorter fade would move all the text in just one or two frames.
+pub(super) fn lift(p: f32, split: f32) -> f32 {
+    1. - smooth(((p - split) / (1. - split)).clamp(0., 1.))
 }
 
 /// Match only within a single provider and a single activity. No lookups in other publishers.
@@ -184,6 +189,33 @@ mod tests {
         assert_eq!(expansion(28., 28., 252., false), 0.);
         assert_eq!(expansion(140., 28., 252., false), 0.5);
         assert_eq!(expansion(6., 28., 28., false), 0.);
+    }
+
+    #[test]
+    fn content_fade_stays_near_the_provider_split_in_both_directions() {
+        for split in [0.1, 0.28, 0.42, 0.9] {
+            assert_eq!(opacity(0., split), 1.);
+            assert_eq!(opacity(1., split), 1.);
+            assert_eq!(opacity(split, split), 0.);
+            for direction in [-1., 1.] {
+                let mut last = 0.;
+                for n in 0..=12 {
+                    let p = (split + direction * n as f32 * 0.01).clamp(0., 1.);
+                    let a = opacity(p, split);
+                    assert!(a >= last && a <= 1.);
+                    if n == 5 {
+                        assert!((a - 0.5).abs() < 0.001);
+                    }
+                    if n >= 10 {
+                        assert!((a - 1.).abs() < 0.001);
+                    }
+                    last = a;
+                }
+            }
+        }
+        assert_eq!(lift(0.42, 0.42), 1.);
+        assert!(lift(0.55, 0.42) > 0.8 && opacity(0.55, 0.42) == 1.);
+        assert_eq!(lift(1., 0.42), 0.);
     }
 
     #[test]

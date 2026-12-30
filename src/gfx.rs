@@ -1021,21 +1021,22 @@ impl GlassCard {
 
 impl Glass {
     /// 与内容矩阵用同一条三次曲线。贝塞尔横坐标等分，参数就是时间。
-    fn animate(&self, c: Curve, transform: Transform, base: f32) -> Result<()> {
+    fn animate(&self, c: Curve, opacity: Curve, transform: Transform, base: f32) -> Result<()> {
         use windows::core::h;
         let m = self.visual.Compositor()?;
-        let ease = m.CreateCubicBezierEasingFunction(
-            Vector2 { X: 1. / 3., Y: c.slope / 3. }, Vector2 { X: 2. / 3., Y: 1. })?;
-        let duration = windows::Foundation::TimeSpan { Duration: (c.seconds * 10_000_000.).round() as i64 };
+        let easing = |curve: Curve| m.CreateCubicBezierEasingFunction(
+            Vector2 { X: 1. / 3., Y: curve.slope / 3. }, Vector2 { X: 2. / 3., Y: 1. });
+        let duration = |curve: Curve| windows::Foundation::TimeSpan { Duration: (curve.seconds * 10_000_000.).round() as i64 };
         let alpha = m.CreateScalarKeyFrameAnimation()?;
-        alpha.SetDuration(duration)?;
-        alpha.InsertKeyFrame(0., c.from * base)?;
-        alpha.InsertKeyFrameWithEasingFunction(1., c.to * base, &ease)?;
+        alpha.SetDuration(duration(opacity))?;
+        alpha.InsertKeyFrame(0., opacity.from * base)?;
+        alpha.InsertKeyFrameWithEasingFunction(1., opacity.to * base, &easing(opacity)?)?;
         self.visual.StartAnimation(h!("Opacity"), &alpha)?;
+        let ease = easing(c)?;
         let vector = |name: &HSTRING, from: Vector3, to: Vector3| -> Result<()> {
             if from == to { return Ok(()); }
             let a = m.CreateVector3KeyFrameAnimation()?;
-            a.SetDuration(duration)?;
+            a.SetDuration(duration(c))?;
             a.InsertKeyFrame(0., from)?;
             a.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
             self.visual.StartAnimation(name, &a)
@@ -1081,7 +1082,7 @@ pub struct Surface {
     pub shown: std::cell::Cell<bool>,
     /// 打开、关闭动画：(不透明度, 横向偏移, 纵向偏移)，见 fade.rs
     pub fx: std::cell::Cell<(f32, i32, i32)>,
-    motion: std::cell::Cell<Option<Transform>>,
+    motion: std::cell::Cell<Option<(Transform, f32)>>,
     /// 玻璃自己的不透明度，再乘上动画的
     base: std::cell::Cell<f32>,
 }
@@ -1629,27 +1630,29 @@ impl Surface {
         true
     }
     /// 任何一层不支持系统动画时，两层一起退回逐帧透明度更新。
-    pub fn animate(&self, curve: Curve, transform: Transform) -> bool {
+    pub fn animate(&self, curve: Curve, opacity: Curve, transform: Transform) -> bool {
         let mut swap = self.swap.borrow_mut();
         let Some(s) = swap.as_mut() else { return false };
-        if s.animate(curve, transform).is_err()
-            || self.glass.as_ref().is_some_and(|g| g.animate(curve, transform, self.base.get()).is_err()) {
+        if s.animate(curve, opacity, transform).is_err()
+            || self.glass.as_ref().is_some_and(|g| g.animate(curve, opacity, transform, self.base.get()).is_err()) {
             self.motion.set(None);
-            s.settle(curve.from);
-            if let Some(g) = &self.glass { g.settle(self.base.get() * curve.from); }
+            s.settle(opacity.from);
+            if let Some(g) = &self.glass { g.settle(self.base.get() * opacity.from); }
             return false;
         }
-        self.motion.set(Some(transform));
+        self.motion.set(Some((transform, curve.from)));
         true
     }
     /// 动画的一帧：整个表面（连同玻璃）变淡、挪开一点，内容不重画
-    pub fn pose(&self, a: f32, dx: i32, dy: i32) {
+    pub fn pose(&self, a: f32, dx: i32, dy: i32, progress: f32) {
         let was = self.fx.replace((a, dx, dy));
-        if self.motion.get().is_some() {
-            if a == 1. || a == 0. {
+        if let Some((transform, _)) = self.motion.get() {
+            if (progress == 1. || progress == 0.) && progress == a {
                 self.motion.set(None);
                 if let Some(s) = self.swap.borrow_mut().as_mut() { s.settle(a); }
                 if let Some(g) = &self.glass { g.settle(self.base.get() * a); }
+            } else {
+                self.motion.set(Some((transform, progress)));
             }
             return;
         }
@@ -1925,7 +1928,7 @@ impl Surface {
 
     /// 直接合成时窗口不动，输入按此刻的视觉位置反算。
     fn transform(&self) -> (f32, f32, f32) {
-        self.motion.get().map_or((0., 0., 1.), |m| m.at(self.fx.get().0))
+        self.motion.get().map_or((0., 0., 1.), |(m, progress)| m.at(progress))
     }
     pub fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
         let (dx, dy, k) = self.transform();
@@ -2120,11 +2123,14 @@ mod tests {
         s.glass(Some(rect), 8., 1.);
         assert!(s.draw_hidden(&g, 255, |g| g.fill(rect, 8., rgba(0x303030, 0.5))));
         let transform = Transform { x: 3., y: 3., shrink: 0.03 };
-        assert!(s.animate(Curve { from: 0.2, to: 1., seconds: 0.15, slope: 3. }, transform));
-        s.pose(0.5, 0, 0);
+        let enter = Curve { from: 0.2, to: 1., seconds: 0.15, slope: 2. };
+        assert!(s.animate(enter, Curve { seconds: 0.08, ..enter }, transform));
+        s.pose(1., 0, 0, 0.5);
+        assert!(s.motion.get().is_some());
         assert_eq!(s.to_logical(100, 100), (100., 100.));
-        assert!(s.animate(Curve { from: 0.5, to: 0., seconds: 0.12, slope: -0.45 }, transform));
-        s.pose(0., 0, 0);
+        let exit = Curve { from: 0.5, to: 0., seconds: 0.12, slope: -0.45 };
+        assert!(s.animate(exit, Curve { from: 1., slope: 1.2, ..exit }, transform));
+        s.pose(0., 0, 0, 0.);
         assert!(s.motion.get().is_none());
     }
     /// 隐藏窗口验证旧内容的 GPU 截取，以及合成过程中反算的点击坐标。
@@ -2140,11 +2146,11 @@ mod tests {
         draw(0x0000ff);
         draw(0xff0000);
         let c = Curve { from: 0.25, to: 1., seconds: 0.15, slope: 3. };
-        assert!(s.animate(c, Transform { x: 20., y: 0., shrink: 0. }));
-        s.pose(0.5, 0, 0);
+        assert!(s.animate(c, Curve { seconds: 0.08, ..c }, Transform { x: 20., y: 0., shrink: 0. }));
+        s.pose(1., 0, 0, 0.5);
         assert_eq!(s.to_logical(60, 50), (40., 40.));
         assert_eq!(s.screen_rect(15, 120), [125, 25, 295, 115]);
-        s.pose(1., 0, 0);
+        s.pose(1., 0, 0, 1.);
         assert_eq!(s.to_logical(60, 50), (48., 40.));
         let mut departures = Departures::default();
         let go = crate::glide::Glide::default();
