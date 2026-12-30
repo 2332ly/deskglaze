@@ -116,9 +116,13 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
+        #[serde(default)]
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32,
+            /// None 沿用主题、底板与强调色规则。自定义颜色只覆盖 Dock。
+            pub dock_dot_color: Option<u32>,
+            /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false, under: 0.0 } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, dock_dot_color: None, no_bar: false, no_dock: false, under: 0.0 } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -131,6 +135,7 @@ macro_rules! opts {
                 $(*s += &format!("{}={}\n", stringify!($n), self.$n);)*
                 $(*s += &format!("{}={}\n", stringify!($p), self.$p);)*
                 *s += &format!("accent={:06X}\n", self.accent);
+                if let Some(c) = self.dock_dot_color { *s += &format!("dock_dot_color={c:06X}\n"); }
             }
         }
     };
@@ -149,6 +154,7 @@ opts! {
         desk_ink = false, desk_dbl = false, isle_multi = false, isle_shots = false, isle_timers = true, dock_tray = false,
     }
     num {
+        dock_dot_opacity = 1.0, 0.0, 1.0;
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
@@ -450,6 +456,12 @@ impl Config {
                 continue;
             }
             match k {
+                "dock_dot_color" => {
+                    let rgb = v.strip_prefix('#').unwrap_or(v);
+                    if rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        c.dock_dot_color = u32::from_str_radix(rgb, 16).ok();
+                    }
+                }
                 "accent" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.accent = x & 0xFFFFFF; },
                 "clock" if !v.is_empty() => { clock = true; c.clock = v.into(); }
                 "bar_left" => c.zones[0] = zone(v),
@@ -1027,6 +1039,25 @@ mod tests {
         assert_eq!(c.pins[0].target, "C:\\Windows\\explorer.exe");
         assert_eq!(Config::parse("glass=0").style, SOLID);
     }
+    #[test]
+    fn dock_indicator_settings_are_optional_and_round_trip() {
+        let old = Config::parse("dot_style=4\ndot_accent=1\ndot_many=0");
+        assert_eq!((old.dock_dot_color, old.dock_dot_opacity), (None, 1.0));
+        assert!(!old.text().contains("dock_dot_color="));
+        let mut c = Config::parse(&format!("{}dock_dot_color=#0b02aF\ndock_dot_opacity=0.37", old.text()));
+        assert_eq!((c.dock_dot_color, c.dock_dot_opacity), (Some(0x0B02AF), 0.37));
+        assert_eq!(Config::parse(&c.text()), c);
+        c.dock_dot_color = None;
+        c.dock_dot_opacity = 1.0;
+        assert_eq!(c, old);
+        for (rgb, expected) in [("000000", Some(0)), ("FFFFFF", Some(0xFFFFFF)), ("123", None), ("-00001", None), ("1234567", None)] {
+            assert_eq!(Config::parse(&format!("dock_dot_color={rgb}")).dock_dot_color, expected);
+        }
+        for (value, expected) in [("-1", 0.0), ("0", 0.0), ("2", 1.0), ("NaN", 1.0)] {
+            assert_eq!(Config::parse(&format!("dock_dot_opacity={value}")).dock_dot_opacity, expected);
+        }
+    }
+
     #[test]
     fn set_keeps_spaces() {
         let mut c = Config::parse("set= a | label |  文字 | x  \r\n");

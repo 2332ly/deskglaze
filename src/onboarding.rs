@@ -354,6 +354,8 @@ impl App {
                 r.guide_switch("hide_taskbar", t!("set.taskbar"), t!("help.taskbar"), o.hide_taskbar);
                 if o.dock {
                     r.guide_switch("autohide", t!("set.dock.hide"), t!("set.dock.hide.note"), o.autohide);
+                }
+                if o.dock || o.bar {
                     r.guide_switch("previews", t!("set.previews"), t!("help.previews"), o.previews);
                 }
                 r.guide_switch("win", t!("guide.win"), t!("guide.win.tip"), d.flag("win", self.cfg.apps_key() == "win"));
@@ -385,7 +387,7 @@ impl App {
             }
             NEWS => {
                 r.guide_text(t!("guide.news.tip"));
-                for (name, tip, tab) in [("guide.short","guide.news.start",ABOUT), ("tab.layout","guide.news.layout",100), ("tab.switcher","guide.news.switch",SWITCHER), ("guide.backup","guide.news.backup",SYS)] {
+                for (name, tip, tab) in [("guide.short","guide.news.start",ABOUT), ("tab.layout","guide.news.layout",100), ("tab.switcher","guide.news.switch",SWITCHER), ("guide.backup","guide.news.backup",BACKUP)] {
                     r.info(tr(name), t!("guide.configure"), Some(Act::Guide(Action::Settings(tab))));
                     r.guide_text(tr(tip));
                 }

@@ -3413,7 +3413,9 @@ impl App {
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v {
-                    if k == crate::helper::MANAGER {
+                    if k == crate::settings::DOT_PICKER {
+                        if let Ok(color) = f.parse::<u32>() { self.setting(Act::DotColor(Some(color))); }
+                    } else if k == crate::helper::MANAGER {
                         if crate::config::task_manager_path(&f) {
                             self.cfg.task_manager = f;
                             self.save_cfg();
