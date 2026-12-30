@@ -33,7 +33,7 @@ If the taskbar stays hidden, double-click `恢复系统任务栏.cmd` in the pro
 No account is required. The Dock, app search and window switching work offline.
 
 - **Local data.** DeskGlaze stores settings, logs and app launch statistics in `%APPDATA%\DeskGlaze\`. App search remembers your choices without saving the original search text.
-- **Windows registry.** DeskGlaze leaves the default Windows shell setting (`Winlogon\Shell`) unchanged. Installation, updates, login startup, notification banners and switching between light and dark modes may write to the current user’s registry.
+- **Windows registry.** DeskGlaze leaves the default Windows shell setting (`Winlogon\Shell`) unchanged.
 - **Windows and notifications.** DeskGlaze may cache window thumbnails in the local temp folder on exit. Turn off **Dock → Behavior → Show window previews on hover** to clear them. Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only.
 - **Online features.** Automatic update checks are on by default. Disable them under **System → Updates**. The plugin store, weather and online lyrics contact their respective services. WebDAV backups require a manual upload. Install plugins only from trusted sources.
 
