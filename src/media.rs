@@ -78,8 +78,17 @@ impl TrackWait {
         self.until
     }
 
+    fn transport(&mut self, app: String, command: u8, now: Instant) {
+        if matches!(command, 0 | 2) {
+            self.skip = Some((app, now + TRACK_GRACE));
+        } else if self.skip.as_ref().is_some_and(|(target, _)| *target == app) {
+            // 切歌后马上点暂停，不能把这次暂停也当成加载过程。
+            self.skip = None;
+        }
+    }
+
     // 会话消失通常是播放器已退出。只有刚向这个播放器发过切歌指令才等它重建会话。
-    fn missing(&mut self, old: &Now, now: Instant) -> Option<Instant> {
+    fn hold_skip(&mut self, old: &Now, now: Instant) -> Option<Instant> {
         let (app, until) = self.skip.as_ref()?;
         if old.app != *app || old.video || old.plain || old.local.is_some() || now >= *until { return None; }
         self.until = Some(self.until.unwrap_or(*until).min(*until));
@@ -87,6 +96,11 @@ impl TrackWait {
     }
 
     fn smtc(&mut self, old: &Now, status: Option<Status>, title: Option<&str>, now: Instant) -> Option<Instant> {
+        // QQ 音乐在托盘中暂停会被岛隐藏。切歌时新标题和播放状态不一定同时到达。
+        if self.skip.is_some() && old.playing && !matches!(status, Some(Status::Playing | Status::Closed))
+            && player_id(&old.app) == "qqmusic" {
+            if let Some(end) = self.hold_skip(old, now) { return Some(end); }
+        }
         // 新的暂停、停止和关闭立即生效。已暂停时主动切歌，可以保留暂停的快照。
         let can_wait = matches!(status, Some(Status::Playing | Status::Changing | Status::Opened))
             || status == Some(Status::Paused) && !old.playing;
@@ -141,7 +155,7 @@ static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, Skip(String, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
+enum Msg { Session, Props, State, Poll, Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -325,10 +339,8 @@ pub fn win_cmd(exe: &str, aumid: &str, c: u8) {
 }
 
 pub fn command(s: &Session, c: u8) -> bool {
-    if matches!(c, 0 | 2) {
-        if let Ok(app) = s.SourceAppUserModelId() {
-            if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Skip(app.to_string(), Instant::now() + TRACK_GRACE)); }
-        }
+    if let Ok(app) = s.SourceAppUserModelId() {
+        if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Transport(app.to_string(), c, Instant::now())); }
     }
     match c {
         0 => s.TrySkipPreviousAsync(),
@@ -403,7 +415,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Msg::Props => props = true,
                 Msg::State => state = true,
                 Msg::Poll => poll = true,
-                Msg::Skip(app, until) => wait.skip = Some((app, until)),
+                Msg::Transport(app, command, at) => wait.transport(app, command, at),
                 Msg::Lyric(k, v) => results.push((k, v)),
                 Msg::Seek(k) => if let Some(w) = &watch { let d = get(|n| n.dur).unwrap_or(0.0); let _ = w.s.TryChangePlaybackPositionAsync((k * d * 1e7) as i64).and_then(|o| o.join()); },
             }
@@ -547,7 +559,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     #[cfg(feature = "shot")]
     if FAKE.load(Relaxed) { return None; }
     let Some(s) = s else {
-        if let Some(end) = get(|old| wait.missing(old, Instant::now())).flatten() { return Some(end); }
+        if let Some(end) = get(|old| wait.hold_skip(old, Instant::now())).flatten() { return Some(end); }
         *wait = TrackWait::default();
         let _g = GEN_LOCK.lock().unwrap();
         if GEN.load(Relaxed) == gen { *NOW.lock().unwrap() = None; }
@@ -889,6 +901,48 @@ mod tests {
     }
 
     #[test]
+    fn qq_skip_in_tray_keeps_music_even_when_the_title_is_present() {
+        let old = Now { app: "Tencent.QQMusic".into(), ..current_track() };
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        let mut wait = TrackWait::default();
+        wait.transport(old.app.clone(), 2, t);
+        // QQ 音乐收在托盘时，提交一次非播放状态就会让岛的音乐页消失。
+        assert!(!crate::island::player_visible(&old.app, false, &[]));
+        for (ms, state, title) in [
+            (50, Status::Paused, None),
+            (90, Status::Stopped, Some("第一首")),
+            (150, Status::Opened, Some("第二首")),
+            (200, Status::Paused, Some("第二首")),
+        ] {
+            let keep = wait.smtc(&old, Some(state), title, t + Duration::from_millis(ms));
+            assert_eq!(keep, Some(end), "intermediate status {state:?}");
+            assert!(crate::island::player_visible(&old.app, keep.is_some() && old.playing, &[]));
+        }
+        assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), t + Duration::from_millis(240)), None);
+        assert!(wait.skip.is_none() && wait.until.is_none());
+    }
+
+    #[test]
+    fn qq_skip_ends_on_user_pause_close_or_timeout() {
+        let old = Now { app: "Tencent.QQMusic".into(), ..current_track() };
+        let mut wait = TrackWait::default();
+        let t = Instant::now();
+        let end = t + TRACK_GRACE;
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        wait.transport(old.app.clone(), 0, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), Some(end));
+        wait.transport(old.app.clone(), 1, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Paused), None, t), None);
+        wait.transport(old.app.clone(), 2, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Closed), None, t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
+        wait.transport(old.app.clone(), 2, t);
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, t), Some(end));
+        assert_eq!(wait.smtc(&old, Some(Status::Stopped), None, end), None);
+    }
+
+    #[test]
     fn track_change_does_not_mask_pause_stop_or_close() {
         let old = current_track();
         let t = Instant::now();
@@ -896,7 +950,7 @@ mod tests {
             let mut wait = TrackWait { skip: Some((old.app.clone(), t + TRACK_GRACE)), ..Default::default() };
             assert!(wait.smtc(&old, Some(Status::Changing), None, t).is_some());
             assert_eq!(wait.smtc(&old, Some(status), Some(""), t), None);
-            assert_eq!(wait.missing(&old, t), None);
+            assert_eq!(wait.hold_skip(&old, t), None);
         }
         for n in [Now::default(), Now { playing: false, ..current_track() },
                   Now { plain: true, ..current_track() }, Now { video: true, ..current_track() }] {
@@ -913,7 +967,7 @@ mod tests {
         wait.skip = Some((old.app.clone(), t + TRACK_GRACE));
         assert_eq!(wait.smtc(&old, Some(Status::Paused), Some(""), t), Some(t + TRACK_GRACE));
         assert_eq!(wait.smtc(&old, Some(Status::Paused), Some("第二首"), t), None);
-        assert_eq!(wait.missing(&old, t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
     }
 
     #[test]
@@ -922,17 +976,17 @@ mod tests {
         let mut wait = TrackWait::default();
         let t = Instant::now();
         let end = t + TRACK_GRACE;
-        assert_eq!(wait.missing(&old, t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
         wait.skip = Some(("Other.exe".into(), end));
-        assert_eq!(wait.missing(&old, t), None);
+        assert_eq!(wait.hold_skip(&old, t), None);
         wait.skip = Some((old.app.clone(), end));
-        assert_eq!(wait.missing(&old, t), Some(end));
+        assert_eq!(wait.hold_skip(&old, t), Some(end));
         let resumed = t + Duration::from_millis(500);
         assert_eq!(wait.smtc(&old, Some(Status::Playing), Some(""), resumed), Some(end));
         assert_eq!(wait.smtc(&old, Some(Status::Playing), Some("第二首"), resumed), None);
-        assert_eq!(wait.missing(&old, resumed), None);
+        assert_eq!(wait.hold_skip(&old, resumed), None);
         wait.skip = Some((old.app.clone(), end));
-        assert_eq!(wait.missing(&old, end), None);
+        assert_eq!(wait.hold_skip(&old, end), None);
     }
     #[test]
     fn own_lyrics_first() {
