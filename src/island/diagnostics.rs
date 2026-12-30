@@ -41,6 +41,11 @@ pub fn stage_for(a: &mut App, k: &str) {
         "sound" => { a.isle.outs = vec![("a".into(), "扬声器 (示例声卡)".into(), true), ("b".into(), "示例蓝牙耳机".into(), false)]; a.isle.page = Some(A::Sound); }
         "clips" => { a.isle.clips = ["https://example.com/a", "#0A84FF", "C:\\示例\\报告.docx", "1700000000", "{\"a\":1}", "普通文字", "第七条"].map(|s| Clip::new(s.into())).into(); a.isle.clips[0].pin = true; a.isle.page = Some(A::Clips); }
         "ask" => { a.isle_do(Do::Timer(300)); a.isle_do(Do::Timer(1500)); }
+        "weather" => {
+            crate::weather::sample(a.isle_option("city"));
+            a.isle.page = Some(A::Weather);
+            if let Some(i) = &mut a.island { i.open = true; }
+        }
         "tools" => a.isle.page = Some(A::Tools),
         "tip" => { a.isle.page = Some(A::Tools); if let Some(i) = &mut a.island { i.open = true; } a.island_flash(Flash::Msg(0xEA8F, 0x0A84FF, "示例聊天：小明".into(), "晚上一起吃饭吗？我订了七点的位置".into(), Some(Act::None))); }
         "drop" => { if let Some(i) = &mut a.island { (i.over, i.aim, i.open) = (Some((3, false)), Some(true), true); } }
@@ -168,6 +173,17 @@ pub fn audit(a: &mut App) -> Vec<String> {
     ck("拿走一个", a.isle.shelf.len() == 49 && a.isle_picked() == [v[5].clone()]);
     a.isle_do(Do::ClearFiles); a.isle_do(Do::Unclear);
     ck("撤销清空", a.isle.shelf.len() == 49);
+    open(a, A::Tools);
+    a.isle.keep = false;
+    a.island.as_mut().unwrap().open = false;
+    a.toggle_isle_clips();
+    let allowed = a.isle_clips_available();
+    ck("仅在允许历史时响应快捷键", snap(a).0 == allowed);
+    if allowed {
+        ck("快捷键直达剪贴板首页", a.stage().0 == A::Clips && a.isle.leaf == 0);
+        a.toggle_isle_clips();
+        ck("再次按键收起", !snap(a).0 && a.isle.page.is_none());
+    }
     // Respect the provider's history preference in the same way as the real page list.
     if a.feat("hist") {
         ck("启用后可打开剪贴板", a.pages().contains(&A::Clips));

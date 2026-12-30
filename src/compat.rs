@@ -1,6 +1,7 @@
 //! 对有自己渲染循环或会隐藏捕获内容的窗口，保留系统原生显示和过渡。
 use crate::{taskbar, tasks};
 use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongW, GWL_STYLE, WS_CHILD, WS_MINIMIZEBOX, WS_THICKFRAME}};
 
 pub static GAME_MODE: AtomicBool = AtomicBool::new(true);
@@ -9,6 +10,14 @@ fn file(path: &str) -> &str { path.rsplit(['\\', '/']).next().unwrap_or("") }
 
 fn game(exe: &str, class: &str, title: &str) -> bool {
     let name = file(exe);
+    // 窗口化游戏没有全屏几何特征。只认运行时窗口，排除编辑器和通用的 SDL 工具。
+    match class {
+        "UnityWndClass" => return !name.eq_ignore_ascii_case("Unity.exe"),
+        "UnrealWindow" => return !name.to_ascii_lowercase().contains("editor"),
+        "Valve001" => return true,
+        "SDL_app" | "SDL3_app" => return exe.to_ascii_lowercase().contains(r"\steamapps\common\"),
+        _ => {}
+    }
     if name.eq_ignore_ascii_case("Minecraft.Windows.exe") { return true; }
     let java = name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("java.exe");
     let renderer = class.starts_with("GLFW") || class.eq_ignore_ascii_case("LWJGL");
@@ -44,25 +53,50 @@ pub fn native(h: HWND) -> bool {
 
 #[derive(Default)]
 pub struct Foreground {
-    last: (isize, u32),
+    last: (isize, u32, bool),
     pub active: bool,
     full: bool,
+    pub game_first: bool,
+    desktop: bool,
+    boosted: bool,
 }
 
 impl Foreground {
-    pub fn update(&mut self, enabled: bool, fullscreen: impl FnOnce(isize) -> bool) -> bool {
+    // 仅改变处理 Dock、顶栏、灵动岛的消息线程。后台动画和插件消息不能触发提级。
+    fn wants_boost(&self, input: bool) -> bool {
+        !self.game_first && (self.desktop || input)
+    }
+
+    /// 返回 true 时需要安排一次计时器，结束这次短暂的交互提级。
+    pub fn ui_priority(&mut self, input: bool) -> bool {
+        let boost = self.wants_boost(input);
+        if self.boosted == boost { return false; }
+        let priority = if boost { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) }.is_err() { return false; }
+        self.boosted = boost;
+        boost && !self.desktop
+    }
+
+    fn sync_priority(&mut self, changed: bool, any_full: bool) {
+        self.game_first = self.active || any_full;
+        if changed || self.game_first || self.desktop { self.ui_priority(false); }
+    }
+
+    pub fn update(&mut self, enabled: bool, any_full: bool, fullscreen: impl FnOnce(isize) -> bool) -> bool {
         GAME_MODE.store(enabled, Ordering::Relaxed);
         let h = unsafe { GetForegroundWindow() };
         let id = h.0 as isize;
         let pid = taskbar::pid_of(h);
-        let next = if enabled { (id, pid) } else { (0, 0) };
+        let next = (id, pid, enabled);
         let was = self.active;
         let changed = self.last != next;
         if changed {
             self.last = next;
-            self.active = enabled && id != 0 && pid != std::process::id()
+            self.desktop = id != 0 && (pid == std::process::id() || crate::view::desktop_class(&tasks::class_of(h)));
+            self.active = enabled && id != 0 && !self.desktop
                 && game_window(h, &tasks::exe_of(pid).unwrap_or_default());
         }
+        self.sync_priority(changed, any_full);
         let full = self.active && fullscreen(id);
         if self.active && (changed || self.full != full) {
             crate::config::log(if full { "游戏兼容：前台全屏，暂停窗口动画和预览采集" }
@@ -78,6 +112,51 @@ impl Foreground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_yields_to_windowed_games_and_fullscreen_on_another_display() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass, GetThreadPriority};
+        std::thread::spawn(|| {
+            let class = || unsafe { GetPriorityClass(GetCurrentProcess()) };
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let original = class();
+            let mut fg = Foreground { desktop: true, ..Default::default() };
+            fg.sync_priority(true, false);
+            assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL.0);
+            assert!(!fg.ui_priority(true));
+            // 副屏进入全屏，主屏仍是桌面。禁止提级，退出后自动恢复。
+            fg.sync_priority(false, true);
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+            assert!(!fg.ui_priority(true));
+            fg.sync_priority(false, false);
+            assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL.0);
+            fg.desktop = false;
+            fg.sync_priority(true, false);
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+            assert!(fg.ui_priority(true));
+            assert!(!fg.ui_priority(true));
+            assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL.0);
+            fg.ui_priority(false);
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+            assert!(fg.ui_priority(true));
+            fg.active = true;
+            fg.sync_priority(true, false);
+            assert!(!fg.ui_priority(true));
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+            assert_eq!(class(), original);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn windowed_game_classes_exclude_editors_and_generic_sdl() {
+        assert!(game("game.exe", "UnityWndClass", ""));
+        assert!(game("game.exe", "UnrealWindow", ""));
+        assert!(game("game.exe", "Valve001", ""));
+        assert!(game(r"D:\Steam\SteamApps\common\Arcade\game.exe", "SDL_app", ""));
+        assert!(!game("Unity.exe", "UnityWndClass", ""));
+        assert!(!game("UnrealEditor.exe", "UnrealWindow", ""));
+        assert!(!game("player.exe", "SDL_app", ""));
+    }
+
     #[test]
     fn game_windows_do_not_include_java_tools_or_launchers() {
         assert!(game(r"C:\bin\JAVAW.exe", "GLFW30", "modpack"));

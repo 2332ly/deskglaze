@@ -116,9 +116,13 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
+        #[serde(default)]
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32,
+            /// None 沿用主题、底板与强调色规则。自定义颜色只覆盖 Dock。
+            pub dock_dot_color: Option<u32>,
+            /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false, under: 0.0 } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, dock_dot_color: None, no_bar: false, no_dock: false, under: 0.0 } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -131,6 +135,7 @@ macro_rules! opts {
                 $(*s += &format!("{}={}\n", stringify!($n), self.$n);)*
                 $(*s += &format!("{}={}\n", stringify!($p), self.$p);)*
                 *s += &format!("accent={:06X}\n", self.accent);
+                if let Some(c) = self.dock_dot_color { *s += &format!("dock_dot_color={c:06X}\n"); }
             }
         }
     };
@@ -144,11 +149,12 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, isle_multi = false, isle_shots = false, isle_timers = true, dock_tray = false,
     }
     num {
+        dock_dot_opacity = 1.0, 0.0, 1.0;
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
@@ -297,6 +303,8 @@ pub struct Config {
     pub home: String,
     /// 任务管理器替代程序。空值沿用系统的 taskmgr.exe 入口。
     pub task_manager: String,
+    /// 专辑封面在没有播放时打开的本地程序。由用户选择，不接受插件脚本指定的路径。
+    pub idle_player: String,
     /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
     pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
@@ -374,12 +382,12 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
-pub fn task_manager_path(path: &str) -> bool {
+pub fn local_exe_path(path: &str) -> bool {
     let p = std::path::Path::new(path);
     matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
         && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
@@ -390,7 +398,7 @@ impl Config {
     pub fn bin_visible(&self) -> bool { self.show_bin || self.pins.iter().any(|p| p.target == crate::drop::BIN) }
 
     pub fn task_manager_target(&self) -> &str {
-        if task_manager_path(&self.task_manager) && std::path::Path::new(&self.task_manager).is_file() {
+        if local_exe_path(&self.task_manager) && std::path::Path::new(&self.task_manager).is_file() {
             &self.task_manager
         } else { "taskmgr.exe" }
     }
@@ -450,6 +458,12 @@ impl Config {
                 continue;
             }
             match k {
+                "dock_dot_color" => {
+                    let rgb = v.strip_prefix('#').unwrap_or(v);
+                    if rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        c.dock_dot_color = u32::from_str_radix(rgb, 16).ok();
+                    }
+                }
                 "accent" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.accent = x & 0xFFFFFF; },
                 "clock" if !v.is_empty() => { clock = true; c.clock = v.into(); }
                 "bar_left" => c.zones[0] = zone(v),
@@ -492,7 +506,8 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
-                "task_manager" if task_manager_path(v) => c.task_manager = v.into(),
+                "task_manager" if local_exe_path(v) => c.task_manager = v.into(),
+                "idle_player" if local_exe_path(v) => c.idle_player = v.into(),
                 "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
@@ -553,6 +568,7 @@ impl Config {
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
         if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
+        if !self.idle_player.is_empty() { s += &format!("idle_player={}\n", self.idle_player); }
         if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
@@ -959,6 +975,18 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
+    fn dock_lock_and_idle_player_round_trip() {
+        let path = r"C:\Program Files\音乐\Player.EXE";
+        let cfg = Config::parse(&format!("dock_lock=1\nidle_player={path}"));
+        let saved = Config::parse(&cfg.text());
+        assert!(saved.dock_lock);
+        assert_eq!(saved.idle_player, path);
+        for bad in ["", "Player.exe", r"\\host\share\Player.exe", r"C:\Player.exe --play", r"C:\Player.cmd"] {
+            let cfg = Config::parse(&format!("idle_player={bad}"));
+            assert!(!cfg.dock_lock && cfg.idle_player.is_empty());
+        }
+    }
+    #[test]
     fn task_manager_round_trip() {
         let path = r"C:\Program Files\任务管理器\Argus.EXE";
         let c = Config::parse(&format!("task_manager={path}"));
@@ -1036,6 +1064,25 @@ mod tests {
         assert_eq!(c.pins[0].target, "C:\\Windows\\explorer.exe");
         assert_eq!(Config::parse("glass=0").style, SOLID);
     }
+    #[test]
+    fn dock_indicator_settings_are_optional_and_round_trip() {
+        let old = Config::parse("dot_style=4\ndot_accent=1\ndot_many=0");
+        assert_eq!((old.dock_dot_color, old.dock_dot_opacity), (None, 1.0));
+        assert!(!old.text().contains("dock_dot_color="));
+        let mut c = Config::parse(&format!("{}dock_dot_color=#0b02aF\ndock_dot_opacity=0.37", old.text()));
+        assert_eq!((c.dock_dot_color, c.dock_dot_opacity), (Some(0x0B02AF), 0.37));
+        assert_eq!(Config::parse(&c.text()), c);
+        c.dock_dot_color = None;
+        c.dock_dot_opacity = 1.0;
+        assert_eq!(c, old);
+        for (rgb, expected) in [("000000", Some(0)), ("FFFFFF", Some(0xFFFFFF)), ("123", None), ("-00001", None), ("1234567", None)] {
+            assert_eq!(Config::parse(&format!("dock_dot_color={rgb}")).dock_dot_color, expected);
+        }
+        for (value, expected) in [("-1", 0.0), ("0", 0.0), ("2", 1.0), ("NaN", 1.0)] {
+            assert_eq!(Config::parse(&format!("dock_dot_opacity={value}")).dock_dot_opacity, expected);
+        }
+    }
+
     #[test]
     fn set_keeps_spaces() {
         let mut c = Config::parse("set= a | label |  文字 | x  \r\n");

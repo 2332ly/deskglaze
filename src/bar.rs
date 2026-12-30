@@ -961,7 +961,8 @@ impl App {
         // 单独放的插件在设置里换位置，这里只能点
         let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
-        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
+        // 顶栏的合并任务按钮和 Dock 共用固定顺序。
+        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
@@ -1495,12 +1496,26 @@ fn spread(style: u8, wins: usize, many: bool) -> Vec<f32> {
 pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool, wins: usize) {
     for d in spread(style, wins, o.dot_many) { mark_one(g, o, style, if side { (x, y + d) } else { (x + d, y) }, wide, on, side, bar); }
 }
-#[allow(clippy::too_many_arguments)]
-fn mark_one(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
+// 自动模式保留原有的前后台颜色与透明度。自定义色使用用户指定的不透明度。
+fn indicator_tint(o: &crate::config::Opts, base: C, bar: bool) -> C {
+    if bar { return base; }
+    match o.dock_dot_color {
+        Some(rgb) => rgba(rgb, o.dock_dot_opacity),
+        None => opacity(base, o.dock_dot_opacity),
+    }
+}
+
+pub(crate) fn indicator_color(g: &Gfx, o: &crate::config::Opts, on: bool, bar: bool) -> C {
     use crate::config::{BOLD, FLAT, NEON, TILES};
     // 这几种底板带着强调色，指示也用强调色才搭；主人自己选过样式的照旧
     let own = !bar && o.dot_style == 0 && matches!(o.finish, BOLD | NEON | FLAT | TILES);
     let c = match (on, own || o.dot_accent || (bar && o.dot_style == 0)) { (true, true) => g.accent, (false, _) if own => C { a: 0.6, ..g.accent }, (true, false) => g.fg(), _ => g.fg2() };
+    indicator_tint(o, c, bar)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_one(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
+    let c = indicator_color(g, o, on, bar);
     let (w, h) = match style {
         1 => { let k = if on { 2.2 } else { 1.9 }; return g.circle(x, y, k, c); }
         2 => (if on { 15.0 } else { 6.0 }, 2.6),
@@ -1753,6 +1768,21 @@ mod tests {
         assert_eq!(tray_drop_pop(m - 2.0, m + 20.0, 270.0, 92.0, 3, false), None);
         assert_eq!(tray_drop_pop(m + 60.0, m + 25.0, 270.0, 92.0, 3, false), Some(1));
         assert_eq!(tray_drop_pop(m + 250.0, m + 25.0, 270.0, 92.0, 6, true), Some(6));
+    }
+
+    #[test]
+    fn dock_indicator_tint_does_not_change_the_bar() {
+        use super::{indicator_tint, rgba};
+        let mut o = crate::config::Opts::default();
+        let base = rgba(0x001122, 0.6);
+        assert_eq!(indicator_tint(&o, base, false), base);
+        o.dock_dot_opacity = 0.5;
+        assert_eq!(indicator_tint(&o, base, false), rgba(0x001122, 0.3));
+        o.dock_dot_color = Some(0xAB3088);
+        assert_eq!(indicator_tint(&o, base, false), rgba(0xAB3088, 0.5));
+        assert_eq!(indicator_tint(&o, base, true), base);
+        o.dock_dot_opacity = 0.0;
+        assert_eq!(indicator_tint(&o, base, false).a, 0.0);
     }
 
     #[test]

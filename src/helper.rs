@@ -82,13 +82,14 @@ pub fn child(size: i32, tile: bool, list: bool) {
 /// 子进程由工作线程启动，界面线程不等待。(已关闭, 进程)
 type Slot = Arc<Mutex<(bool, Option<OwnedHandle>)>>;
 pub const MANAGER: &str = "#pick-task-manager";
+pub const PLAYER: &str = "#pick-idle-player";
 /// 选择程序或图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
-pub fn pick_file(manager: bool) {
+pub fn pick_file(program_title: Option<&str>) {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::*;
     let wide = |s: String| s.encode_utf16().collect::<Vec<u16>>();
-    let (filter, title) = if manager {
-        ("*.exe\0*.exe".to_owned(), t!("set.manager.choose"))
+    let (filter, title) = if let Some(title) = program_title {
+        ("*.exe\0*.exe".to_owned(), title)
     } else {
         (format!("{}\0*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe", t!("pick.kinds")), t!("pick.title"))
     };
@@ -214,7 +215,7 @@ fn first_request(rx: &Receiver<String>, delay: Duration) -> Result<Option<String
 
 impl Helper {
     /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
-    pub fn start(tile: bool, warm: bool, cached: bool, size: i32, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, warm: bool, cached: impl FnOnce() -> bool + Send + 'static, size: i32, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
@@ -222,7 +223,8 @@ impl Helper {
         let warming = background.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            let first = if cached && !warm {
+            // 复用管道线程先取磁盘图标，保证缓存一定先于 Shell 列表返回。
+            let first = if cached() && !warm {
                 let Ok(first) = first_request(&rx, Duration::from_millis(190)) else { return on_end() };
                 first
             } else { None };

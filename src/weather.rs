@@ -1,19 +1,25 @@
-//! 天气：主人在灵动岛里选了「天气」并填了城市才联网。数据来自 Open-Meteo，只发送城市名和它的经纬度。
+//! 天气：灵动岛已填城市且正在显示天气摘要或预报时才联网。数据来自 Open-Meteo，只发送城市名和它的经纬度。
 use crate::gfx::{rgba, Gfx, C, R};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Now { pub temp: i32, pub code: u32, pub day: bool }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error { City, Offline }
-struct State { city: String, spot: Option<(f64, f64)>, now: Result<Option<Now>, Error>, next: Instant }
+#[derive(Debug, PartialEq)]
+struct Day { today: bool, date: String, weekday: usize, code: u32, low: i32, high: i32 }
+#[derive(Debug, PartialEq)]
+struct Forecast { now: Now, feels: Option<i32>, days: Vec<Day> }
+type Report = Result<Option<Arc<Forecast>>, Error>;
+struct State { city: String, spot: Option<(f64, f64)>, now: Report, next: Instant }
 static S: Mutex<Option<State>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 取当前天气；到时间了就在后台更新：成功后半小时一次，失败两分钟后再试
-pub fn get(city: &str) -> Result<Option<Now>, Error> {
+fn get(city: &str) -> Report {
     let city = city.trim();
     if city.is_empty() { return Ok(None); }
     let mut s = S.lock().unwrap();
@@ -26,7 +32,7 @@ pub fn get(city: &str) -> Result<Option<Now>, Error> {
             let r = fetch(&city, spot);
             if let Some(st) = S.lock().unwrap().as_mut().filter(|s| s.city == city) {
                 match r {
-                    Ok((spot, now)) => (st.spot, st.now, st.next) = (Some(spot), Ok(Some(now)), Instant::now() + Duration::from_secs(1800)),
+                    Ok((spot, now)) => (st.spot, st.now, st.next) = (Some(spot), Ok(Some(Arc::new(now))), Instant::now() + Duration::from_secs(1800)),
                     Err(e) if !matches!(st.now, Ok(Some(_))) => st.now = Err(e),
                     Err(_) => {} // 网络短暂不可用时保留上次天气
                 }
@@ -54,23 +60,74 @@ fn locate(city: &str, mut search: impl FnMut(&str) -> Option<String>) -> Result<
     Err(Error::City)
 }
 
-fn fetch(city: &str, spot: Option<(f64, f64)>) -> Result<((f64, f64), Now), Error> {
+fn fetch(city: &str, spot: Option<(f64, f64)>) -> Result<((f64, f64), Forecast), Error> {
     let spot = match spot {
         Some(s) => s,
         None => locate(city, |name| crate::net::text(&format!("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name={}", crate::media::enc(name)), 1 << 20, 10, &[]))?,
     };
-    let j = crate::net::text(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code,is_day", spot.0, spot.1), 1 << 20, 10, &[]).ok_or(Error::Offline)?;
+    let j = crate::net::text(&format!("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=weather_code,temperature_2m_min,temperature_2m_max&timezone=auto&forecast_days=4", spot.0, spot.1), 1 << 20, 10, &[]).ok_or(Error::Offline)?;
     Ok((spot, parse(&j).ok_or(Error::Offline)?))
 }
-fn parse(j: &str) -> Option<Now> {
-    // 前面还有一段同名的单位说明，从真正的数值那段开始找
-    let c = &j[j.find("\"current\":")?..];
-    Some(Now { temp: num(c, "temperature_2m")?.round() as i32, code: num(c, "weather_code")? as u32, day: num(c, "is_day")? > 0.5 })
+fn parse(j: &str) -> Option<Forecast> {
+    let doc: Value = serde_json::from_str(j).ok()?;
+    let (c, d) = (&doc["current"], &doc["daily"]);
+    let degrees = |v: &Value| v.as_f64().map(|t| t.round() as i32);
+    let code = |v: &Value| v.as_u64().filter(|&n| n <= 99).map(|n| n as u32);
+    let now = Now { temp: degrees(&c["temperature_2m"])?, code: code(&c["weather_code"])?,
+        day: c["is_day"].as_u64()? == 1 };
+    // 用城市当地日期计算星期。逐日按相同下标取值，某天缺数不影响其余天或实况。
+    let days = (0..4).filter_map(|i: usize| {
+        let date = d["time"][i].as_str()?;
+        let mut parts = date.split('-');
+        let (y,m,day) = (parts.next()?.parse::<i32>().ok()?, parts.next()?.parse::<i32>().ok()?, parts.next()?.parse::<i32>().ok()?);
+        if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=crate::popup::days(y,m)).contains(&day) || parts.next().is_some() { return None; }
+        Some(Day { today: i == 0, date: date.into(), weekday: crate::popup::weekday(y,m,day) as usize,
+            code: code(&d["weather_code"][i])?, low: degrees(&d["temperature_2m_min"][i])?, high: degrees(&d["temperature_2m_max"][i])? })
+    }).collect();
+    Some(Forecast { now, feels: degrees(&c["apparent_temperature"]), days })
 }
-fn num(s: &str, k: &str) -> Option<f64> {
-    let k = format!("\"{k}\":");
-    let v = s[s.find(&k)? + k.len()..].trim_start();
-    v[..v.find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '.' | 'e' | '+'))).unwrap_or(v.len())].parse().ok()
+
+fn report(city: &str) -> Result<Arc<Forecast>, &'static str> {
+    match get(city) {
+        Ok(Some(w)) => Ok(w),
+        Ok(None) if city.trim().is_empty() => Err(t!("island.city")),
+        Ok(None) => Err(t!("island.weather.wait")),
+        Err(Error::City) => Err(t!("island.weather.city")),
+        Err(Error::Offline) => Err(t!("island.weather.offline")),
+    }
+}
+
+pub fn summary(city: &str) -> String {
+    match report(city) {
+        Ok(w) => format!("{}° {}", w.now.temp, name(w.now.code)),
+        Err(msg) => msg.into(),
+    }
+}
+
+pub fn details(city: &str) -> Value {
+    let city = city.trim();
+    match report(city) {
+        Ok(w) => project(city, &w),
+        Err(msg) => json!({"city":city,"message":msg}),
+    }
+}
+
+fn project(city: &str, w: &Forecast) -> Value {
+    let days = w.days.iter().map(|d| json!({
+        "date":d.date,"today":d.today,"weekday":crate::lang::tr(crate::bar::WEEK[d.weekday]),
+        "code":d.code,"name":name(d.code),"low":d.low,"high":d.high
+    })).collect::<Vec<_>>();
+    json!({"city":city,"temp":w.now.temp,"code":w.now.code,"name":name(w.now.code),
+        "day":w.now.day,"feels":w.feels,"days":days})
+}
+
+/// 用固定数据验证天气页，不向天气服务发请求。
+#[cfg(feature = "shot")]
+pub fn sample(city: &str) {
+    let forecast = parse(r#"{"current":{"temperature_2m":7,"apparent_temperature":6,"weather_code":3,"is_day":1},
+        "daily":{"time":["2026-12-30","2026-12-31","2027-01-01","2027-01-02"],
+        "temperature_2m_min":[3,2,-4,-2],"temperature_2m_max":[11,12,4,7],"weather_code":[3,2,71,0]}}"#).unwrap();
+    *S.lock().unwrap() = Some(State { city: city.trim().into(), spot: None, now: Ok(Some(Arc::new(forecast))), next: Instant::now() + Duration::from_secs(1800) });
 }
 
 /// 国际通用的天气代码 → 名称
@@ -123,8 +180,17 @@ mod tests {
     fn reply() {
         // 取自真实返回
         let j = r#"{"latitude":39.89455,"longitude":116.35983,"current_units":{"time":"iso8601","temperature_2m":"°C","weather_code":"wmo code","is_day":""},"current":{"time":"2026-12-24T10:00","interval":900,"temperature_2m":-1.6,"weather_code":3,"is_day":0}}"#;
-        assert_eq!(parse(j), Some(Now { temp: -2, code: 3, day: false }));
-        assert_eq!(num(j, "longitude"), Some(116.35983));
+        assert_eq!(parse(j).unwrap().now, Now { temp: -2, code: 3, day: false });
+        assert_eq!(details("  ")["message"], t!("island.city"));
+        let j = r#"{"current":{"temperature_2m":-1.6,"apparent_temperature":-3.9,"weather_code":3,"is_day":0},
+            "daily":{"time":["2026-12-31","2027-01-01","2027-01-02","2027-02-30"],
+            "temperature_2m_min":[-5.7,null,-4,2],"temperature_2m_max":[0,1,3.8,8],"weather_code":[0,63,71,3]}}"#;
+        let v = project("武汉", &parse(j).unwrap());
+        assert_eq!(v["feels"], -4);
+        assert_eq!(v["days"].as_array().unwrap().len(), 2);
+        assert_eq!(v["days"][0]["low"], -6);
+        assert_eq!(v["days"][1]["high"], 4);
+        assert_eq!(v["days"][1]["weekday"], "周六");
         assert_eq!(parse("{}"), None);
         assert_eq!((name(0), name(63), name(75), name(99)), ("晴", "中雨", "大雪", "雷雨"));
     }

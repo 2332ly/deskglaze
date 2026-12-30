@@ -34,7 +34,7 @@ No account is required. The Dock, app search and window switching work offline.
 
 - **Local data.** DeskGlaze stores settings, logs and app launch statistics in `%APPDATA%\DeskGlaze\`. App search remembers your choices without saving the original search text.
 - **Windows registry.** DeskGlaze leaves the default Windows shell setting (`Winlogon\Shell`) unchanged.
-- **Windows and notifications.** DeskGlaze may cache window thumbnails in the local temp folder on exit. Turn off **Dock → Behavior → Show window previews on hover** to clear them. Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only.
+- **Windows and notifications.** DeskGlaze may cache window thumbnails in the local temp folder on exit. Turn off **Dock → Interaction → Show window previews on hover** to clear them. Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only.
 - **Online features.** Automatic update checks are on by default. Disable them under **System → Updates**. The plugin store, weather and online lyrics contact their respective services. WebDAV backups require a manual upload. Install plugins only from trusted sources.
 
 [Data storage and privacy controls](docs/guide.en.md#privacy-settings) · [Report an issue](https://github.com/perfree/deskglaze/issues)

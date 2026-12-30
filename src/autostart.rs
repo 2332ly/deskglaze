@@ -1,4 +1,4 @@
-//! 登录时自动启动。用「登录时触发」的计划任务：注册表 Run 里的程序要等 Explorer 空闲，
+//! 登录时自动启动。手动开启时优先用「登录时触发」的计划任务：注册表 Run 里的程序要等 Explorer 空闲，
 //! 再一个接一个启动，前面的软件一慢就跟着等，实测能拖到半分钟以上。
 //! 任务只对当前用户、普通权限，创建时不需要管理员；公司策略等原因创建不了时退回 Run。
 use crate::config::log;
@@ -30,7 +30,7 @@ pub fn on() -> bool {
     if let Some((t, v)) = *s { if t.elapsed() < Duration::from_secs(3) { return v; } }
     let v = std::env::current_exe().is_ok_and(|p| {
         let cur = p.to_string_lossy();
-        (run_on(NAME) && run_get(NAME).as_deref().and_then(exe_of).is_some_and(|e| crate::install::same_path(e, &cur)))
+        run_info(NAME).is_some_and(|(on, cmd)| on && exe_of(&cmd).is_some_and(|e| crate::install::same_path(e, &cur)))
             || task_on(&cur)
     });
     *s = Some((Instant::now(), v));
@@ -62,59 +62,69 @@ pub fn clear(own: &str) -> bool {
 /// 这一项是 own 的，或者指向的程序已经不在了
 fn ours(e: Option<&str>, own: &str, exists: impl Fn(&str) -> bool) -> bool { e.is_none_or(|e| crate::install::same_path(e, own) || !exists(e)) }
 
-/// 把旧版本写在 Run 里的自启动换成计划任务；安装版启动时顺便把仍指向便携版的自启动切过来。
+/// 启动时只维护已选的自启动方式，已有 Run 项不再尝试改用计划任务。
 /// 被用户在任务管理器或计划任务里禁用的不动
 pub fn migrate() {
     let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         {
             let _l = LOCK.lock().unwrap();
-            let cur = std::env::current_exe().ok();
-            let installed = cur.as_deref().is_some_and(crate::install::is_installed_exe);
-            let cur_s = cur.as_deref().map(|p| p.to_string_lossy().into_owned());
-            // 旧名的程序换成当前程序
-            if run_on(OLD) {
-                if let Some(e) = &cur_s { if enable(e) { run_del(OLD); } }
-            } else if run_on(NAME) {
-                let command = run_get(NAME);
-                let old = command.as_deref().and_then(exe_of).map(String::from);
-                // 便携版移动过且旧文件确实已不存在时才接管，开发版不抢占登记。
-                let repair = old.as_deref().zip(cur_s.as_deref()).is_some_and(|(old, cur)| orphaned(old, cur));
-                let target = if installed || repair {
-                    cur_s.clone()
-                } else {
-                    old.clone().filter(|e| std::path::Path::new(e).exists())
-                };
-                if let Some(target) = target {
-                    match task_add(&target) {
-                        Ok(()) => { run_del(NAME); log("自启动已改用计划任务"); }
-                        Err(e) => {
-                            let moved = (installed || repair) && !old.as_deref().is_some_and(|o| crate::install::same_path(o, &target));
-                            let legacy = cur_s.as_deref().is_some_and(|cur| crate::install::same_path(cur, &target))
-                                && command.as_deref().is_some_and(|cmd| cmd == format!("\"{target}\""));
-                            if moved || legacy {
-                                if run_fallback(&target) {
-                                    log("已更新注册表登录启动命令");
-                                }
-                            } else {
-                                log(&format!("自启动无法改用计划任务，继续用注册表: {e}"));
-                            }
-                        }
-                    }
-                }
-            } else if let (Some(cur), Some((true, xml))) = (&cur_s, task_info()) {
-                let repair = command_from_xml(&xml).is_some_and(|old| orphaned(&old, cur));
-                if let Some(updated) = update_task_xml(&xml, cur, installed || repair) {
-                    match sid().and_then(|sid| register(&sid, &updated, TASK_UPDATE)) {
-                        Ok(()) => log("已更新登录自启动任务"),
-                        Err(e) => log(&format!("更新自启动任务失败: {e}")),
-                    }
-                }
+            if let Ok(exe) = std::env::current_exe() {
+                maintain_login(&exe.to_string_lossy(), crate::install::is_installed_exe(&exe));
             }
             *SEEN.lock().unwrap() = None;
         }
         unsafe { CoUninitialize(); }
     });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoginUpdate { Keep, WriteRun, RemoveOldRun, CheckTask }
+
+fn login_update(cur: &str, run: Option<(bool, String)>, old_enabled: bool, can_move: impl FnOnce(&str) -> bool) -> LoginUpdate {
+    use LoginUpdate::*;
+    let command = match run {
+        Some((true, cmd)) => cmd,
+        // 旧名只在新项不存在时改名，不能覆盖用户已禁用的新项。
+        None if old_enabled => return WriteRun,
+        Some((false, _)) if old_enabled => return Keep,
+        _ => return CheckTask,
+    };
+    let Some(old) = exe_of(&command) else { return Keep };
+    if crate::install::same_path(old, cur) {
+        // 只给旧版的纯路径命令补 --logon，保留用户自定义的参数。
+        if command == format!("\"{old}\"") { return WriteRun; }
+        if old_enabled { return RemoveOldRun; }
+    } else if can_move(old) {
+        return WriteRun;
+    }
+    Keep
+}
+
+fn maintain_login(cur: &str, installed: bool) {
+    let old_enabled = matches!(run_info(OLD), Some((true, _)));
+    // 安装版接管旧路径，便携版只修复已确认不存在的副本。
+    let can_move = |old: &str| installed || orphaned(old, cur);
+    match login_update(cur, run_info(NAME), old_enabled, can_move) {
+        LoginUpdate::Keep => {}
+        LoginUpdate::RemoveOldRun => run_del(OLD),
+        LoginUpdate::WriteRun => {
+            if write_run(cur) {
+                if old_enabled { run_del(OLD); }
+                log("已更新注册表登录启动命令");
+            }
+        }
+        LoginUpdate::CheckTask => {
+            let Some((true, xml)) = task_info() else { return };
+            let move_task = command_from_xml(&xml).as_deref().is_some_and(can_move);
+            if let Some(updated) = update_task_xml(&xml, cur, move_task) {
+                match sid().and_then(|sid| register(&sid, &updated, TASK_UPDATE)) {
+                    Ok(()) => log("已更新登录自启动任务"),
+                    Err(e) => log(&format!("更新自启动任务失败: {e}")),
+                }
+            }
+        }
+    }
 }
 
 /// 等 Explorer 的任务栏出来并能回应，否则藏不住它、托盘也接管不了
@@ -135,7 +145,7 @@ fn enable(exe: &str) -> bool {
         Ok(()) => { run_del(NAME); true }
         Err(e) => {
             log(&format!("创建自启动任务失败，改用注册表: {e}"));
-            run_fallback(exe)
+            write_run(exe)
         }
     }
 }
@@ -151,7 +161,7 @@ fn repairable(old: &str, cur: &str, exists: impl Fn(&str) -> std::io::Result<boo
 }
 
 fn run_command(exe: &str) -> String { format!("\"{exe}\" {ARG}") }
-fn run_fallback(exe: &str) -> bool {
+fn write_run(exe: &str) -> bool {
     let ok = run_set(NAME, &run_command(exe));
     if !ok { log("写入注册表自启动失败"); }
     ok
@@ -163,13 +173,13 @@ fn run_get(name: PCWSTR) -> Option<String> {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.is_ok()
         .then(|| String::from_utf16_lossy(&b[..n as usize / 2]).trim_end_matches('\0').to_string())
 }
-/// 登记了，并且没有被任务管理器禁用
-fn run_on(name: PCWSTR) -> bool {
-    if run_get(name).is_none() { return false; }
+/// 注册表项是否启用，以及登记的登录命令。区分不存在与被任务管理器禁用。
+fn run_info(name: PCWSTR) -> Option<(bool, String)> {
+    let command = run_get(name)?;
     let mut b = [0u8; 64];
     let mut n = b.len() as u32;
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, APPROVED, name, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as _), Some(&mut n)) };
-    r.is_err() || n == 0 || b[0] & 1 == 0
+    Some((r.is_err() || n == 0 || b[0] & 1 == 0, command))
 }
 fn run_set(name: PCWSTR, v: &str) -> bool {
     let s: Vec<u16> = v.encode_utf16().chain([0]).collect();
@@ -325,6 +335,37 @@ mod tests {
         assert_eq!(exe_of(r"D:\a b\x.exe"), Some(r"D:\a b\x.exe"));
         assert_eq!(exe_of("\"\""), None);
         assert_eq!(exe_of(" "), None);
+    }
+    #[test]
+    fn active_run_stays_in_registry() {
+        let exe = r"C:\My Apps\DeskGlaze\deskglaze.exe";
+        let check = |cmd| login_update(exe, Some((true, cmd)), false, |_| panic!("路径未变"));
+        assert_eq!(check(run_command(&exe.to_uppercase())), LoginUpdate::Keep);
+        assert_eq!(check(format!("\"{exe}\" --custom")), LoginUpdate::Keep);
+        // 旧版命令只需补一次参数，之后每次登录不再改写。
+        assert_eq!(check(format!("\"{exe}\"")), LoginUpdate::WriteRun);
+        assert_eq!(check(run_command(exe)), LoginUpdate::Keep);
+    }
+    #[test]
+    fn run_rename_respects_current_entry() {
+        use LoginUpdate::*;
+        let exe = r"D:\DeskGlaze\deskglaze.exe";
+        let check = |run, old| login_update(exe, run, old, |_| true);
+        assert_eq!(check(None, true), WriteRun);
+        assert_eq!(check(Some((false, run_command(exe))), true), Keep);
+        assert_eq!(check(Some((true, run_command(exe))), true), RemoveOldRun);
+        assert_eq!(check(None, false), CheckTask);
+        assert_eq!(check(Some((false, run_command(exe))), false), CheckTask);
+    }
+    #[test]
+    fn run_path_follows_install_or_missing_portable_copy() {
+        let exe = r"D:\DeskGlaze\deskglaze.exe";
+        let other = r"E:\Portable\deskglaze.exe";
+        let run = || Some((true, run_command(other)));
+        assert_eq!(login_update(exe, run(), false, |_| true), LoginUpdate::WriteRun);
+        let portable = |exists| login_update(exe, run(), false, |old| repairable(old, exe, |_| Ok(exists)));
+        assert_eq!(portable(true), LoginUpdate::Keep);
+        assert_eq!(portable(false), LoginUpdate::WriteRun);
     }
     #[test]
     fn clears_only_its_own() {

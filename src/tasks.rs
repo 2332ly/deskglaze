@@ -1653,9 +1653,55 @@ fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u
 static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 全屏或录屏只暂停采集，现有预览仍可查看和保存。
 static SHOTS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 留下来的预览帧：窗口 → (宽, 高, 像素)
-type Shot = (u32, u32, std::sync::Arc<Vec<u8>>);
-static SHOTS: std::sync::Mutex<Option<HashMap<isize, Shot>>> = std::sync::Mutex::new(None);
+/// 仅限制常驻的备用帧像素，临时读回纹理和面板的 Direct2D 位图单独管理。
+const SHOT_BYTES: usize = 8 << 20;
+pub(crate) type Shot = (u32, u32, std::sync::Arc<Vec<u8>>);
+#[derive(Default)]
+struct ShotCache {
+    frames: HashMap<isize, (Shot, u64)>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl ShotCache {
+    fn read(&mut self, h: isize) -> Option<Shot> {
+        let (shot, last) = self.frames.get_mut(&h)?;
+        self.clock += 1;
+        *last = self.clock;
+        Some(shot.clone())
+    }
+
+    fn insert(&mut self, h: isize, shot: Shot, limit: usize, iconic: impl Fn(isize) -> bool) -> bool {
+        self.clock += 1;
+        self.bytes += shot.2.capacity();
+        if let Some((old, _)) = self.frames.insert(h, (shot, self.clock)) {
+            self.bytes -= old.2.capacity();
+        }
+        if self.bytes <= limit { return true; }
+        // 只在超出预算时检查窗口现状。可见窗口可以直接使用 DWM，同一类按最近使用时间淘汰。
+        let mut order: Vec<_> = self.frames.iter().map(|(&id, (_, last))| (iconic(id), *last, id)).collect();
+        order.sort_unstable();
+        for (_, _, id) in order {
+            if self.bytes <= limit { break; }
+            if let Some((old, _)) = self.frames.remove(&id) { self.bytes -= old.2.capacity(); }
+        }
+        self.frames.contains_key(&h)
+    }
+
+    fn store(&mut self, h: isize, shot: Shot) -> bool {
+        self.insert(h, shot, SHOT_BYTES, |id| unsafe { IsIconic(hw(id)) }.as_bool())
+    }
+
+    fn retain(&mut self, live: impl Fn(isize) -> bool) {
+        self.frames.retain(|h, (shot, _)| {
+            if live(*h) { return true; }
+            self.bytes -= shot.2.capacity();
+            false
+        });
+    }
+}
+
+static SHOTS: std::sync::LazyLock<std::sync::Mutex<ShotCache>> = std::sync::LazyLock::new(Default::default);
 
 /// 「窗口预览」开关变过几次。抓一帧期间开关动过，抓到的就不要了
 static SHOTS_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1664,8 +1710,7 @@ fn shots_gen() -> u32 { SHOTS_GEN.load(std::sync::atomic::Ordering::SeqCst) }
 fn put_shot(h: isize, gen: u32, s: (u32, u32, Vec<u8>)) -> bool {
     let mut g = SHOTS.lock().unwrap();
     if !can_capture() || gen != shots_gen() { return false; }
-    g.get_or_insert_with(HashMap::new).insert(h, (s.0, s.1, s.2.into()));
-    true
+    g.store(h, (s.0, s.1, s.2.into()))
 }
 
 pub fn shots_enabled() -> bool { SHOTS_ON.load(std::sync::atomic::Ordering::SeqCst) }
@@ -1688,13 +1733,13 @@ pub fn set_shots_enabled(on: bool) {
     {
         let mut g = SHOTS.lock().unwrap();
         if SHOTS_ON.swap(on, std::sync::atomic::Ordering::SeqCst) != on { SHOTS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
-        if !on { *g = None; }
+        if !on { *g = ShotCache::default(); }
     }
     if !on && !cfg!(feature = "shot") { remove_shots_file(&shot_cache_path()); }
 }
 
 #[cfg(test)]
-pub fn clear_shots() { *SHOTS.lock().unwrap() = None; }
+pub fn clear_shots() { *SHOTS.lock().unwrap() = ShotCache::default(); }
 
 /// 哪个窗口：窗口句柄会被系统重复使用，进程号和启动时间也相同才是同一个
 type Who = (u32, u64);
@@ -1740,17 +1785,15 @@ pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32
 }
 #[cfg(test)]
 pub(crate) fn seed_preview(h: isize, w: u32, height: u32, pixels: Vec<u8>) {
-    SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, (w, height, pixels.into()));
+    // 绘制基准预置固定数量的截图（100 窗口中 50 个最小化），保持前后版本上传负载一致。
+    SHOTS.lock().unwrap().insert(h, (w, height, pixels.into()), usize::MAX, |_| false);
 }
-pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
-pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
-pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
-    // Direct2D 上传可能等驱动，先释放动画帧缓存锁。
-    let (w, height, pixels) = SHOTS.lock().unwrap().as_ref()?.get(&h)?.clone();
-    Some(f(w, height, &pixels))
-}
+pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().frames.contains_key(&h) }
+pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().frames.get(&h).map(|(s, _)| (s.0, s.1)) }
+/// 返回共享像素，Direct2D 上传前释放缓存锁。只查询尺寸或是否存在不算使用。
+pub(crate) fn shot(h: isize) -> Option<Shot> { SHOTS.lock().unwrap().read(h) }
 pub fn keep_shots(live: impl Fn(isize) -> bool) {
-    if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); }
+    SHOTS.lock().unwrap().retain(live);
 }
 
 fn shot_cache_path() -> std::path::PathBuf { std::env::temp_dir().join("deskglaze-shots.bin") }
@@ -1803,14 +1846,14 @@ fn save_shots_to(path: &std::path::Path) {
         remove_shots_file(path);
         return;
     }
-    let all: Vec<isize> = SHOTS.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.keys().copied().collect());
+    let all: Vec<isize> = SHOTS.lock().unwrap().frames.keys().copied().collect();
     let mut live: Vec<(bool, isize, Who)> = all.into_iter().filter(|&h| unsafe { IsWindow(Some(hw(h))) }.as_bool()).map(|h| (!unsafe { IsIconic(hw(h)) }.as_bool(), h, who_of(h))).filter(|x| x.2.0 != 0 && x.2.1 != 0).collect();
     // 优先保留最小化窗口的备用帧，可见窗口直接使用 DWM。
     live.sort_unstable();
     // 只复制要写的这几张
     let data = {
         let g = SHOTS.lock().unwrap();
-        let v: Vec<_> = g.iter().flat_map(|m| live.iter().filter_map(|&(_, h, (pid, st))| m.get(&h).map(|(w, ht, px)| (h, pid, st, *w, *ht, px.as_slice())))).take(SHOT_KEEP).collect();
+        let v: Vec<_> = live.iter().filter_map(|&(_, h, (pid, st))| g.frames.get(&h).map(|((w, ht, px), _)| (h, pid, st, *w, *ht, px.as_slice()))).take(SHOT_KEEP).collect();
         if v.is_empty() { None } else { Some(encode_shots(&v)) }
     };
     let Some(data) = data.filter(|_| shots_enabled()) else { return remove_shots_file(path) };
@@ -1847,8 +1890,9 @@ fn load_shots_from(path: &std::path::Path) {
     if !restored.is_empty() {
         let mut g = SHOTS.lock().unwrap();
         if shots_enabled() {
-            let m = g.get_or_insert_with(HashMap::new);
-            for (h, v) in restored { m.entry(h).or_insert(v); }
+            for (h, v) in restored {
+                if !g.frames.contains_key(&h) { g.store(h, v); }
+            }
         }
     }
 }
@@ -2208,6 +2252,51 @@ mod tests {
     static SHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn shot_cache_fifty_full_frames_stay_within_runtime_budget() {
+        let mut cache = ShotCache::default();
+        let bytes = (SHOT_W * SHOT_H * 4) as usize;
+        for h in 1..=50 {
+            let pixels = vec![123; bytes];
+            assert!(cache.insert(h, (SHOT_W, SHOT_H, pixels.into()), SHOT_BYTES, |_| true));
+            assert!(cache.bytes <= SHOT_BYTES);
+        }
+        assert_eq!(cache.frames.len(), SHOT_BYTES / bytes);
+        assert_eq!(cache.bytes, cache.frames.len() * bytes);
+        assert!(!cache.frames.contains_key(&1) && cache.frames.contains_key(&50));
+    }
+
+    #[test]
+    fn shot_cache_bounds_bytes_and_tracks_reads_replacements_and_removals() {
+        let mut cache = ShotCache::default();
+        let frame = |w: u32| (w, 1, std::sync::Arc::new(vec![0u8; w as usize * 4]));
+        for h in 1..=3 { assert!(cache.insert(h, frame(2), 24, |_| true)); }
+        assert_eq!(cache.bytes, 24);
+        cache.read(1).unwrap();
+        assert!(cache.insert(4, frame(2), 24, |_| true));
+        assert!(cache.frames.contains_key(&1) && !cache.frames.contains_key(&2));
+        assert!(cache.insert(1, frame(1), 24, |_| true));
+        assert_eq!(cache.bytes, 20);
+        assert!(cache.insert(5, frame(5), 24, |_| true));
+        assert_eq!(cache.bytes, 24);
+        assert_eq!(cache.frames.len(), 2);
+        cache.retain(|h| h != 5);
+        assert_eq!(cache.bytes, 4);
+        assert_eq!(cache.read(1).unwrap().0, 1);
+    }
+
+    #[test]
+    fn shot_cache_prefers_currently_minimized_windows_over_newer_visible_frames() {
+        let mut cache = ShotCache::default();
+        let frame = || (1, 1, std::sync::Arc::new(vec![0u8; 4]));
+        for h in 1..=2 { assert!(cache.insert(h, frame(), 8, |_| false)); }
+        assert!(cache.insert(3, frame(), 8, |h| h != 2));
+        assert!(cache.frames.contains_key(&1) && !cache.frames.contains_key(&2));
+        assert!(!cache.insert(4, frame(), 8, |h| h != 4));
+        assert!(cache.frames.contains_key(&1) && cache.frames.contains_key(&3));
+        assert_eq!(cache.bytes, 8);
+    }
+
+    #[test]
     fn pause_keeps_cache_and_rejects_late_shots() {
         use std::sync::atomic::Ordering::SeqCst;
         let _guard = SHOT_TEST_LOCK.lock().unwrap();
@@ -2220,20 +2309,19 @@ mod tests {
         assert!(!put_shot(id, shots_gen(), (1, 1, vec![8; 4])));
         pause_shots(false);
         assert!(!put_shot(id, old, (1, 1, vec![9; 4])));
-        assert_eq!(shot(id, |_, _, p| p[0]), Some(7));
+        assert_eq!(shot(id).map(|(_, _, p)| p[0]), Some(7));
         assert!(put_shot(id, shots_gen(), (1, 1, vec![10; 4])));
         keep_shots(|h| h != id);
         SHOTS_ON.store(prev, SeqCst);
     }
 
     #[test]
-    fn shot_callback_releases_cache_lock_and_keeps_pixels_alive() {
+    fn shot_snapshot_releases_cache_lock_and_keeps_pixels_alive() {
         let _guard = SHOT_TEST_LOCK.lock().unwrap();
         seed_preview(-100, 1, 1, vec![42; 4]);
-        shot(-100, |w, h, px| {
-            SHOTS.try_lock().unwrap().as_mut().unwrap().remove(&-100);
-            assert_eq!((w, h, px), (1, 1, &[42u8; 4][..]));
-        }).unwrap();
+        let (w, h, px) = shot(-100).unwrap();
+        SHOTS.try_lock().unwrap().retain(|h| h != -100);
+        assert_eq!((w, h, px.as_slice()), (1, 1, &[42u8; 4][..]));
         assert!(!has_shot(-100));
     }
 
@@ -2314,7 +2402,7 @@ mod tests {
         load_shots_from(&cache);
         assert!(!cache.exists() && !has_shot(id));
 
-        // 4. 内存缓存为空（SHOTS == None）时，save_shots_to 同样主动删除旧文件
+        // 4. 内存缓存为空时，save_shots_to 同样主动删除旧文件
         clear_shots();
         std::fs::write(&cache, b"stale-when-none").unwrap();
         save_shots_to(&cache);

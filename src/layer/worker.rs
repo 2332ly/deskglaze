@@ -177,6 +177,11 @@ impl Renderer {
 
 impl Scene {
     fn layout(&mut self, layout: Layout, ctl: HWND) {
+        // 按住时也可能切进游戏。不能等到窗口收到松手才把插件降回后台。
+        if self.game_first != layout.game_first {
+            self.game_first = layout.game_first;
+            if self.layers.iter().any(|l| l.down) { interactive(!self.game_first); }
+        }
         let before = self.cfg.render;
         self.cfg.o = layout.opts;
         self.cfg.tones = layout.tones;
@@ -425,6 +430,20 @@ impl Scene {
     }
 }
 
+const TRIM_AFTER: Duration = Duration::from_secs(5);
+
+// 只使用嵌入画布的插件不需要检查鼠标和桌面窗口。资源清理完毕后可一直等消息。
+fn wait_ms(now: Instant, deadlines: [Option<Instant>; 3], more: bool, painting: bool) -> u32 {
+    let timeout = if more { 1 } else if painting { 6 } else { u32::MAX };
+    let Some(at) = deadlines.into_iter().flatten().min() else { return timeout };
+    let ms = at.saturating_duration_since(now).as_nanos().div_ceil(1_000_000);
+    ms.clamp(1, timeout as u128) as u32
+}
+
+fn frame_rate(game_first: bool, hz: u32) -> u32 {
+    if game_first { 20 } else { hz.clamp(60, 240) }
+}
+
 unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     OleInitialize(None)?;
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -449,6 +468,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         wide: init.wide,
         files: init.files,
         displays: vec![],
+        game_first: false,
         tall: 0,
         peers: Default::default(),
         layers: vec![],
@@ -468,7 +488,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     let mut more = false;
     let mut next = Instant::now();
     let mut tick = next;
-    let mut trim = next + Duration::from_secs(5);
+    let mut trim = Some(next + TRIM_AFTER);
+    let mut last_canvas = None;
     let handles = [HANDLE(mail.event as _)];
     loop {
         // 窗口回调重入时只入队，回到循环再处理。
@@ -520,7 +541,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             scene.layer_draw();
         }
         let now = Instant::now();
-        if now >= tick {
+        if !scene.layers.is_empty() && now >= tick {
             scene.layer_tick();
             tick = now + Duration::from_millis(LOOK as u64);
         }
@@ -530,10 +551,27 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             scene.layer_reset_device();
             scene.layer_redraw();
         }
-        if now >= trim {
-            scene.icons.pics_trim(&[], false);
-            scene.g.slim();
-            trim = now + Duration::from_secs(5);
+        if !scene.layers.is_empty() || !canvases.is_empty() {
+            trim.get_or_insert(now + TRIM_AFTER);
+        }
+        if trim.is_some_and(|t| now >= t) {
+            if canvases.is_empty() && last_canvas.is_some_and(|t| now.saturating_duration_since(t) >= TRIM_AFTER) {
+                surface = None;
+                last_canvas = None;
+            }
+            let idle = scene.layers.is_empty() && canvases.is_empty() && last_canvas.is_none();
+            if idle {
+                scene.icons.clear();
+            } else {
+                scene.icons.pics_trim(&[], false);
+            }
+            let again = scene.g.slim();
+            if idle && !again {
+                scene.g.relax();
+                trim = None;
+            } else {
+                trim = Some(now + TRIM_AFTER);
+            }
         }
         if scene.layer_due && now >= next {
             scene.layer_frame();
@@ -542,15 +580,15 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
                 .iter()
                 .map(|(_, p)| p.hz)
                 .max()
-                .unwrap_or(60)
-                .clamp(60, 240);
-            next = now + Duration::from_secs_f64(1. / hz as f64);
+                .unwrap_or(60);
+            next = now + Duration::from_secs_f64(1. / frame_rate(scene.game_first, hz) as f64);
             if let Some(resume) = scene.layer_schedule.resume {
                 next = next.max(resume);
             }
         }
         for _ in 0..canvases.len().min(3) {
             let q = canvases.pop_front().unwrap();
+            last_canvas = Some(Instant::now());
             if !scene.paint(&mut surface, &q) {
                 canvases.push_back(q);
             }
@@ -563,21 +601,12 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if !crate::QUEUE.with(|q| q.borrow().is_empty()) {
             continue;
         }
-        let until = if scene.layer_due {
-            tick.min(next)
-        } else {
-            tick
-        };
-        let mut wait = until
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1) as u32;
-        if more {
-            wait = 1;
-        }
-        if !canvases.is_empty() {
-            wait = wait.min(6);
-        }
+        let wait = wait_ms(
+            Instant::now(),
+            [(!scene.layers.is_empty()).then_some(tick), scene.layer_due.then_some(next), trim],
+            more,
+            !canvases.is_empty(),
+        );
         MsgWaitForMultipleObjectsEx(Some(&handles), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
     if scene.layers.iter().any(|l| l.down) {
@@ -588,4 +617,38 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
     let _ = DestroyWindow(ctl);
     OleUninitialize();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_limits_plugin_frames_and_old_layouts_default_to_desktop() {
+        let mut layout = serde_json::to_value(test_layout()).unwrap();
+        layout.as_object_mut().unwrap().remove("game_first");
+        let old: Layout = serde_json::from_value(layout.clone()).unwrap();
+        assert!(!old.game_first);
+        assert_eq!(frame_rate(old.game_first, 144), 144);
+        layout["game_first"] = true.into();
+        let playing: Layout = serde_json::from_value(layout).unwrap();
+        assert_ne!(playing, old);
+        assert_eq!(frame_rate(playing.game_first, 240), 20);
+        assert_eq!(frame_rate(playing.game_first, 60), 20);
+        assert_eq!(frame_rate(old.game_first, 360), 240);
+    }
+
+    #[test]
+    fn idle_canvas_waits_for_messages_without_polling() {
+        let now = Instant::now();
+        let tick = now + Duration::from_millis(LOOK.into());
+        let next = now + Duration::from_millis(8);
+        let trim = now + TRIM_AFTER;
+        assert_eq!(wait_ms(now, [None; 3], false, false), u32::MAX);
+        assert_eq!(wait_ms(now, [None, None, Some(trim)], false, false), 5000);
+        assert_eq!(wait_ms(now, [Some(tick), None, Some(trim)], false, false), LOOK);
+        assert_eq!(wait_ms(now, [Some(tick), Some(next), Some(trim)], false, false), 8);
+        assert_eq!(wait_ms(now, [None; 3], false, true), 6);
+        assert_eq!(wait_ms(now, [None; 3], true, false), 1);
+    }
 }

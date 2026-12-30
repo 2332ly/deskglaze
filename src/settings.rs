@@ -25,8 +25,13 @@ const SIDE: f32 = 208.0;
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
+// 测量文字和绘制使用同一套设置窗口字号，不改变桌面面板和插件自绘内容。
+const PAGE_TITLE: f32 = 16.5;
+const GROUP_TITLE: f32 = 13.5;
+const LABEL_SIZE: f32 = 12.5;
+const CONTROL_SIZE: f32 = 12.0;
 /// 设置列表中单行开关、滑块和分段选择的行高
-const CONTROL_ROW: f32 = 46.0;
+const CONTROL_ROW: f32 = 38.0;
 /// Windows 样式的窗口按钮：一个多宽、多高
 const BTN: (f32, f32) = (44.0, 32.0);
 /// 没调过大小时的窗口大小、最小的大小；内容一行最宽多少，再宽就居中留白
@@ -41,11 +46,11 @@ const TABS: [(&str, u32, u32); 14] = [
     ("nav.dock", 0xE90E, 0x0A84FF),
     ("nav.bar", 0xE7F4, 0x5E5CE6),
     ("set.apps", 0xE71D, 0xFF9F0A),
-    ("tab.switcher", 0xE7C4, 0x0EA5E9),
+    ("nav.windows", 0xE7C4, 0x0EA5E9),
     ("tab.panels", 0xE737, 0x00A5A8),
     ("nav.icons", 0xEB9F, 0xFF375F),
     ("tab.control", 0xE9E9, 0x64748B),
-    ("tab.notes", 0xEA8F, 0xFF453A),
+    ("nav.notifications", 0xEA8F, 0xFF453A),
     ("nav.keys", 0xE765, 0xAC8E68),
     ("tab.system", 0xE713, 0x8E8E93),
     ("tab.plugins", 0xEA86, 0x0BA86B),
@@ -60,9 +65,10 @@ const ICONS: usize = 6;
 pub const CONTROL: usize = 7;
 const NOTES: usize = 8;
 const KEYS: usize = 9;
-const SYS: usize = 10;
+pub(crate) const SYS: usize = 10;
 pub const UPDATE: usize = 100 + SYS;
-const BUG: usize = 300 + SYS;
+pub(crate) const BACKUP: usize = 300 + SYS;
+const BUG: usize = 100 + ABOUT;
 pub const TRAY: usize = 402;
 pub const PLUG: usize = 11;
 pub const STORE_SOURCE: usize = 100 + PLUG;
@@ -72,27 +78,54 @@ const WEBSITE: &str = env!("CARGO_PKG_HOMEPAGE");
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 use crate::people::AUTHOR;
 
-// 页面编号也供搜索、通知和插件跳转使用，分组只改变显示顺序。
-const SIDEBAR: [usize; TABS.len()] = [
-    PLUG, 0, 1, 2, ICONS,
-    APPS, SWITCHER, PANELS, CONTROL, NOTES, KEYS,
-    SYS, ABOUT,
-    SUPPORT,
+// 保留已有页面编号供菜单、向导和外部跳转使用，合并的页面只从新位置建立搜索索引。
+const SIDEBAR: [usize; 11] = [
+    0, 1, 2, APPS, SWITCHER, CONTROL, NOTES, PLUG, SYS,
+    ABOUT, SUPPORT,
 ];
+const SIDEBAR_DIVIDER: f32 = 12.0;
 
-fn sidebar_layout(h: f32) -> [(usize, R); TABS.len()] {
-    // 插件中心与常规设置等高，缩小窗口时先收起分组留白。
-    let k = ((h - 420.0) / 210.0).clamp(0.0, 1.0);
-    let divider = 4.0 + 12.0 * k;
+fn destination(id: usize) -> (usize, usize) {
+    match id % 100 {
+        PANELS => (0, 3),
+        ICONS => (0, 4),
+        KEYS => (SWITCHER, 2),
+        tab if SIDEBAR.contains(&tab) => (tab, id / 100),
+        _ => (0, 0),
+    }
+}
+
+fn sidebar_layout(h: f32) -> [(usize, R); SIDEBAR.len()] {
     let top = TOP + 36.0;
-    let step = ((h - top - 8.0 - 2.0 * divider) / TABS.len() as f32).min(40.0);
+    let step = ((h - top - 8.0 - SIDEBAR_DIVIDER) / SIDEBAR.len() as f32).min(36.0);
     let mut y = M + top;
     SIDEBAR.map(|id| {
-        if matches!(id, APPS | SYS) { y += divider; }
+        if id == ABOUT { y += SIDEBAR_DIVIDER; }
         let rect = R::new(M + 10.0, y, SIDE - 20.0, step - 2.0);
         y += step;
         (id, rect)
     })
+}
+
+pub(crate) const DOT_PICKER: &str = "#pick-dock-indicator";
+
+/// Windows COLORREF 是 00BBGGRR，配置与画笔使用 00RRGGBB。
+fn swap_rgb(rgb: u32) -> u32 { rgb.swap_bytes() >> 8 }
+
+fn pick_dot_color(owner: isize, initial: u32) -> Option<u32> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let mut colors = [COLORREF(0xFFFFFF); 16];
+    for (slot, color) in colors.iter_mut().zip(ACCENTS) { *slot = COLORREF(swap_rgb(color)); }
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: HWND(owner as _),
+        rgbResult: COLORREF(swap_rgb(initial)),
+        lpCustColors: colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut dialog) }.as_bool().then(|| swap_rgb(dialog.rgbResult.0))
 }
 
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
@@ -105,6 +138,8 @@ pub fn hotkey_label(k: &str) -> String {
         "win" => tr("set.hotkey.win").into(),
         "ctrl+`" => "Ctrl+`".into(),
         "double+win" => "Double Win".into(),
+        "ctrl+shift+v" => "Ctrl+Shift+V".into(),
+        "ctrl+alt+v" => "Ctrl+Alt+V".into(),
         _ => k.into(),
     }
 }
@@ -287,7 +322,7 @@ impl Board {
 
 /// 搜索到的一项设置：在哪一页、哪一小节，名称，说明和选项，所在位置的名字，在页面里的位置
 #[derive(Clone, Debug)]
-pub struct Found { tab: usize, sec: usize, pub name: String, more: String, path: Vec<String>, r: R }
+pub struct Found { tab: usize, sec: usize, binding: Option<&'static str>, pub name: String, more: String, path: Vec<String>, r: R }
 impl Found {
     /// 位置名，连续重复的只写一次
     fn place(&self) -> String { let mut v: Vec<&str> = self.path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect(); v.dedup(); v.join(" › ") }
@@ -305,7 +340,11 @@ impl Found {
             if let Some(k) = hit(&self.name, w) { return Some(k as u32); }
             if long(w) && self.name.to_lowercase().contains(w) { return Some(2); }
             if long(w) && self.more.to_lowercase().contains(w) { return Some(3); }
-            (long(w) && self.path.iter().any(|t| hit(t, w).is_some() || t.to_lowercase().contains(w))).then_some(4)
+            if long(w) && self.path.iter().any(|t| hit(t, w).is_some() || t.to_lowercase().contains(w)) { return Some(4); }
+            // 中文查询常把页面与选项连写，如“顶栏预览”“Dock指示点”。
+            let page = self.path.first()?.to_lowercase();
+            let rest = w.strip_prefix(&page).filter(|q| q.starts_with(|c: char| !c.is_ascii()))?;
+            (self.name.contains(rest) || self.more.contains(rest) || self.path.iter().skip(1).any(|p| p.contains(rest))).then_some(4)
         }).sum()
     }
 }
@@ -413,7 +452,7 @@ impl Rows<'_> {
         if let Some(l) = self.log {
             let mut path = vec![tr(TABS[self.tab].0).to_string()];
             path.push(self.hd.clone());
-            l.borrow_mut().push(Found { tab: self.tab, sec: self.sec, name: t.trim().into(), more: more.into(), path, r: R { y, ..r } });
+            l.borrow_mut().push(Found { tab: self.tab, sec: self.sec, binding: None, name: t.trim().into(), more: more.into(), path, r: R { y, ..r } });
         } else if !self.g.dry.get() {
             if let Some((h, k)) = self.glide.glow(r.x, y) {
                 let q = R { h, ..r };
@@ -424,6 +463,11 @@ impl Rows<'_> {
         }
     }
     fn seen(&mut self, t: &str, more: &str) { self.seen_in(R::new(self.cx + 18.0, self.y, self.w - 36.0, 0.0), t, more) }
+    fn bind(&self, key: &'static str) {
+        if let Some(log) = self.log {
+            if let Some(row) = log.borrow_mut().last_mut() { row.binding = Some(key); }
+        }
+    }
     /// 给刚记下的条目补上高度
     fn shut(&self) { if let Some(l) = self.log { if let Some(f) = l.borrow_mut().last_mut().filter(|f| f.r.h == 0.0 && (f.tab, f.sec) == (self.tab, self.sec)) { f.r.h = self.y - self.y0 - f.r.y; } } }
     /// 选项、说明里的字也能搜到
@@ -453,7 +497,7 @@ impl Rows<'_> {
         self.last = self.y;
         if self.from.is_some() { self.g.fill(R::new(self.x(), self.y - 0.5, self.e() - self.x(), 0.7), 0.0, self.g.line()); return; }
         self.from = Some(self.y);
-        if !self.g.dry.get() { if let Some(h) = self.tall.borrow().get(self.gi) { plate(self.g, R::new(self.cx + 18.0, self.y, self.w - 36.0, *h), 12.0); } }
+        if !self.g.dry.get() { if let Some(h) = self.tall.borrow().get(self.gi) { plate(self.g, R::new(self.cx + 18.0, self.y, self.w - 36.0, *h), 10.0); } }
         self.gi += 1;
     }
     /// 结束当前卡片
@@ -467,13 +511,13 @@ impl Rows<'_> {
     fn head_badge(&mut self, t: &str, tag: &str) {
         self.end();
         self.hd = t.into();
-        self.y += 12.0;
+        self.y += 10.0;
         let x = self.cx + 20.0;
-        self.g.text(t, R::new(x, self.y, 400.0, 22.0), 15.0, true, Al::L, self.g.fg());
+        self.g.text(t, R::new(x, self.y, 400.0, 20.0), GROUP_TITLE, true, Al::L, self.g.fg());
         if !self.g.dry.get() && !tag.is_empty() {
-            badge(self.g, x + self.g.width(t, 15.0, true) + 8.0, self.y + 11.0, tag);
+            badge(self.g, x + self.g.width(t, GROUP_TITLE, true) + 8.0, self.y + 10.0, tag);
         }
-        self.y += 32.0;
+        self.y += 28.0;
     }
     fn note(&mut self, t: &str) {
         self.end();
@@ -492,11 +536,11 @@ impl Rows<'_> {
         self.y += 4.0;
         self.noted = self.y;
     }
-    fn label(&mut self, t: &str) { self.seen(t, ""); self.g.text(t, R::new(self.x(), self.y, self.l() - self.x(), 38.0), 13.0, false, Al::L, self.g.fg()); }
+    fn label(&mut self, t: &str) { self.seen(t, ""); self.g.text(t, R::new(self.x(), self.y, self.l() - self.x(), CONTROL_ROW), LABEL_SIZE, false, Al::L, self.g.fg()); }
     fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) {
         let key = if let Act::Toggle(k) = a { Some(k) } else { None };
         self.switch_in(t, sub, self.w - 150.0, v, a);
-        if let Some(k) = key { self.reset_button(k, self.e() - 70.0, (self.last + self.y) * 0.5); }
+        if let Some(k) = key { self.bind(k); self.reset_button(k, self.e() - 70.0, (self.last + self.y) * 0.5); }
     }
     /// sw：说明文字的宽度，右边还有按钮时窄一些
     fn switch_in(&mut self, t: &str, sub: &str, sw: f32, v: bool, a: Act) {
@@ -504,17 +548,17 @@ impl Rows<'_> {
         self.seen(t, sub);
         let g = self.g;
         let lines = (!sub.is_empty() && g.width(sub, 11.0, false) > sw).then(|| crate::panel::wrap_kept(g, sub, 11.0, sw, usize::MAX));
-        let h = if sub.is_empty() { CONTROL_ROW } else { 50.0 + lines.as_ref().map_or(0, |v| v.len().saturating_sub(1)) as f32 * 16.0 };
-        g.text(t, R::new(self.x(), self.y + if sub.is_empty() { 0.0 } else { 7.0 }, sw, if sub.is_empty() { h } else { 20.0 }), 14.0, false, Al::L, g.fg());
+        let h = if sub.is_empty() { CONTROL_ROW } else { 48.0 + lines.as_ref().map_or(0, |v| v.len().saturating_sub(1)) as f32 * 16.0 };
+        g.text(t, R::new(self.x(), self.y + if sub.is_empty() { 0.0 } else { 6.0 }, sw, if sub.is_empty() { h } else { 20.0 }), LABEL_SIZE, false, Al::L, g.fg());
         if let Some(lines) = lines {
             for (i, line) in lines.iter().enumerate() {
-                g.text(line, R::new(self.x(), self.y + 26.0 + i as f32 * 16.0, sw, 16.0), 11.0, false, Al::L, g.fg2());
+                g.text(line, R::new(self.x(), self.y + 25.0 + i as f32 * 16.0, sw, 16.0), 11.0, false, Al::L, g.fg2());
             }
-        } else if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
-        let b = R::new(self.e() - 40.0, self.y + h / 2.0 - 11.5, 40.0, 23.0);
+        } else if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 25.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
+        let b = R::new(self.e() - 34.0, self.y + h / 2.0 - 10.0, 34.0, 20.0);
         let k = self.go(t, "开关", v as u8 as f32);
-        g.fill(b, 11.5, mix(g.track(), g.accent, k));
-        g.knob(R::new(b.x + 2.0 + (b.w - b.h) * k, b.y + 2.0, 19.0, 19.0));
+        g.fill(b, b.h / 2.0, mix(g.track(), g.accent, k));
+        g.knob(R::new(b.x + 2.0 + (b.w - b.h) * k, b.y + 2.0, b.h - 4.0, b.h - 4.0));
         self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, h), a);
         self.y += h;
     }
@@ -527,8 +571,8 @@ impl Rows<'_> {
         let q = R::new(self.cx + 18.0, self.y, self.w - 36.0, 38.0);
         let link = a.is_some();
         if link && self.over(q) { g.fill(q.inset(3.0), 9.0, g.hover()); }
-        let k = g.width(t, 13.0, false) + 16.0;
-        g.text(t, R::new(self.x(), q.y, k, q.h), 13.0, false, Al::L, g.fg());
+        let k = g.width(t, LABEL_SIZE, false) + 16.0;
+        g.text(t, R::new(self.x(), q.y, k, q.h), LABEL_SIZE, false, Al::L, g.fg());
         g.text(v, R::new(self.x() + k, q.y, self.e() - self.x() - k - if link { 20.0 } else { 0.0 }, q.h), 12.5, false, Al::R, if link { g.accent } else { g.fg2() });
         if link { g.glyph(0xE8A7, R::new(self.e() - 14.0, q.y, 14.0, q.h), 11.0, g.accent); }
         if let Some(a) = a { self.hit(q, a); }
@@ -582,7 +626,7 @@ impl Rows<'_> {
         self.row();
         self.seen(t, sub);
         let g = self.g;
-        g.text(t, R::new(self.x(), self.y + 7.0, self.w - 120.0, 20.0), 13.0, false, Al::L, g.fg());
+        g.text(t, R::new(self.x(), self.y + 7.0, self.w - 120.0, 20.0), LABEL_SIZE, false, Al::L, g.fg());
         g.text(sub, R::new(self.x(), self.y + 26.0, self.w - 120.0, 16.0), 11.0, false, Al::L, g.fg2());
         if on { g.glyph(0xE73E, R::new(self.e() - 28.0, self.y + 11.0, 28.0, 28.0), 14.0, g.accent); }
         self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, 50.0), a);
@@ -591,14 +635,14 @@ impl Rows<'_> {
     fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, onboarding::help(k), v, Act::Toggle(k)); }
     fn control_label(&mut self, t: &str, end: f32) {
         self.seen(t, "");
-        self.g.text(t, R::new(self.x(), self.y, end - self.x() - 8.0, CONTROL_ROW), 14.0, false, Al::L, self.g.fg());
+        self.g.text(t, R::new(self.x(), self.y, end - self.x() - 8.0, CONTROL_ROW), LABEL_SIZE, false, Al::L, self.g.fg());
     }
     fn slide_at(&mut self, t: &str, v: f32, show: &str, a: Act) {
         self.row();
         let x = self.l().max(self.e() - 330.0);
         self.control_label(t, x);
         let g = self.g;
-        g.text(show, R::new(self.e() - 64.0, self.y, 64.0, CONTROL_ROW), 13.0, false, Al::R, g.fg());
+        g.text(show, R::new(self.e() - 64.0, self.y, 64.0, CONTROL_ROW), CONTROL_SIZE, false, Al::R, g.fg2());
         let mut h = vec![];
         slider(g, &mut h, x, self.y + (CONTROL_ROW - 26.0) / 2.0, self.e() - x - 74.0, v, 0, a);
         for (r, a) in h { self.hit(r, a); }
@@ -609,19 +653,20 @@ impl Rows<'_> {
         let v = *v;
         let value = show(v);
         self.slide_at(t, (v - lo) / (hi - lo), &value, Act::Slide(k));
-        if self.g.width(&value, 13.0, false) < 40.0 { self.reset_button(k, self.e() - 66.0, self.y - CONTROL_ROW / 2.0); }
+        self.bind(k);
+        if self.g.width(&value, CONTROL_SIZE, false) < 40.0 { self.reset_button(k, self.e() - 66.0, self.y - CONTROL_ROW / 2.0); }
     }
     /// 右侧分段选择
     fn seg(&mut self, t: &str, left: f32, opts: &[&str], cur: Option<usize>, a: impl Fn(usize) -> Act) -> f32 {
         self.row();
         let g = self.g;
         // 短选项靠右收紧，较长的译文仍可用满控件区。
-        let tw: Vec<f32> = opts.iter().map(|s| g.width(s, 12.0, true) + 12.0).collect();
+        let tw: Vec<f32> = opts.iter().map(|s| g.width(s, CONTROL_SIZE, true) + 12.0).collect();
         let sum = tw.iter().sum::<f32>();
-        let label_end = self.x() + g.width(t, 14.0, false) + 12.0;
-        let preferred = (sum + 36.0 * opts.len() as f32).max(262.0);
+        let label_end = self.x() + g.width(t, LABEL_SIZE, false) + 12.0;
+        let preferred = (sum + 26.0 * opts.len() as f32).max(228.0);
         let width = preferred.min((self.e() - label_end).max(sum)).min(self.e() - left);
-        let bg = R::new(self.e() - width, self.y + (CONTROL_ROW - 28.0) / 2.0, width, 28.0);
+        let bg = R::new(self.e() - width, self.y + (CONTROL_ROW - 26.0) / 2.0, width, 26.0);
         self.control_label(t, bg.x);
         self.more(&opts.join(" "));
         g.fill(bg, bg.h / 2.0, g.track());
@@ -636,7 +681,7 @@ impl Rows<'_> {
             x += r.w;
             let on = cur == Some(i);
             if !on && self.over(r) { g.fill(r.inset(2.0), 11.0, g.hover()); }
-            g.text(s, r, 12.0, on, Al::C, if on { g.on_knob() } else { g.fg() });
+            g.text(s, r, CONTROL_SIZE, on, Al::C, if on { g.on_knob() } else { g.fg() });
             self.hit(r, a(i));
         }
         self.y += CONTROL_ROW;
@@ -645,21 +690,25 @@ impl Rows<'_> {
     fn pick(&mut self, t: &str, k: &'static str, opts: &[&str]) {
         let c = self.o.pick(k).map(|p| *p.0 as usize);
         let x = self.seg(t, self.l(), opts, c, |i| Act::Pick(k, i as u8));
-        if self.g.width(t, 14.0, false) < x - self.x() - 28.0 { self.reset_button(k, x - 26.0, self.y - CONTROL_ROW / 2.0); }
+        self.bind(k);
+        if self.g.width(t, LABEL_SIZE, false) < x - self.x() - 28.0 { self.reset_button(k, x - 26.0, self.y - CONTROL_ROW / 2.0); }
     }
     /// 选项很多时用下拉菜单选择
     fn dropdown(&mut self, t: &str, k: &'static str, opts: &'static [&'static str]) {
         let Some(v) = self.o.pick(k).map(|p| *p.0 as usize) else { return };
-        self.row();
-        let (g, n) = (self.g, opts.len());
-        self.label(t);
+        self.choice_row(t, tr(opts[v.min(opts.len() - 1)]), v != 0, Act::Drop(k, opts));
         self.more(&opts.iter().map(|s| tr(s)).collect::<Vec<_>>().join(" "));
+    }
+    fn choice_row(&mut self, t: &str, value: &str, active: bool, action: Act) {
+        self.row();
+        let g = self.g;
+        self.label(t);
         let b = R::new(self.e() - 170.0, self.y + 6.0, 170.0, 26.0);
         g.fill(b, 13.0, g.track());
         if self.over(b) { g.fill(b, 13.0, g.hover()); }
-        g.text(tr(opts[v.min(n - 1)]), R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, v != 0, Al::L, g.fg());
+        g.text(value, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, active, Al::L, g.fg());
         g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
-        self.hit(b, Act::Drop(k, opts));
+        self.hit(b, action);
         self.y += 38.0;
     }
     /// 颜色圆点；None 是「自动」
@@ -678,13 +727,26 @@ impl Rows<'_> {
         }
         self.y += 38.0;
     }
+    fn dot_picker(&mut self, color: Option<u32>) {
+        self.row();
+        self.label(t!("set.dot.custom"));
+        let q = R::new(self.e() - 116.0, self.y + 6.0, 116.0, 26.0);
+        let text = color.map_or_else(|| t!("set.auto").to_owned(), |c| format!("#{c:06X}"));
+        self.g.text(&text, R::new(q.x - 108.0, q.y, 76.0, q.h), 12.5, false, Al::R, self.g.fg2());
+        let swatch = R::new(q.x - 25.0, q.y + 5.0, 16.0, 16.0);
+        self.g.fill(swatch, 8.0, crate::bar::indicator_color(self.g, &self.o, true, false));
+        self.g.stroke(swatch, 8.0, self.g.line(), 1.0);
+        self.btn(q, t!("set.dot.choose"), self.g.fg(), Act::PickDotColor);
+        self.more(t!("set.dot.choose"));
+        self.y += 38.0;
+    }
     /// 图标预览 + 更换 / 恢复
     fn icon(&mut self, name: &str, key: &str, set: bool, draw: impl Fn(&Gfx, R)) {
         self.row();
         self.seen(name, "");
         let g = self.g;
         if self.y < self.bot && self.y + 44.0 > self.top && !g.dry.get() { draw(g, R::new(self.x(), self.y + 6.0, 32.0, 32.0)); }
-        g.text(name, R::new(self.x() + 44.0, self.y, self.w - 290.0, 44.0), 13.0, false, Al::L, g.fg());
+        g.text(name, R::new(self.x() + 44.0, self.y, self.w - 290.0, 44.0), LABEL_SIZE, false, Al::L, g.fg());
         let fg = g.fg();
         self.btn(R::new(self.e() - 58.0, self.y + 9.0, 58.0, 26.0), t!("set.icon.change"), fg, Act::PickIcon(key.into()));
         if set { self.btn(R::new(self.e() - 122.0, self.y + 9.0, 58.0, 26.0), t!("set.icon.reset"), fg, Act::ClearIcon(key.into())); }
@@ -695,7 +757,7 @@ impl Rows<'_> {
         let rad = (r.h * 0.3).min(9.0);
         plate(g, r, rad);
         if self.over(r) { g.fill(r, rad, g.hover()); }
-        g.text(t, r, 12.5, false, Al::C, c);
+        g.text(t, r, CONTROL_SIZE, false, Al::C, c);
         self.hit(r, a);
     }
     /// 一行等宽按钮
@@ -716,7 +778,7 @@ impl Rows<'_> {
             let q = R::new(self.cx + 18.0 + (i % cols) as f32 * (w + 8.0), self.y + (i / cols) as f32 * 38.0, w, 30.0);
             if cur == Some(i) {
                 g.fill(q, 9.0, g.accent);
-                g.text(t, q, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+                g.text(t, q, CONTROL_SIZE, true, Al::C, rgba(0xFFFFFF, 1.0));
                 self.hit(q, a(i));
             } else { self.btn(q, t, g.fg(), a(i)); }
         }
@@ -842,13 +904,15 @@ impl App {
     /// 一页分成哪几小节，没有就是不分
     fn secs(&self, tab: usize) -> Vec<&'static str> {
         match tab {
-            0 => vec![t!("set.sec.styles"), t!("tab.layout"), t!("set.sec.colors"), t!("set.sec.edge"), t!("tab.icons")],
-            1 if self.cfg.dock => vec![t!("set.dock.size"), t!("set.behavior"), t!("set.show")],
-            2 if self.cfg.bar => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
-            APPS | SWITCHER => vec![t!("set.sec.main"), t!("set.sec.content")],
-            ICONS => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
+            0 => vec![t!("set.sec.styles"), t!("tab.layout"), t!("set.sec.colors"), t!("set.sec.edge"), t!("nav.icons")],
+            1 => vec![t!("set.dock.size"), t!("set.show"), t!("set.behavior")],
+            2 => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
+            APPS => vec![t!("set.sec.main"), t!("set.sec.content")],
+            SWITCHER => vec![t!("tab.switcher"), t!("set.switcher.layout"), t!("nav.keys"), t!("set.hot")],
+            NOTES => vec![t!("tab.notes"), t!("set.calendar")],
+            ABOUT => vec![t!("tab.about"), t!("bug.title")],
             SYS => {
-                let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("bug.title")];
+                let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("set.backup")];
                 if crate::view::displays().len() > 1 { v.push(t!("set.screens")); }
                 v
             }
@@ -856,7 +920,13 @@ impl App {
         }
     }
     fn page(&self, r: &mut Rows, donors: DonorView) {
-        let intro = tr(onboarding::INTRO[r.tab]);
+        let intro = match (r.tab, r.sec) {
+            (0, 4) => tr(onboarding::INTRO[ICONS]),
+            (SWITCHER, 2 | 3) => tr(onboarding::INTRO[KEYS]),
+            (NOTES, 1) => t!("intro.calendar"),
+            (ABOUT, 1) => return self.sec_bug(r),
+            _ => tr(onboarding::INTRO[r.tab]),
+        };
         if r.tab == SUPPORT { return self.tab_support(r, intro, donors); }
         // Dock 第一节直接从总开关开始，说明文字仍参与搜索。
         if r.tab == 1 { return self.tab_dock(r, intro); }
@@ -865,15 +935,14 @@ impl App {
             0 => self.tab_style(r),
             2 => self.tab_bar(r),
             APPS => self.tab_apps(r),
+            SWITCHER if r.sec >= 2 => self.tab_keys(r),
             SWITCHER => self.tab_switcher(r),
-            PANELS => self.tab_panel(r),
-            ICONS => self.tab_icons(r),
             CONTROL => self.tab_control(r),
             NOTES => self.tab_note(r),
-            KEYS => self.tab_keys(r),
             SYS => self.tab_sys(r),
             ABOUT => self.tab_about(r),
-            _ => self.tab_plug(r),
+            PLUG => self.tab_plug(r),
+            _ => unreachable!(),
         }
     }
     /// 所有设置项：把每一页不画地走一遍记下来，不用另外维护一份清单
@@ -881,7 +950,7 @@ impl App {
         let (g, (cx, w)) = (&self.g, Self::column(self.prefs_size(zoom).0));
         let (log, tall, mut hits) = (std::cell::RefCell::new(Vec::<Found>::new()), Default::default(), vec![]);
         g.dry.set(true);
-        for tab in 0..TABS.len() {
+        for tab in SIDEBAR {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
@@ -894,13 +963,67 @@ impl App {
         g.dry.set(false);
         log.into_inner()
     }
+    /// 用真实的设置搜索索引检查每种布局。只在内存中切换，不写用户配置。
+    #[cfg(feature = "shot")]
+    pub(crate) fn check_settings_layouts(&mut self) {
+        let old = self.cfg.clone();
+        for layout in &crate::layout::LAYOUTS {
+            self.cfg = Config::default();
+            layout.put(&mut self.cfg);
+            let index = self.index(false);
+            let has = |tab, sec, name: &str| {
+                assert!(index.iter().any(|f| (f.tab, f.sec, f.name.as_str()) == (tab, sec, name)),
+                    "{} missing {name} at {tab}/{sec}", layout.name);
+            };
+            for name in [t!("set.previews"), t!("set.glance"), t!("set.click_min"), t!("set.click_gap"), t!("set.middle")] {
+                has(1, 2, name);
+                if self.cfg.in_zones("tasks") { has(2, 0, name); }
+            }
+            for name in [t!("set.dot"), t!("set.dot.accent"), t!("set.dot.many")] {
+                has(1, 0, name);
+                if self.cfg.in_zones("tasks") { has(2, 0, name); }
+            }
+            for name in [t!("set.dot.custom"), t!("set.dot.opacity")] {
+                has(1, 0, name);
+                assert!(!index.iter().any(|f| f.tab != 1 && f.name == name));
+            }
+            has(0, 3, t!("set.radius"));
+            has(0, 4, t!("set.tile"));
+            has(1, 1, t!("set.running"));
+            has(2, 1, t!("set.islands"));
+            has(2, 4, t!("set.pinyin.icon"));
+            has(NOTES, 1, t!("cal.add.caldav"));
+            has(SWITCHER, 0, t!("set.hotkey.switcher"));
+            has(SWITCHER, 2, t!("set.hotkey.dock"));
+            has(SWITCHER, 3, t!("set.hot.lt"));
+            has(SYS, 0, t!("set.mac.names"));
+            has(SYS, 3, t!("set.backup.save"));
+            has(ABOUT, 1, t!("bug.with_log"));
+            let matches = self.matches(index, &[t!("set.previews").to_lowercase()]);
+            let tabs: Vec<_> = matches.iter().filter(|f| f.binding == Some("previews")).map(|f| f.tab).collect();
+            assert_eq!(tabs, vec![if self.cfg.dock { 1 } else { 2 }], "{}", layout.name);
+        }
+        self.cfg.dot_style = 5;
+        let index = self.index(false);
+        assert!(!index.iter().any(|f| [t!("set.dot.accent"), t!("set.dot.many"), t!("set.dot.opacity")].contains(&f.name.as_str())));
+        self.cfg = old;
+    }
+
+    // 先按关键词匹配页面，再对共享配置去重。指定“顶栏”仍能直达顶栏，
+    // 不指定时优先选择已启用的页面。同名不同配置（如多处的圆角）不能合并。
+    fn matches(&self, index: Vec<Found>, words: &[String]) -> Vec<Found> {
+        let mut rows: Vec<_> = index.into_iter().filter_map(|f| Some((f.score(words)?, f))).collect();
+        rows.sort_by_key(|(score, f)| (*score, (f.tab == 1 && !self.cfg.dock) || (f.tab == 2 && !self.cfg.bar)));
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter().map(|(_, f)| f).filter(|f| f.binding.is_none_or(|key| seen.insert(key))).collect()
+    }
+
     /// 按搜索框里的字重新找一遍
     fn look(&mut self) {
         let Some((q, zoom)) = self.prefs_mut().map(|p| (p.find.to_lowercase(), p.zoom)) else { return };
         let words: Vec<String> = q.split_whitespace().map(String::from).collect();
-        let mut v: Vec<(u32, Found)> = if words.is_empty() { vec![] } else { self.index(zoom).into_iter().filter_map(|f| Some((f.score(&words)?, f))).collect() };
-        v.sort_by_key(|f| f.0);
-        if let Some(p) = self.prefs_mut() { p.found = v.into_iter().map(|f| f.1).collect(); }
+        let found = if words.is_empty() { vec![] } else { self.matches(self.index(zoom), &words) };
+        if let Some(p) = self.prefs_mut() { p.found = found; }
     }
     /// 打开第 i 个搜索结果：翻到那一页，滚到它那里，亮一下
     fn jump(&mut self, i: usize) {
@@ -1007,7 +1130,7 @@ impl App {
     /// Windows 样式的窗口按钮，在右上角，从左到右是最小化、最大化或还原、关闭；左上角空出来写窗口名字。返回最左边在哪
     fn win_btns(&self, g: &Gfx, p: &Popup, ww: f32, rad: f32, hits: &mut Vec<(R, Act)>) -> f32 {
         let title = if p.guide.as_ref().is_some_and(|d| !d.paused) { t!("set.win.title") } else { "DeskGlaze" };
-        g.text(title, R::new(M + 12.0, M + 11.0, SIDE - 24.0, 28.0), 13.0, true, Al::L, g.fg());
+        g.text(title, R::new(M + 12.0, M + 11.0, SIDE - 24.0, 28.0), LABEL_SIZE, true, Al::L, g.fg());
         let left = M + ww - 3.0 * BTN.0;
         for (i, (act, k)) in [(1, 0xE921), (2, if p.zoom { 0xE923 } else { 0xE922 }), (0, 0xE8BB)].into_iter().enumerate() {
             let b = R::new(left + i as f32 * BTN.0, M, BTN.0, BTN.1);
@@ -1027,7 +1150,7 @@ impl App {
 
     /// 市场搜索独立于左侧的设置搜索，保持在标题栏内，给 Windows 窗口按钮留出位置。
     fn store_search(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, cx: f32, right: f32) {
-        let w = (right - cx - g.width(tr(TABS[PLUG].0), 17.0, true) - 44.0).min(230.0);
+        let w = (right - cx - g.width(tr(TABS[PLUG].0), PAGE_TITLE, true) - 44.0).min(230.0);
         let q = R::new(right - w, M + 11.0, w, 30.0);
         let on = p.focus.as_deref() == Some("find");
         plate(g, q, 8.0);
@@ -1054,7 +1177,7 @@ impl App {
         for (market, title) in [(true, t!("set.store")), (false, t!("set.store.installed"))] {
             let active = market == store;
             let ink = if active { g.accent } else { g.fg() };
-            let q = R::new(x, y, g.width(title, 15.0, true).ceil() + 30.0, 34.0);
+            let q = R::new(x, y, g.width(title, GROUP_TITLE, true).ceil() + 30.0, 34.0);
             if active {
                 g.fill(R::new(x, y + 31.0, q.w, 3.0), 1.5, ink);
             } else {
@@ -1063,7 +1186,7 @@ impl App {
             }
             if market { market::storefront(g, x + 12.0, y + 15.0, ink); }
             else { g.glyph(TABS[PLUG].1, R::new(x + 2.0, y, 20.0, 30.0), 16.0, ink); }
-            g.text(title, R::new(x + 26.0, y, q.w - 26.0, 30.0), 15.0, true, Al::L, ink);
+            g.text(title, R::new(x + 26.0, y, q.w - 26.0, 30.0), GROUP_TITLE, true, Al::L, ink);
             x += q.w + 16.0;
         }
         if !store { return; }
@@ -1116,29 +1239,33 @@ impl App {
             hits.push((x, Act::FindClear));
         }
         for (i, r) in sidebar_layout(h) {
+            if i == ABOUT {
+                let y = r.y - SIDEBAR_DIVIDER / 2.0 - 1.0;
+                g.fill(R::new(r.x + 9.0, y - 0.35, r.w - 18.0, 0.7), 0.0, g.line());
+            }
             let (t, ic, c) = TABS[i];
             let t = tr(t);
             // 选中的底色在原地亮起来，上一项同时暗下去
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
             if on > 0.0 {
-                g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent });
+                g.fill(r, 8.0, C { a: g.accent.a * on, ..g.accent });
             }
             if !g.dry.get() {
                 let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
                 let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
-                if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
+                if k > 0.0 { g.fill(r, 8.0, C { a: g.hover().a * k, ..g.hover() }); }
             }
-            let k = (r.h - 4.0).min(24.0);
-            let q = R::new(r.x + 21.0 - k / 2.0, r.y + (r.h - k) / 2.0, k, k);
+            let k = (r.h - 4.0).min(20.0);
+            let q = R::new(r.x + 19.0 - k / 2.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, k * 0.26, rgba(c, 1.0));
             g.wash(q, k * 0.26, &[rgba(0xFFFFFF, 0.22), rgba(0xFFFFFF, 0.0)]);
             // 图标与强调色相近时也分得开
             if on > 0.0 { g.stroke(q.inset(-0.5), k * 0.26 + 0.5, rgba(0xFFFFFF, 0.55 * on), 1.0); }
-            g.glyph(ic, q, k * 0.57, rgba(0xFFFFFF, 1.0));
-            let fg = mix(g.fg(), rgba(0xFFFFFF, 1.0), on);
+            g.glyph(ic, q, k * 0.60, rgba(0xFFFFFF, 1.0));
+            let fg = mix(mix(g.fg(), g.fg2(), 0.25), rgba(0xFFFFFF, 1.0), on);
             let reserve = if i == PLUG { 36.0 } else { 2.0 };
-            g.text(t, R::new(r.x + 43.0, r.y, r.w - 43.0 - reserve, r.h), 14.0f32.min(r.h - 2.0), false, Al::L, fg);
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 38.0 - reserve, r.h), LABEL_SIZE.min(r.h - 2.0), false, Al::L, fg);
             if i == PLUG && !g.dry.get() {
                 let updates = FRAME_SHOP.with_borrow(|shop| match shop {
                     Some(s) => s.available_updates(&self.plugins.list),
@@ -1157,7 +1284,7 @@ impl App {
         }
 
         // 标题；插件子页面多一个返回按钮
-        let mut tx = cx + 24.0;
+        let mut tx = cx + 20.0;
         let back_to = if store_title.is_some() { Some(crate::store::PAGE.to_string()) } else if page.is_some() { Some(String::new()) } else { None };
         if let Some(to) = back_to {
             let b = R::new(cx + 16.0, M + 11.0, 30.0, 28.0);
@@ -1168,11 +1295,7 @@ impl App {
             tx = cx + 58.0;
         }
         let title = if find { t!("set.find.title") } else if let Some(t) = store_title { t } else { page.map(|x| x.name.as_str()).unwrap_or(tr(TABS[p.tab].0)) };
-        g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), 19.0, true, Al::L, g.fg());
-        if !g.dry.get() && p.tab == SWITCHER && !find && !store && page.is_none() && store_title.is_none() {
-            badge(g, tx + g.width(title, 19.0, true) + 8.0, M + 26.0, t!("set.experimental"));
-        }
-
+        g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), PAGE_TITLE, true, Al::L, g.fg());
         // 插件页的几个动作放在标题右边，滚到哪都点得到；从右往左排
         if p.tab == PLUG && !find && !store && page.is_none() && store_title.is_none() {
             let mut x = (cx + w - 18.0).min(edge - 10.0);
@@ -1194,10 +1317,10 @@ impl App {
         }
         // 小节：标题下面的一排，不跟着滚
         if !secs.is_empty() {
-            let tw: Vec<f32> = secs.iter().map(|t| g.width(t, 13.0, true) + 12.0).collect();
+            let tw: Vec<f32> = secs.iter().map(|t| g.width(t, CONTROL_SIZE, true) + 12.0).collect();
             let sum = tw.iter().sum::<f32>();
-            let pad = ((w - 36.0 - sum) / secs.len() as f32).clamp(0.0, 30.0);
-            let bg = R::new(cx + 18.0, M + TOP - 4.0, sum + pad * secs.len() as f32, 32.0);
+            let pad = ((w - 36.0 - sum) / secs.len() as f32).clamp(0.0, 22.0);
+            let bg = R::new(cx + 18.0, M + TOP - 4.0, sum + pad * secs.len() as f32, 30.0);
             g.fill(bg, bg.h / 2.0, g.track());
             let left = |i: usize| tw[..i].iter().sum::<f32>() + pad * i as f32;
             let go = |k: &str, to: f32| if g.dry.get() { to } else { self.glide.at_in(&format!("#{}{k}", p.tab), to, bg.inset(-2.0)) };
@@ -1205,11 +1328,11 @@ impl App {
             for (i, t) in secs.iter().enumerate() {
                 let r = R::new(bg.x + left(i), bg.y, tw[i] + pad, bg.h);
                 if i != sec && r.has(p.mouse.0, p.mouse.1) { g.fill(r.inset(2.0), 13.0, g.hover()); }
-                g.text(t, r, 13.0, i == sec, Al::C, if i == sec { g.on_knob() } else { g.fg() });
+                g.text(t, r, CONTROL_SIZE, i == sec, Al::C, if i == sec { g.on_knob() } else { g.fg() });
                 hits.push((r, Act::Sec(i)));
             }
         }
-        (sec, if secs.is_empty() { 0.0 } else { 40.0 })
+        (sec, if secs.is_empty() { 0.0 } else { 36.0 })
     }
 
     pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
@@ -1327,7 +1450,7 @@ impl App {
     fn page_find(&self, r: &mut Rows, p: &Popup) {
         let g = r.g;
         if p.found.is_empty() {
-            g.text(&t!("set.find.none", p.find.trim()), R::new(r.cx + 18.0, r.y + 40.0, r.w - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
+            g.text(&t!("set.find.none", p.find.trim()), R::new(r.cx + 18.0, r.y + 40.0, r.w - 36.0, 24.0), LABEL_SIZE, false, Al::C, g.fg2());
             r.y += 100.0;
             return;
         }
@@ -1342,7 +1465,7 @@ impl App {
                 let b = R::new(r.x(), q.y + 13.0, 24.0, 24.0);
                 g.fill(b, 6.0, rgba(c, 1.0));
                 g.glyph(ic, b, 13.0, rgba(0xFFFFFF, 1.0));
-                g.text(&f.name, R::new(b.x + 36.0, q.y + 7.0, q.w - 90.0, 20.0), 13.0, false, Al::L, g.fg());
+                g.text(&f.name, R::new(b.x + 36.0, q.y + 7.0, q.w - 90.0, 20.0), LABEL_SIZE, false, Al::L, g.fg());
                 g.text(&f.place(), R::new(b.x + 36.0, q.y + 26.0, q.w - 90.0, 16.0), 11.0, false, Al::L, g.fg2());
                 g.glyph(0xE76C, R::new(r.e() - 12.0, q.y, 12.0, q.h), 9.0, g.fg2());
                 r.hit(q, Act::Jump(i));
@@ -1366,7 +1489,7 @@ impl App {
                 let have = slot_time(i).map(|t| t.elapsed().map(|d| d.as_secs()).unwrap_or(0));
                 r.row();
                 r.seen(&t!("set.slot", i), "");
-                g.text(&t!("set.slot", i), R::new(r.x(), r.y, 70.0, 38.0), 13.0, false, Al::L, g.fg());
+                g.text(&t!("set.slot", i), R::new(r.x(), r.y, 70.0, 38.0), LABEL_SIZE, false, Al::L, g.fg());
                 g.text(&match have { None => t!("set.slot.none").into(), Some(s) if s < 60 => t!("set.slot.now").into(), Some(s) => t!("set.slot.ago", crate::monitor::span(s)) }, R::new(r.x() + 74.0, r.y, 200.0, 38.0), 11.5, false, Al::L, g.fg2());
                 let fg = g.fg();
                 r.btn(R::new(r.e() - 64.0, r.y + 6.0, 64.0, 26.0), if have.is_some() { t!("set.slot.over") } else { t!("set.slot.save") }, fg, Act::Slot(i, true));
@@ -1402,24 +1525,15 @@ impl App {
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
             r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
             r.pick(t!("set.win.btn"), "win_btn", &["macOS", "Windows"]);
-            r.switch(t!("set.mac.names"), t!("set.mac.names.sub"), self.cfg.plugins.iter().any(|id| id == plugin::MAC_NAMES), Act::Plug(plugin::MAC_NAMES.into()));
             r.head(t!("set.ui"));
             r.slide(t!("set.ui.scale"), "ui_scale", pc);
             r.switch(t!("set.ui.follow"), t!("set.ui.follow.sub"), self.cfg.text_follow, Act::Toggle("text_follow"));
             r.note(t!("set.ui.note"));
             return;
         }
-        if r.sec == 4 {
-            r.flip(t!("set.tile"), "tile");
-            r.pick(t!("set.icon.look"), "icon_look", &[t!("set.icon.original"), t!("set.mono"), t!("set.icon.accent"), t!("set.icon.soft")]);
-            r.pick(t!("set.dot"), "dot_style", &[t!("set.dot.default"), t!("set.dot.dot"), t!("set.dot.dash"), t!("set.dot.bar"), t!("set.dot.square"), t!("set.none")]);
-            r.flip(t!("set.dot.accent"), "dot_accent");
-            r.switch(t!("set.dot.many"), t!("set.dot.many.sub"), self.cfg.dot_many, Act::Toggle("dot_many"));
-            return;
-        }
-        r.head(t!("set.dock.material"));
-        r.pick(t!("set.material"), "style", &[t!("set.frost"), t!("set.liquid"), t!("set.clear"), t!("set.solid")]);
-        r.slide(t!("set.tint"), "alpha", pc);
+        if r.sec == 4 { return self.tab_icons(r); }
+        r.head(t!("set.global.material"));
+        self.material(r);
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
@@ -1430,8 +1544,14 @@ impl App {
         r.slide(t!("set.shadow.dist"), "shadow_dist", pc);
         r.slide(t!("set.shadow.angle"), "shadow_angle", |v| format!("{v:.0}°"));
         r.note(t!("set.shadow.note"));
-        r.flip(t!("set.islands"), "float_islands");
-        r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
+        self.tab_panel(r);
+    }
+
+    // 顶栏与弹出面板选择跟随 Dock 时也使用这两个值。
+    fn material(&self, r: &mut Rows) {
+        r.pick(t!("set.material"), "style", &[t!("set.frost"), t!("set.liquid"), t!("set.clear"), t!("set.solid")]);
+        r.slide(t!("set.tint"), "alpha", pc);
+        r.note(t!("set.material.shared"));
     }
 
     fn tab_layout(&self, r: &mut Rows) {
@@ -1452,36 +1572,44 @@ impl App {
 
     fn tab_icons(&self, r: &mut Rows) {
         let g = r.g;
-        if r.sec == 0 {
-            let bin = |t: &str| self.icons.get(t, t, 0, 96);
-            for (k, name) in [("#prefs", t!("set.icons.prefs")), ("#apps", t!("set.icons.apps")), ("#logo", t!("set.icons.logo")), ("#control", t!("tab.control")), ("#bell", t!("set.icons.bell")), ("#bin", t!("set.icons.bin")), ("#bin1", t!("set.icons.bin1"))] {
-                let set = self.cfg.image(k).is_some();
-                let y = r.y;
-                r.icon(name, k, set, |g, q| {
-                    if let Some(b) = self.builtin(k) { return g.image(&b, q, 1.0); }
-                    match k {
-                        "#prefs" => crate::dock::prefs_icon(g, q),
-                        "#apps" => crate::dock::apps_icon(g, q),
-                        "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
-                        "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
-                        "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
-                        _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
-                    }
-                });
-                debug_assert!(r.y > y);
-            }
-            return;
+        r.head(t!("set.icons.style"));
+        r.flip(t!("set.tile"), "tile");
+        r.pick(t!("set.icon.look"), "icon_look", &[t!("set.icon.original"), t!("set.mono"), t!("set.icon.accent"), t!("set.icon.soft")]);
+        r.head(t!("set.icons.builtin"));
+        let bin = |t: &str| self.icons.get(t, t, 0, 96);
+        for (k, name) in [("#prefs", t!("set.icons.prefs")), ("#apps", t!("set.icons.apps")), ("#logo", t!("set.icons.logo")), ("#control", t!("tab.control")), ("#bell", t!("set.icons.bell")), ("#bin", t!("set.icons.bin")), ("#bin1", t!("set.icons.bin1"))] {
+            let set = self.cfg.image(k).is_some();
+            let y = r.y;
+            r.icon(name, k, set, |g, q| {
+                if let Some(b) = self.builtin(k) { return g.image(&b, q, 1.0); }
+                match k {
+                    "#prefs" => crate::dock::prefs_icon(g, q),
+                    "#apps" => crate::dock::apps_icon(g, q),
+                    "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
+                    "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
+                    "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
+                    _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
+                }
+            });
+            debug_assert!(r.y > y);
         }
-        if r.sec == 1 {
-            for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
-                r.icon(&it.name, &it.key, self.icon_own(it), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
-            }
-            r.note(t!("set.icons.note"));
-            return;
-        }
+        r.head(t!("set.icons.folder"));
         let fg = g.fg();
         r.btns(vec![(t!("set.icons.folder.open"), fg, Act::IconDir), (t!("set.reload"), fg, Act::Reload), (t!("set.icons.reset"), rgba(0xFF3B30, 1.0), Act::IconReset)]);
         r.note(&t!("set.icons.found", self.pack.len()));
+        r.head(t!("set.icons.dock"));
+        for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
+            r.icon(&it.name, &it.key, self.icon_own(it), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
+        }
+        for it in self.dock.items.iter().filter(|i| i.k == crate::dock::K::Plug) {
+            let Some(p) = self.plugins.list.iter().find(|p| p.id == it.target) else { continue };
+            let file = self.cfg.image(&it.key);
+            r.icon(&it.name, &it.key, file.is_some(), |g, q| {
+                let custom = file.and_then(|f| self.icons.custom_px(f, 96));
+                crate::dock::widget(g, q, p, None, custom.as_ref());
+            });
+        }
+        r.note(t!("set.icons.note"));
     }
 
     fn tab_control(&self, r: &mut Rows) {
@@ -1635,7 +1763,7 @@ impl App {
             r.switch(t!("set.dock.show"), "", self.cfg.dock, Act::Toggle("dock"));
             r.more(onboarding::help("dock"));
             r.more(intro);
-            if !self.cfg.dock { if !self.cfg.has("start") { r.note(t!("set.dock.none")); } return; }
+            if !self.cfg.dock { r.note(t!("set.dock.none")); }
             let pixels = |v: f32| format!("{v:.0} px");
             r.head(t!("set.position"));
             r.pick(t!("set.place"), "dock_pos", &[t!("set.bottom"), t!("set.left.side"), t!("set.right.side"), t!("set.top")]);
@@ -1652,29 +1780,32 @@ impl App {
             r.slide(t!("set.dock.min"), "dock_w", |v| if v == 0.0 { t!("set.auto").into() } else { format!("{v:.0}%") });
             r.slide(t!("set.dock.extra"), "dock_h", pixels);
             r.slide(t!("set.radius"), "radius", |v| pc(v * 2.0));
+            r.head(t!("set.dock.material"));
+            self.material(r);
+            self.indicators(r, true);
             return;
         }
         r.note(intro);
-        if r.sec == 1 {
+        if r.sec == 2 {
             self.guide_demo(r, self.cfg.o);
+            r.head(t!("set.dock.hover"));
             r.flip(t!("set.magnify"), "magnify");
             if self.cfg.magnify { r.slide(t!("set.magnify.scale"), "mag_scale", |v| format!("{v:.2}x")); }
+            r.flip(t!("set.labels"), "labels");
+            if !self.cfg.magnify { r.flip(t!("set.hover"), "hover_box"); }
+            r.flip(t!("set.bounce"), "bounce");
+            r.flip(t!("set.notify.bounce"), "notify_bounce");
+            r.head(t!("set.dock.visibility"));
             r.flip(t!("set.dock.hide"), "autohide");
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
             } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
-            r.flip(t!("set.previews"), "previews");
-            if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
-            r.flip(t!("set.labels"), "labels");
-            if !self.cfg.magnify { r.flip(t!("set.hover"), "hover_box"); }
-            r.flip(t!("set.bounce"), "bounce");
-            r.flip(t!("set.notify.bounce"), "notify_bounce");
+            r.head(t!("set.actions"));
+            r.switch(t!("set.dock.lock"), t!("set.dock.lock.sub"), self.cfg.dock_lock, Act::Toggle("dock_lock"));
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
-            r.flip(t!("set.click_min"), "click_min");
-            if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
             r.flip(t!("set.wheel"), "wheel");
-            r.pick(t!("set.middle"), "middle", &[t!("set.middle.new"), t!("set.middle.close"), t!("set.none")]);
+            self.task_actions(r);
             return;
         }
         r.flip(t!("set.apps_button"), "apps_button");
@@ -1682,16 +1813,52 @@ impl App {
         r.flip(t!("set.dim"), "dim");
         r.switch(t!("set.badges"), t!("set.badges.sub"), self.cfg.badges, Act::Toggle("badges"));
         r.flip(t!("set.running"), "show_running");
-        r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here"));
+        self.desktop_scope(r);
         r.flip(t!("set.bin"), "show_bin");
         r.switch(t!("set.dock.tray"), t!("set.dock.tray.sub"), self.cfg.dock_tray, Act::Toggle("dock_tray"));
         r.note(t!("set.dock.note"));
     }
 
+    // Dock 与顶栏使用同一组任务操作，不能让任一方的总开关决定另一方的可用性。
+    fn desktop_scope(&self, r: &mut Rows) {
+        r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here"));
+    }
+
+    fn task_actions(&self, r: &mut Rows) {
+        r.head(t!("set.task.actions"));
+        r.flip(t!("set.previews"), "previews");
+        if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
+        r.flip(t!("set.click_min"), "click_min");
+        if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
+        r.pick(t!("set.middle"), "middle", &[t!("set.middle.new"), t!("set.middle.close"), t!("set.none")]);
+        r.note(t!("set.task.shared"));
+    }
+
+    fn indicators(&self, r: &mut Rows, dock: bool) {
+        r.head(t!("set.indicators"));
+        r.pick(t!("set.dot"), "dot_style", &[t!("set.dot.default"), t!("set.dot.dot"), t!("set.dot.dash"), t!("set.dot.bar"), t!("set.dot.square"), t!("set.none")]);
+        r.more(t!("set.dot.alias"));
+        if self.cfg.dot_style == 5 { return; }
+        r.flip(t!("set.dot.accent"), "dot_accent");
+        if matches!(self.cfg.dot_style, 0 | 1 | 4) {
+            r.switch(t!("set.dot.many"), t!("set.dot.many.sub"), self.cfg.dot_many, Act::Toggle("dot_many"));
+        }
+        r.note(t!("set.dot.shared"));
+        if dock {
+            r.head(t!("set.dot.color"));
+            let colors: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
+            r.dots(t!("set.dot.palette"), &colors, self.cfg.dock_dot_color, Act::DotColor);
+            r.more(t!("set.dot.color.alias"));
+            r.dot_picker(self.cfg.dock_dot_color);
+            r.slide(t!("set.dot.opacity"), "dock_dot_opacity", pc);
+            r.note(t!("set.dot.color.note"));
+        }
+    }
+
     fn tab_bar(&self, r: &mut Rows) {
         if r.sec == 0 {
             r.flip(t!("set.bar.show"), "bar");
-            if !self.cfg.bar { return; }
+            if !self.cfg.bar { r.note(t!("set.bar.disabled")); }
             r.pick(t!("set.place"), "bar_pos", &[t!("set.top"), t!("set.bar.bottom")]);
             r.flip(t!("set.bar.hide"), "bar_autohide");
             if self.cfg.bar_autohide {
@@ -1699,19 +1866,20 @@ impl App {
                 r.note(t!("set.bar.hide.note"));
                 r.switch(t!("set.bar.sliver"), t!("set.bar.sliver.sub"), self.cfg.bar_sliver, Act::Toggle("bar_sliver"));
             }
-            // 主屏不显示顶栏、只有别的屏有任务图标时也要能设置
-            if self.shows("tasks") {
-                r.flip(t!("set.task_names"), "task_names");
-                // 平时在 Dock 页；Dock 关着时那一页只剩总开关，而任务图标也归它管，就放到这里
-                if !self.cfg.dock { r.switch(t!("set.desk.wins"), t!("set.desk.wins.sub"), self.cfg.desk_here, Act::Toggle("desk_here")); }
-                r.note(t!("set.tasks.note"));
-            }
             r.head(t!("set.user"));
             r.switch(t!("set.user.show"), t!("set.user.sub"), self.cfg.zone_of(12) < 3, Act::Toggle("user"));
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
             r.head(t!("set.actions"));
             r.pick(t!("set.scroll"), "bar_wheel", &[t!("set.scroll.volume"), t!("set.scroll.desks"), t!("set.none")]);
             r.dropdown(t!("set.double"), "bar_dbl", &["set.none", "set.double.zoom", "set.apps", "set.double.desktop", "monitor.taskmgr"]);
+            if self.cfg.in_zones("tasks") {
+                r.head(t!("mod.tasks"));
+                r.flip(t!("set.task_names"), "task_names");
+                r.note(t!("set.tasks.note"));
+                self.desktop_scope(r);
+                self.task_actions(r);
+                self.indicators(r, false);
+            }
             return;
         }
         if r.sec == 1 {
@@ -1723,6 +1891,8 @@ impl App {
             if self.cfg.bar_max != 0 { r.switch(t!("set.bar.max.any"), t!("set.bar.max.any.sub"), self.cfg.bar_max_any, Act::Toggle("bar_max_any")); }
             r.note(t!("set.ink.note"));
             r.head(t!("set.shape"));
+            r.flip(t!("set.islands"), "float_islands");
+            r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
             r.flip(t!("set.bold"), "bar_bold");
             r.slide(t!("set.height"), "bar_h", px);
             r.slide(t!("set.width"), "bar_w", |v| format!("{v:.0}%"));
@@ -1736,7 +1906,6 @@ impl App {
             r.head(t!("set.modules"));
             self.board(r);
             r.note(t!("set.modules.note"));
-            r.flip(t!("set.pinyin.icon"), "pinyin_icon");
             return;
         }
         if r.sec == 3 {
@@ -1748,18 +1917,12 @@ impl App {
             r.shut();
             r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
-            r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
-            r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
-            r.flip(t!("set.week_sun"), "week_sun");
-            r.note(t!("set.time.pills"));
             r.note(t!("set.time.note"));
-            r.head(t!("cal.sec"));
-            self.calendar_list(r);
-            r.note(t!("cal.foot"));
             return;
         }
         r.head(t!("tab.icons"));
         r.pick(t!("set.logo"), "logo", &[t!("set.logo.window"), t!("set.logo.ring"), t!("set.logo.lines"), t!("set.logo.star"), t!("set.logo.dots"), t!("set.logo.circle")]);
+        r.flip(t!("set.pinyin.icon"), "pinyin_icon");
         r.flip(t!("set.battery"), "st_battery");
         if self.cfg.st_battery { r.flip(t!("set.battery.percent"), "st_percent"); }
         r.flip(t!("set.net"), "st_net");
@@ -1794,7 +1957,7 @@ impl App {
         for (z, (t, line)) in ZONES.into_iter().zip(&b.rows).enumerate() {
             let top = y + line.y;
             if z > 0 { g.fill(R::new(r.x(), top - 0.5, r.e() - r.x(), 0.7), 0.0, g.line()); }
-            g.text(tr(t), R::new(r.x(), top + 9.0, BOARD_X - 8.0, CHIP), 13.0, false, Al::L, g.fg2());
+            g.text(tr(t), R::new(r.x(), top + 9.0, BOARD_X - 8.0, CHIP), LABEL_SIZE, false, Al::L, g.fg2());
             if b.at.iter().all(|a| a.1 != z) { g.text(t!("set.zone.empty"), R::new(x, top + 9.0, 300.0, CHIP), 12.0, false, Al::L, C { a: 0.6 * g.fg2().a, ..g.fg2() }); }
         }
         let held = r.carry.and_then(|c| Some((mod_of(&c.key)?, c)));
@@ -1863,11 +2026,13 @@ impl App {
     }
 
     fn tab_panel(&self, r: &mut Rows) {
-        r.head(t!("set.panels"));
+        r.head(t!("tab.panels"));
         r.pick(t!("set.material"), "panel_style", &[t!("set.same.dock"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
         if self.cfg.panel_style != 0 { r.slide(t!("set.tint"), "panel_alpha", pc); }
         r.slide(t!("set.radius"), "panel_radius", auto_px);
         r.note(t!("set.panels.note"));
+        r.more(t!("set.panels"));
+        r.more(t!("intro.panels"));
     }
 
     fn tab_apps(&self, r: &mut Rows) {
@@ -1882,6 +2047,7 @@ impl App {
             r.shut();
             r.note(t!("set.apps.switch"));
             if self.cfg.apps_view == 3 || !self.cfg.hotkey_of(":apps:3").is_empty() { r.pick(t!("set.apps.start"), "start_pins", &[t!("set.apps.start.dock"), t!("set.apps.start.menu")]); }
+            r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
             r.pick(t!("set.material"), "apps_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
             if self.cfg.apps_style != 0 { r.slide(t!("set.tint"), "apps_alpha", pc); }
             if self.cfg.apps_view != 2 { r.dropdown(t!("set.apps.pos"), "apps_pos", &crate::launcher::POSITIONS); }
@@ -1896,8 +2062,8 @@ impl App {
             }
             return;
         }
-        r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
         r.dropdown(t!("set.apps.tab"), "apps_tab", &crate::launcher::TABS);
+        r.head(t!("set.apps.folders"));
         r.pick(t!("set.apps.group_view"), "apps_group_view", &[t!("group.view.short.folder"), t!("group.view.short.list")]);
         if self.cfg.apps_group_view == 0 {
             r.slide(t!("set.icon.size"), "group_icon", px);
@@ -1906,6 +2072,7 @@ impl App {
             r.slide(t!("set.group.alpha"), "group_alpha", pc);
             self.folder_preview(r);
         }
+        r.head(t!("set.sec.content"));
         r.flip(t!("set.apps.tools"), "apps_tools");
         r.flip(t!("set.apps.junk"), "apps_junk");
         if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&t!("set.apps.unhide", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
@@ -2011,6 +2178,16 @@ impl App {
     }
 
     fn tab_note(&self, r: &mut Rows) {
+        if r.sec == 1 {
+            r.head(t!("set.calendar"));
+            r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
+            r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
+            r.flip(t!("set.week_sun"), "week_sun");
+            r.head(t!("cal.sec"));
+            self.calendar_list(r);
+            r.note(t!("cal.foot"));
+            return;
+        }
         r.head(t!("notes.title"));
         r.pick(t!("set.notes.position"), "notes_pos", &[t!("set.right.side"), t!("set.left.side"), t!("set.notes.follow")]);
         r.note(t!("set.notes.note"));
@@ -2059,13 +2236,14 @@ impl App {
         match r.sec {
             1 => return self.sec_update(r),
             2 => return self.sec_anim(r),
-            3 => return self.sec_bug(r),
+            3 => return self.sec_backup(r),
             4 => return self.sec_screens(r),
             _ => {}
         }
         r.head(t!("set.lang"));
         let names: Vec<&str> = std::iter::once(t!("set.mode.auto")).chain(crate::lang::LANGS.iter().map(|l| l.1)).collect();
         r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
+        r.switch(t!("set.mac.names"), t!("set.mac.names.sub"), self.cfg.plugins.iter().any(|id| id == plugin::MAC_NAMES), Act::Plug(plugin::MAC_NAMES.into()));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
         r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
@@ -2088,8 +2266,13 @@ impl App {
         }
         r.btns(buttons);
         r.note(if self.cfg.task_manager.is_empty() { t!("set.manager.default") } else { &self.cfg.task_manager });
+        r.btns(vec![(t!("menu.quit"), rgba(0xFF3B30, 1.0), Act::Quit)]);
+        r.note(&t!("set.ram", crate::plugin::private_bytes() >> 20));
+    }
+
+    fn sec_backup(&self, r: &mut Rows) {
         r.head(t!("set.config"));
-        let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
+        let fg = r.g.fg();
         let ini = dir().join("config.ini").to_string_lossy().to_string();
         r.btns(vec![(t!("set.config.edit"), fg, Act::Launch("notepad.exe".into(), format!("\"{ini}\""))), (t!("set.reload"), fg, Act::Reload)]);
         r.btns(vec![(t!("set.backup.save"), fg, Act::Backup(true)), (t!("set.backup.load"), fg, Act::Backup(false))]);
@@ -2098,8 +2281,6 @@ impl App {
         self.dav_rows(r);
         let last = crate::backup::LAST.lock().unwrap().clone();
         if !last.is_empty() { r.note(&last); }
-        r.btns(vec![(t!("menu.quit"), red, Act::Quit)]);
-        r.note(&t!("set.ram", crate::plugin::private_bytes() >> 20));
     }
 
     /// 备份到 WebDAV
@@ -2124,7 +2305,7 @@ impl App {
         r.note(t!("set.dav.note2"));
     }
 
-    /// 「顶栏 → 时间」小节里的日历来源：列表或某个来源的编辑
+    /// 「通知与日历 → 日历」里的日历来源：列表或某个来源的编辑
     fn calendar_list(&self, r: &mut Rows) {
         let g = r.g;
         let fg = g.fg();
@@ -2134,7 +2315,7 @@ impl App {
         if sources.is_empty() {
             let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 132.0);
             r.seen_in(q, t!("cal.empty"), t!("cal.foot"));
-            g.text(t!("cal.empty"), R::new(q.x + 12.0, q.y + 26.0, q.w - 24.0, 40.0), 13.0, false, Al::C, g.fg2());
+            g.text(t!("cal.empty"), R::new(q.x + 12.0, q.y + 26.0, q.w - 24.0, 40.0), LABEL_SIZE, false, Al::C, g.fg2());
             r.hit(q, Act::CalSource(3, String::new()));
             r.y += q.h + 8.0;
         }
@@ -2148,7 +2329,7 @@ impl App {
             let b = R::new(r.x() + 2.0, r.y + 11.0, 34.0, 34.0);
             g.fill(b, 9.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 0.18));
             g.glyph(if src.kind == "caldav" { 0xE787 } else { 0xE774 }, b, 15.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 1.0));
-            g.text(&src.name, R::new(b.x + 46.0, r.y + 7.0, r.w - 220.0, 22.0), 13.5, true, Al::L, fg);
+            g.text(&src.name, R::new(b.x + 46.0, r.y + 7.0, r.w - 220.0, 22.0), GROUP_TITLE, true, Al::L, fg);
             g.text(&sub, R::new(b.x + 46.0, r.y + 28.0, r.w - 220.0, 18.0), 11.0, false, Al::L, g.fg2());
             let sw = R::new(r.e() - 42.0, r.y + 56.0 / 2.0 - 10.5, 40.0, 21.0);
             // 动画键用来源 id：同名来源各自独立，不会互相打架导致页面反复重绘
@@ -2180,7 +2361,7 @@ impl App {
         r.y += 46.0;
         if !err.is_empty() { r.note(&err); }
     }
-    /// 单个日历来源的编辑（在「顶栏 → 时间」小节内展开）
+    /// 单个日历来源的编辑（在日历小节内展开）
     fn calendar_edit(&self, r: &mut Rows) {
         let g = r.g;
         let fg = g.fg();
@@ -2245,8 +2426,6 @@ impl App {
         self.guide_demo(r, self.cfg.o);
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
-        r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
-        r.switch(t!("set.recording"), t!("set.recording.sub"), self.cfg.recording_mode, Act::Toggle("recording_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         if self.cfg.genie {
             if let Some(prompt) = crate::admin::prompt(self.cfg.admin) { r.genie_admin(prompt); }
@@ -2274,6 +2453,9 @@ impl App {
         }
         r.y += 38.0;
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
+        r.head(t!("set.performance"));
+        r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
+        r.switch(t!("set.recording"), t!("set.recording.sub"), self.cfg.recording_mode, Act::Toggle("recording_mode"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
         let now = match self.g.kind { crate::gfx::RENDER_GPU => t!("set.render.gpu"), crate::gfx::RENDER_CPU => t!("set.render.cpu"), _ => t!("set.render.old") };
         r.note(&t!("set.render.now", now));
@@ -2298,22 +2480,13 @@ impl App {
     fn hotkey_row(&self, r: &mut Rows, t: &str, target: &str) {
         let cur = self.cfg.hotkey_of(target);
         let text = hotkey_label(cur);
-        r.row();
-        let g = r.g;
-        r.label(t);
-        let b = R::new(r.e() - 170.0, r.y + 6.0, 170.0, 26.0);
-        g.fill(b, 13.0, g.track());
-        if r.over(b) { g.fill(b, 13.0, g.hover()); }
-        g.text(&text, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, !cur.is_empty(), Al::L, g.fg());
-        g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
-        r.hit(b, Act::HotkeyDrop(target.into()));
-        r.y += 38.0;
+        r.choice_row(t, &text, !cur.is_empty(), Act::HotkeyDrop(target.into()));
         if !cur.is_empty() && self.hot_bad.iter().any(|k| k.eq_ignore_ascii_case(cur)) {
             r.note(&t!("set.hotkey.bad", cur));
         }
     }
 
-    /// 接管 Alt+Tab 的快捷键选择：独立「窗口切换」页和快捷键页都有
+    /// 接管 Alt+Tab 的快捷键选择
     fn switcher_hotkey(&self, r: &mut Rows) {
         r.seg(t!("set.hotkey.switcher"), (r.l() - 32.0).max(r.x() + 110.0), &[t!("set.off"), "Alt+Tab"], Some(usize::from(self.cfg.alt_tab)), |i| Act::SwitcherKey(i == 1));
         r.note(t!("set.hotkey.alttab.note"));
@@ -2321,8 +2494,9 @@ impl App {
 
     fn tab_switcher(&self, r: &mut Rows) {
         if r.sec == 0 {
-            r.head(t!("set.apps.open"));
+            r.head_badge(t!("set.apps.open"), t!("set.experimental"));
             self.switcher_hotkey(r);
+            self.desktop_scope(r);
             if self.cfg.alt_tab {
                 r.switch(t!("set.switcher.here"), t!("set.switcher.here.sub"), self.cfg.switcher_here, Act::Toggle("switcher_here"));
                 r.switch(t!("set.switcher.delay"), t!("set.switcher.delay.sub"), self.cfg.switcher_delay_on, Act::Toggle("switcher_delay_on"));
@@ -2437,9 +2611,17 @@ impl App {
         r.y += total_h;
     }
     fn tab_keys(&self, r: &mut Rows) {
+        if r.sec == 3 {
+            r.head(t!("set.hot"));
+            for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
+            r.note(t!("set.hot.note"));
+            return;
+        }
         r.head(t!("set.hotkeys"));
         // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
+        self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
+        if !self.isle_clips_available() { r.note(t!("set.hotkey.clips.need")); }
         r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
         if self.cfg.win_v {
@@ -2457,7 +2639,7 @@ impl App {
         for (i, v) in crate::launcher::VIEWS.iter().enumerate() { self.hotkey_row(r, tr(v), &format!(":apps:{i}")); }
         r.note(t!("set.hotkey.views.note"));
         let views = |t: &str| t.strip_prefix(":apps:").and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| i < crate::launcher::VIEWS.len());
-        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && !views(&h.target) && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
+        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && h.target != crate::island::CLIPS_KEY && !views(&h.target) && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
         if !others.is_empty() {
             r.head(t!("set.hotkey.custom"));
             for h in others {
@@ -2465,13 +2647,6 @@ impl App {
             }
         }
         r.note(t!("set.hotkey.note"));
-        r.head(t!("set.hot"));
-        for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
-        r.note(t!("set.hot.note"));
-        if r.log.is_none() {
-            r.head_badge(t!("tab.switcher"), t!("set.experimental"));
-            self.switcher_hotkey(r);
-        }
     }
 
     /// 反馈问题，见 feedback.rs
@@ -2482,14 +2657,14 @@ impl App {
         r.head(t!("bug.what"));
         r.seen(t!("bug.title"), t!("bug.hint"));
         let on = r.focus == Some(feedback::FOCUS);
-        let lines = input::lines(&d.text, r.w - 66.0, |s| g.width(s, 13.0, false));
+        let lines = input::lines(&d.text, r.w - 66.0, |s| g.width(s, LABEL_SIZE, false));
         let show = lines.len().clamp(5, 12);
         let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, show as f32 * LINE + 20.0);
         plate(g, q, 12.0);
         if on { g.stroke(q.inset(0.5), 11.5, g.accent, 1.6); }
         let (x, y) = (q.x + 14.0, q.y + 10.0);
-        if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
-        r.cursor.multiline(g, &d.text, &lines, R::new(x, y, q.w - 28.0, show as f32 * LINE), LINE, on);
+        if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), LABEL_SIZE, false, Al::L, g.fg2()); }
+        r.cursor.multiline(g, &d.text, &lines, R::new(x, y, q.w - 28.0, show as f32 * LINE), (LABEL_SIZE, LINE), on);
         if on && !g.dry.get() { self.caret.set((x, y + (show.max(1) - 1) as f32 * LINE)); }
         r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
         r.y += q.h + 10.0;
@@ -2578,15 +2753,15 @@ impl App {
         g.stroke(b.inset(0.4), 13.6, rgba(0xFFFFFF, 0.34), 0.8);
         crate::bar::logo(g, self.cfg.logo, b.x + 26.0, b.y + 26.0, white, 1.8);
         let label = t!("tab.support");
-        let bw = g.width(label, 13.0, true).ceil() + 56.0;
+        let bw = g.width(label, LABEL_SIZE, true).ceil() + 56.0;
         let button = R::new(q.x + q.w - bw - 22.0, b.y + 8.0, bw, 36.0);
         let text_w = button.x - b.x - 78.0;
-        g.text(t!("about.name"), R::new(b.x + 68.0, b.y + 2.0, text_w, 28.0), 20.0, true, Al::L, white);
+        g.text(t!("about.name"), R::new(b.x + 68.0, b.y + 2.0, text_w, 28.0), PAGE_TITLE, true, Al::L, white);
         g.text(&t!("about.version", env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE")), R::new(b.x + 68.0, b.y + 30.0, text_w, 18.0), 12.0, false, Al::L, rgba(0xFFFFFF, 0.78));
         g.fill(button, 18.0, rgba(0xFFFFFF, if r.over(button) { 0.32 } else { 0.18 }));
         g.stroke(button.inset(0.5), 17.5, rgba(0xFFFFFF, 0.48), 1.0);
         g.glyph(TABS[SUPPORT].1, R::new(button.x + 14.0, button.y, 18.0, button.h), 15.0, rgba(0xFFD1AC, 1.0));
-        g.text(label, R::new(button.x + 38.0, button.y, bw - 42.0, button.h), 13.0, true, Al::L, white);
+        g.text(label, R::new(button.x + 38.0, button.y, bw - 42.0, button.h), LABEL_SIZE, true, Al::L, white);
         r.hit(button, Act::Tab(SUPPORT));
         for (i, l) in about.iter().enumerate() { g.text(l, R::new(q.x + 22.0, q.y + 88.0 + i as f32 * 20.0, q.w - 40.0, 20.0), 12.5, false, Al::L, rgba(0xFFFFFF, 0.92)); }
         r.y += q.h;
@@ -2606,7 +2781,7 @@ impl App {
         let t = t!("about.star.go");
         let bw = g.width(t, 12.5, true) + 32.0;
         let b = R::new(q.x + q.w - 14.0 - bw, q.y + 13.0, bw, 30.0);
-        g.text(t!("about.star"), R::new(q.x + 58.0, q.y + 8.0, b.x - q.x - 68.0, 20.0), 13.5, true, Al::L, fg);
+        g.text(t!("about.star"), R::new(q.x + 58.0, q.y + 8.0, b.x - q.x - 68.0, 20.0), GROUP_TITLE, true, Al::L, fg);
         g.text(t!("about.star.sub"), R::new(q.x + 58.0, q.y + 29.0, b.x - q.x - 68.0, 17.0), 11.5, false, Al::L, g.fg2());
         g.fill(b, 15.0, gold);
         g.text(t, b, 12.5, true, Al::C, rgba(0x3A2500, 1.0));
@@ -2621,7 +2796,7 @@ impl App {
         if r.over(q) { g.fill(q.inset(3.0), 9.0, g.hover()); }
         let b = R::new(r.x(), q.y + 10.0, 34.0, 34.0);
         self.face(r, b, AUTHOR, me.as_deref());
-        g.text(AUTHOR, R::new(b.x + 46.0, q.y + 8.0, q.w - 110.0, 20.0), 13.0, true, Al::L, fg);
+        g.text(AUTHOR, R::new(b.x + 46.0, q.y + 8.0, q.w - 110.0, 20.0), LABEL_SIZE, true, Al::L, fg);
         g.text(&format!("github.com/{AUTHOR}"), R::new(b.x + 46.0, q.y + 28.0, q.w - 110.0, 16.0), 11.0, false, Al::L, g.fg2());
         g.glyph(0xE76C, R::new(r.e() - 12.0, q.y, 12.0, q.h), 9.0, g.fg2());
         r.hit(q, web(format!("https://github.com/{AUTHOR}")));
@@ -2792,7 +2967,7 @@ impl App {
             r.y = top + len as f32 * LINE;
         }
         if none && !kind.is_empty() {
-            g.text(if pick == HAVE { t!("set.plugins.noton") } else { t!("set.store.nokind") }, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
+            g.text(if pick == HAVE { t!("set.plugins.noton") } else { t!("set.store.nokind") }, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), LABEL_SIZE, false, Al::C, g.fg2());
             r.y += 90.0;
         }
         if kind.is_empty() {
@@ -2872,8 +3047,8 @@ impl App {
         let tag = t!("set.store.script");
         // 会运行命令的标出来；具体命令在它自己的设置页里
         let tw = if p.run.is_empty() { 0.0 } else { g.width(tag, 10.0, false) + 12.0 };
-        let nw = g.width(&p.name, 13.0, true).min(w - tw - 8.0) + 2.0;
-        g.text(&p.name, R::new(x, r.y + 9.0, nw, 20.0), 13.0, true, Al::L, mix(g.fg2(), g.fg(), k));
+        let nw = g.width(&p.name, LABEL_SIZE, true).min(w - tw - 8.0) + 2.0;
+        g.text(&p.name, R::new(x, r.y + 9.0, nw, 20.0), LABEL_SIZE, true, Al::L, mix(g.fg2(), g.fg(), k));
         if tw > 0.0 {
             let t = R::new(x + nw + 6.0, r.y + 11.5, tw, 16.0);
             g.fill(t, 5.0, g.track());
@@ -2909,7 +3084,7 @@ impl App {
             for (i,(title,value)) in row.iter().enumerate(){
                 let x=r.x()+w*i as f32;
                 g.text(title,R::new(x,r.y+8.,w-6.,16.),11.,false,Al::L,g.fg2());
-                g.text(value,R::new(x,r.y+25.,w-6.,24.),16.,true,Al::L,g.fg());
+                g.text(value,R::new(x,r.y+25.,w-6.,24.),GROUP_TITLE,true,Al::L,g.fg());
             }
             r.y+=58.;
         }
@@ -2936,7 +3111,7 @@ impl App {
             r.seen(t!("set.plugins.new"), &tip.up_ver);
             let bw = (g.width(t, 12.0, true) + 28.0).max(64.0);
             let w = r.e() - r.x() - bw - 16.0;
-            g.text(t!("set.plugins.new"), R::new(r.x(), r.y + 7.0, w, 20.0), 13.0, true, Al::L, g.fg());
+            g.text(t!("set.plugins.new"), R::new(r.x(), r.y + 7.0, w, 20.0), LABEL_SIZE, true, Al::L, g.fg());
             g.text(if tip.ask.is_empty() { if tip.up_ver.is_empty() { t!("set.plugins.new.sub") } else { &tip.up_ver } } else { &tip.ask }, R::new(r.x(), r.y + 26.0, w, 16.0), 11.0, false, Al::L, g.fg2());
             r.pill(R::new(r.e() - bw, r.y + 11.0, bw, 28.0), t, act.clone());
             r.y += 50.0;
@@ -2977,6 +3152,11 @@ impl App {
                     let n = held.unwrap_or_else(|| v.parse().unwrap_or(*lo));
                     let position = (n as f64 - *lo as f64) / (*hi as f64 - *lo as f64);
                     r.slide_at(&f.name, position as f32, &format!("{n} {unit}"), Act::PlugSlide(k));
+                }
+                Ctl::Choice(c) if c.len() > 8 => {
+                    let label = c.iter().find(|x| x.1 == v).map_or(v, |x| x.0.as_str());
+                    r.choice_row(&f.name, label, v != f.def, Act::PlugFieldDrop(k));
+                    r.more(&c.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" "));
                 }
                 Ctl::Choice(c) => { r.seg(&f.name, r.l(), &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())); }
                 Ctl::Color => {
@@ -3022,6 +3202,13 @@ impl App {
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
             r.end();
         }
+        if x.cover && x.has_dock() && x.cover_player && !x.cover_hide {
+            let mut buttons = vec![(t!("set.player.choose"), r.g.fg(), Act::PickPlayer)];
+            if !self.cfg.idle_player.is_empty() { buttons.push((t!("set.reset"), r.g.fg(), Act::ResetPlayer)); }
+            r.btns(buttons);
+            r.note(if self.cfg.idle_player.is_empty() { t!("set.player.default") } else { &self.cfg.idle_player });
+            r.end();
+        }
         if x.panel == "custom" {
             self.hotkey_row(r, t!("set.hotkey.panel"), &format!(":plugin:{}", x.id));
             r.end();
@@ -3065,6 +3252,7 @@ impl App {
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
+            if active { self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY); }
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             if !x.fields.iter().any(|f| f.key == "hist") && x.ext.island.as_ref().is_some_and(|i| i.enabled("hist")) {
                 r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
@@ -3148,7 +3336,7 @@ impl App {
                 None => {
                     r.row();
                     r.seen(t!("set.isle.music"), t!("set.isle.music.sub"));
-                    g.text(t!("set.isle.music"), R::new(r.x(), y + 7.0, r.w - 176.0, 20.0), 13.0, false, Al::L, g.fg());
+                    g.text(t!("set.isle.music"), R::new(r.x(), y + 7.0, r.w - 176.0, 20.0), LABEL_SIZE, false, Al::L, g.fg());
                     g.text(t!("set.isle.music.sub"), R::new(r.x(), y + 26.0, r.w - 176.0, 16.0), 11.0, false, Al::L, g.fg2());
                     r.y = y + 50.0;
                 }
@@ -3319,7 +3507,7 @@ impl App {
                 let (x, y) = (c.x + 22.0, c.y + if compact { 8.0 } else { 14.0 });
                 let w = art.x - x - 12.0;
                 let white = rgba(0xFFFFFF, 1.0);
-                g.text(&e.name, R::new(x, y, w, 30.0), if compact { 19.0 } else { 23.0 }, true, Al::L, white);
+                g.text(&e.name, R::new(x, y, w, 30.0), if compact { PAGE_TITLE } else { 18.0 }, true, Al::L, white);
                 let tag = badge_tag(e, w);
                 if !compact {
                     let ink = g.ink.replace(1);
@@ -3355,7 +3543,7 @@ impl App {
         }
         if found.is_empty() && top.is_none() && !s.list.is_empty() {
             let t = if !p.query.trim().is_empty() { t!("set.store.nomatch") } else if pick == store::HAVE { t!("set.store.noinstalled") } else { t!("set.store.nokind") };
-            g.text(t, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
+            g.text(t, R::new(r.cx + 18.0, r.y + 30.0, r.w - 36.0, 24.0), LABEL_SIZE, false, Al::C, g.fg2());
             r.y += 90.0;
         }
         for (i, e) in found.iter().enumerate() {
@@ -3406,7 +3594,7 @@ impl App {
             let q = R::new(c.x + 10.0, c.y + ph + 10.0, 34.0, 34.0);
             if icon_b.is_none() && m2 { hold(q, 8.0, true); }
             match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 8.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 15.0, true, Al::C, g.fg2()); } }
-            g.text(&e.name, R::new(q.x + 42.0, q.y, cw - 126.0, 19.0), 13.0, true, Al::L, g.fg());
+            g.text(&e.name, R::new(q.x + 42.0, q.y, cw - 126.0, 19.0), LABEL_SIZE, true, Al::L, g.fg());
             r.maker(R::new(q.x + 42.0, q.y + 18.0, cw - 126.0, 15.0), &by(e), e.page());
             let bt = R::new(c.x + c.w - 66.0, q.y + 4.0, 56.0, 26.0);
             // 按钮的位置写不下这句，放在说明的第二行
@@ -3553,7 +3741,7 @@ impl App {
         }
         let tx = iq.x + iq.w + 12.0;
         let tw = (bt.x - tx - 14.0).max(80.0);
-        g.text(&e.name, R::new(tx, c.y + ph + 15.0, tw, 22.0), 15.5, true, Al::L, g.fg());
+        g.text(&e.name, R::new(tx, c.y + ph + 15.0, tw, 22.0), GROUP_TITLE, true, Al::L, g.fg());
         let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
         g.text(&sub, R::new(tx, c.y + ph + 40.0, tw, 18.0), 12.0, false, Al::L, g.fg2());
         r.y = c.y + c.h + 12.0;
@@ -3642,7 +3830,7 @@ impl App {
             let title = if e.run { t!("set.store.script") } else { plugin::perm_short("run") };
             let sub_lines = crate::panel::wrap_kept(g, t!("set.store.ask.run"), 11.5, mw, 4);
             let h = 30.0 + sub_lines.len().max(1) as f32 * 16.0 + 8.0;
-            g.text(title, R::new(r.x(), r.y + 8.0, mw, 20.0), 13.0, true, Al::L, rgba(0xFF9F0A, 1.0));
+            g.text(title, R::new(r.x(), r.y + 8.0, mw, 20.0), LABEL_SIZE, true, Al::L, rgba(0xFF9F0A, 1.0));
             for (i, l) in sub_lines.iter().enumerate() {
                 g.text(l, R::new(r.x(), r.y + 28.0 + i as f32 * 16.0, mw, 16.0), 11.5, false, Al::L, g.fg2());
             }
@@ -3659,7 +3847,7 @@ impl App {
                 let hot = perm == "run";
                 let sub_lines = crate::panel::wrap_kept(g, plugin::perm_label(perm), 11.5, mw, 4);
                 let h = 30.0 + sub_lines.len().max(1) as f32 * 16.0 + 8.0;
-                g.text(plugin::perm_short(perm), R::new(r.x(), r.y + 8.0, mw, 20.0), 13.0, hot, Al::L, if hot { rgba(0xFF9F0A, 1.0) } else { g.fg() });
+                g.text(plugin::perm_short(perm), R::new(r.x(), r.y + 8.0, mw, 20.0), LABEL_SIZE, hot, Al::L, if hot { rgba(0xFF9F0A, 1.0) } else { g.fg() });
                 for (i, l) in sub_lines.iter().enumerate() {
                     g.text(l, R::new(r.x(), r.y + 28.0 + i as f32 * 16.0, mw, 16.0), 11.5, false, Al::L, g.fg2());
                 }
@@ -4174,7 +4362,7 @@ impl App {
             }            Act::ResetOption(k) => onboarding::reset(&mut self.cfg.o, k),
             Act::Tab(i) => {
                 if !self.commit() { return self.draw_pop(); }
-                let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
+                let (i, sec) = destination(i);
                 if i == PLUG {
                     if !self.load_prefs_plugins() { return self.draw_pop(); }
                     crate::store::scan(self.ctl.0 as isize);
@@ -4345,6 +4533,20 @@ impl App {
             Act::Layout(i) => { self.undo_look = None; if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
+            Act::PickDotColor => {
+                let Some(owner) = self.prefs_mut().map(|p| p.surf.hwnd.0 as isize) else { return };
+                let ui = self.ctl.0 as isize;
+                let c = crate::bar::indicator_color(&self.g, &self.cfg, true, false);
+                let rgb = [c.r, c.g, c.b].into_iter().fold(0, |v, x| (v << 8) | (x * 255.0).round() as u32);
+                // 不能在绘制线程跑原生对话框的嵌套消息循环。
+                std::thread::spawn(move || {
+                    let Some(color) = pick_dot_color(owner, rgb) else { return };
+                    PICKED.lock().unwrap().push((DOT_PICKER.into(), color.to_string()));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+                return;
+            }
+            Act::DotColor(c) => self.cfg.dock_dot_color = c,
             Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
             Act::Accent(c) => (self.cfg.accent, self.cfg.accent_auto) = (c, false),
             Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); slot_touch(); return self.draw_pop(); }
@@ -4400,7 +4602,7 @@ impl App {
                 self.cfg.put(plugin::ISLE_PREFS, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
-                // 首次从外观页启用时，可能还没进过插件中心。
+                // 首次从系统页启用时，可能还没进过插件中心。
                 if id == plugin::MAC_NAMES && self.plugins.list.is_empty() && !self.load_prefs_plugins() { return self.draw_pop(); }
                 // 被撤销的可以停用，不能再启用
                 if !self.plugins.list.iter().any(|p| p.id == id && p.on) && crate::store::SHOP.lock().unwrap().banned.iter().any(|b| b.0 == id) { return self.draw_pop(); }
@@ -4457,32 +4659,44 @@ mod tests {
     use super::*;
     #[test]
     fn sidebar_keeps_page_ids_and_fits_small_windows() {
-        let mut ids = SIDEBAR;
-        ids.sort_unstable();
-        assert_eq!(ids, std::array::from_fn(|i| i));
-        assert_eq!(SIDEBAR[..6], [PLUG, 0, 1, 2, ICONS, APPS]);
-        assert_eq!(&SIDEBAR[SIDEBAR.len() - 3..], &[SYS, ABOUT, SUPPORT]);
+        assert_eq!(SIDEBAR, [0, 1, 2, APPS, SWITCHER, CONTROL, NOTES, PLUG, SYS, ABOUT, SUPPORT]);
+        for tab in SIDEBAR {
+            assert_eq!(destination(tab), (tab, 0));
+        }
+        assert_eq!(destination(PANELS), (0, 3));
+        assert_eq!(destination(ICONS), (0, 4));
+        assert_eq!(destination(KEYS), (SWITCHER, 2));
+        assert_eq!(destination(TRAY), (2, 4));
+        assert_eq!(destination(BUG), (ABOUT, 1));
+        assert_eq!(destination(UPDATE), (SYS, 1));
+        assert_eq!(destination(BACKUP), (SYS, 3));
+        assert_eq!(destination(STORE_SOURCE), (PLUG, 1));
         for h in [320.0, LEAST.1, 520.0, SIZE.1, 1080.0] {
             let rows = sidebar_layout(h);
             let mut end = M + TOP + 26.0;
             for (id, q) in rows {
                 assert!(q.y >= end && q.h >= 13.0 && q.y + q.h <= M + h - 8.0);
-                if matches!(id, APPS | SYS) {
-                    assert!(q.y - end >= 5.9);
-                } else if id != PLUG {
-                    assert!((q.y - end - 2.0).abs() < 0.001);
+                if id != 0 {
+                    let gap = if id == ABOUT { 2.0 + SIDEBAR_DIVIDER } else { 2.0 };
+                    assert!((q.y - end - gap).abs() < 0.001);
                 }
                 end = q.y + q.h;
             }
             assert_eq!(rows[0].1.h, rows[1].1.h);
-            if h >= SIZE.1 { assert_eq!(rows[0].1.h, 38.0); }
+            if h >= SIZE.1 { assert_eq!(rows[0].1.h, 34.0); }
         }
+    }
+
+    #[test]
+    fn picker_converts_windows_colorref_both_ways() {
+        assert_eq!(swap_rgb(0x12AB34), 0x34AB12);
+        for n in [0, 0xFFFFFF, 0x00FF00, 0x010203, 0xFF0000] { assert_eq!(swap_rgb(swap_rgb(n)), n); }
     }
 
     #[test]
     fn finding() {
         crate::lang::set(1);
-        let f = |name: &str, more: &str, path: &[&str]| Found { tab: 0, sec: 0, name: name.into(), more: more.into(), path: path.iter().map(|s| s.to_string()).collect(), r: R::new(0.0, 0.0, 0.0, 0.0) };
+        let f = |name: &str, more: &str, path: &[&str]| Found { tab: 0, sec: 0, binding: None, name: name.into(), more: more.into(), path: path.iter().map(|s| s.to_string()).collect(), r: R::new(0.0, 0.0, 0.0, 0.0) };
         let s = |f: &Found, q: &str| f.score(&q.split_whitespace().map(|w| w.to_lowercase()).collect::<Vec<_>>());
         let bin = f("回收站", "", &["Dock", "显示内容"]);
         assert_eq!((s(&bin, "回收站"), s(&bin, "dock"), s(&bin, "win")), (Some(0), Some(4), None));
@@ -4491,6 +4705,8 @@ mod tests {
         let rad = f("圆角", "", &["顶栏", "外形"]);
         assert!(s(&rad, "顶栏 圆角").is_some() && s(&rad, "dock 圆角").is_none());
         assert_eq!(s(&f("打开应用列表", "关闭 Win 键", &["应用面板"]), "win"), Some(3));
+        assert!(s(&bin, "Dock回收站").is_some());
+        assert!(s(&rad, "顶栏圆角").is_some() && s(&rad, "Dock圆角").is_none());
         assert_eq!(bin.place(), "Dock › 显示内容");
         assert_eq!(f("a", "", &["图标", "图标", ""]).place(), "图标");
     }

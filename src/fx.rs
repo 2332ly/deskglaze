@@ -1407,6 +1407,7 @@ pub fn tend(wins: &[isize]) {
     let wins = &wins.iter().copied().filter(|h| tasks::title_of(hw(*h)) == "DeskGlazeProbe" || Some(*h) == crate::shot::real()).collect::<Vec<_>>()[..];
     let mut c = CALMED.lock().unwrap();
     let (old, seen) = std::mem::take(&mut *c);
+    let was_empty = old.is_empty();
     let flying = |h: isize| STAND.lock().unwrap().iter().any(|s| s.win == h);
     // 刚最小化的多留一轮：一下收起很多窗口时，通知还排着队，这时放开就漏掉动画了
     static LEFT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -1429,7 +1430,12 @@ pub fn tend(wins: &[isize]) {
         if crate::compat::native(w) { continue; }
         if let Some(b) = frame(w) { if calm(w, true) { c.0.push((*h, b)); } }
     }
+    // 第一扇可做最小化动画的窗口已就绪。让动画线程提前创建设备和小画布，
+    // 不绑定应用窗口、不抓帧。不能每秒发 Warm，否则会阻止 doze 回收。
+    let first = was_empty && !c.0.is_empty();
     drop(c);
+    drop(left);
+    if first { warm(); }
     // 已经最小化、还没藏好的（我们启动前就收着的、收起时没赶上的）：补上
     if ARMED.load(Ordering::Relaxed) {
         for h in wins { if unsafe { IsIconic(hw(*h)) }.as_bool() { stow(hw(*h), false); } }
@@ -4271,6 +4277,60 @@ mod tests {
         assert!(idle_limit(true) > LINGER);
         assert!(idle_limit(true) < idle_limit(false));
         assert_eq!(idle_limit(false), Duration::from_secs(12));
+    }
+
+    /// 单进程只测一次。用合成图隔离设备初始化和首次大画布提交，既不抓取应用，也不显示覆盖层。
+    #[test]
+    #[ignore = "requires a Windows desktop and hardware GPU, run each case in a fresh process"]
+    fn minimize_first_frame_profile() {
+        unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            assert_ne!(RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(plain), lpszClassName: crate::GLASS_CLASS, ..Default::default()
+            }), 0);
+        }
+        let mut fx = Fx::new(channel().1);
+        let warm = std::env::var_os("DG_FX_COLD").is_none();
+        let pixels = vec![255; 2560 * 1600 * 4];
+        let prepare = Instant::now();
+        if warm {
+            assert!(fx.take_in(Cmd::Warm(0, None)).is_none());
+            fx.serve();
+            let g = fx.gpu.as_ref().unwrap();
+            let area = g.face.borrow().area;
+            assert_eq!((area.right - area.left, area.bottom - area.top), (16, 16));
+            assert!(fx.warm.is_none() && !g.up.get());
+            if let Some(studio) = &g.studio {
+                assert_eq!(studio.who.get(), 0);
+                assert!(studio.size.get().0 <= 64 && studio.size.get().1 <= 64);
+                fx.doze();
+                assert!(fx.slim && fx.gpu.is_some());
+            }
+        }
+        let prepared = prepare.elapsed();
+        let start = Instant::now();
+        let h = HWND::default();
+        assert!(fx.ensure_gpu(h));
+        let ready = start.elapsed();
+        let g = fx.gpu.as_ref().unwrap();
+        let mut cap = Cap::blank(h);
+        cap.put(g, (2560, 1600), &pixels).unwrap();
+        let b = Box4 { l: 0., t: 0., r: 2560., b: 1600. };
+        g.ensure_area(RECT { left: 0, top: 0, right: 2560, bottom: 1600 }).unwrap();
+        g.clear();
+        g.lay(&cap, mesh(S), 2., 0., 0., 1., |u, v| genie(b, S, 0., u, v)).unwrap();
+        g.present().unwrap();
+        println!("FX warm={warm} studio={} prepare_us={} init_us={} first_submit_us={}",
+            g.studio.is_some(), prepared.as_micros(), ready.as_micros(), start.elapsed().as_micros());
+        assert!(!g.up.get() && g.last.get().is_some());
+        drop(cap);
+        assert!(fx.take_in(Cmd::Rest).is_none());
+        fx.serve();
+        assert!(fx.gpu.is_none());
+        unsafe { CoUninitialize(); }
     }
     #[test]
     fn pending_previews_keep_only_latest_capture_per_window() {

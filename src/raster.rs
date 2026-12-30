@@ -59,6 +59,7 @@ pub struct Frame {
 
 #[derive(Default)]
 struct Slot {
+    panel: bool,
     request: Option<Request>,
     sent: Option<Instant>,
     ready: Option<Frame>,
@@ -75,6 +76,7 @@ struct Client {
 #[derive(Default)]
 struct Scope {
     id: String,
+    panel: bool,
     next: HashMap<(&'static str, u32), u32>,
 }
 thread_local! {
@@ -90,9 +92,16 @@ impl Drop for Guard {
     }
 }
 pub fn owner(id: &str) -> Guard {
+    enter(id, false)
+}
+pub fn panel_owner(id: &str) -> Guard {
+    enter(id, true)
+}
+fn enter(id: &str, panel: bool) -> Guard {
     Guard(OWNER.with(|o| {
         o.replace(Scope {
             id: id.into(),
+            panel,
             ..Default::default()
         })
     }))
@@ -110,6 +119,14 @@ pub fn attach(id: &str, feed: &Arc<Feed>) {
 }
 pub fn detach(id: &str) {
     CLIENTS.with(|c| c.borrow_mut().remove(id));
+}
+/// 同一插件可能还在灵动岛上显示。只释放弹出面板的帧和位图，保留递增的票号。
+pub fn close_panel(id: &str) {
+    CLIENTS.with(|c| {
+        if let Some(client) = c.borrow_mut().get_mut(id) {
+            client.slots.retain(|_, slot| !slot.panel);
+        }
+    });
 }
 pub fn reset() {
     CLIENTS.with(|c| {
@@ -193,6 +210,7 @@ pub fn composite(g: &Gfx, r: R, k: f32, scale: f32, ops: &[Op]) -> bool {
                     .saturating_sub(s.bytes + s.ready.as_ref().map_or(0, |f| f.pixels.len()));
             }
             let slot = c.slots.entry(key).or_default();
+            slot.panel = scope.panel;
             slot.used = c.clock;
             if let Some(f) = slot.ready.take() {
                 slot.bytes = f.pixels.len();
@@ -234,4 +252,41 @@ pub fn composite(g: &Gfx, r: R, k: f32, scale: f32, ops: &[Op]) -> bool {
             true
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_panel_keeps_island_and_rejects_late_pixels() {
+        let id = "test-panel";
+        let feed = Arc::new(Feed::new(4, 4096));
+        attach(id, &feed);
+        let _island = owner(id);
+        {
+            let _panel = panel_owner(id);
+            assert!(OWNER.with(|o| o.borrow().panel));
+        }
+        assert!(!OWNER.with(|o| o.borrow().panel));
+        CLIENTS.with(|clients| {
+            let mut map = clients.borrow_mut();
+            let client = map.get_mut(id).unwrap();
+            client.clock = 2;
+            for (name, ticket, panel) in [("panel", 1, true), ("island", 2, false)] {
+                let slot = client.slots.entry((name, 1, 0)).or_default();
+                slot.panel = panel;
+                slot.sent = Some(Instant::now());
+                slot.request = Some(Request {
+                    ticket, size: [1., 1.], scale: 1., zoom: 1., ink: 0, ops: vec![],
+                });
+            }
+        });
+        close_panel(id);
+        let frame = |ticket| Frame { ticket, w: 1, h: 1, pixels: vec![0; 4] };
+        assert!(!receive(id, frame(1)));
+        assert!(receive(id, frame(2)));
+        assert_eq!(CLIENTS.with(|c| c.borrow()[id].clock), 2);
+        detach(id);
+    }
 }
