@@ -1156,7 +1156,7 @@ impl App {
         }
         let area = R::new(s.x + lead, s.y, (s.w - lead - tail).max(20.0), s.h);
         if p.query.is_empty() {
-            let ph = if search_naming { t!("group.name") } else { t!("apps.search") };
+            let ph = if search_naming { t!("group.name") } else if self.view() == 6 && self.cfg.apps_files != 0 { t!("apps.search.files") } else { t!("apps.search") };
             g.text(ph, R { x: area.x + 3.0, ..area }, f, false, Al::L, g.fg2());
         }
         let cx = p.cursor.draw(g, &p.query, area, f, p.sel_all, true);
@@ -1837,7 +1837,8 @@ impl App {
 
     /// 聚焦搜索：只有一个搜索框，输入后向下展开结果；没输入时给出最近使用
     fn apps_spot(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, catalog: &AppsCatalog) -> (f32, f32, f32) {
-        let w = 620.0f32.min(self.app_room().0);
+        let room = self.app_room();
+        let w = 620.0f32.min(room.0);
         self.app_search(g, p, hits, geo, R::new(M + 8.0, M, w - 62.0, 58.0), true);
         self.app_switch(g, p, hits, geo, R::new(M + w - 46.0, M + 13.0, 32.0, 32.0));
         let all = &catalog.all;
@@ -1846,20 +1847,35 @@ impl App {
         let ids = v.first().map(|s| &s.1[..s.1.len().min(limit)]).unwrap_or_default();
         if ids.is_empty() && query(p).is_empty() { return (w, 58.0, 0.0); }
         g.fill(R::new(M, M + 58.0, w, 0.8), 0.0, g.line());
-        let mut y = M + 66.0;
-        if ids.is_empty() && !self.seek_quiet() { g.text(t!("apps.none"), R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2()); y += 40.0; }
+        let (top, bot) = (M + 66.0, M + room.1 - 8.0);
+        let mut y = top - p.scroll;
+        g.clip(Some(R::new(M, top, w, bot - top)));
+        let hint = self.plugins.seek.files_hint();
+        if ids.is_empty() && !self.seek_quiet() && hint.is_none() {
+            let text = if self.cfg.apps_files != 0 { t!("apps.files.none") } else { t!("apps.none") };
+            g.text(text, R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2());
+            y += 40.0;
+        }
         for (i, k) in ids.iter().enumerate() {
             let r = R::new(M + 8.0, y, w - 16.0, 46.0);
             let a = &all[*k];
             if !g.dry.get() { geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: i as f32 * 46.0, y_bot: (i + 1) as f32 * 46.0, act: Act::App(a.target.clone()) }); }
             let kb = p.sel == i + 1 || (p.sel == 0 && i == 0 && !query(p).is_empty());
-            self.app_cell(g, hits, geo, a, r, true, 32.0, r.has(p.mouse.0, p.mouse.1), kb, false, (0.0, 9999.0));
+            self.app_cell(g, hits, geo, a, r, true, 32.0, p.mouse.1 >= top && p.mouse.1 < bot && r.has(p.mouse.0, p.mouse.1), kb, false, (top, bot));
             g.text(tr(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize]), R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());
             y += 46.0;
         }
-        self.seek_rows(g, p, hits, geo, (M + 8.0, w - 16.0), &mut y, (M + 66.0, 9999.0));
-        geo.viewport = R::new(M, M + 58.0, w, (y - M - 58.0).max(0.0));
-        (w, y + 8.0 - M, 0.0)
+        self.seek_rows(g, p, hits, geo, (M + 8.0, w - 16.0), &mut y, (top, bot));
+        if let Some(text) = hint {
+            g.text(text, R::new(M, y, w, 34.0), 12.5, false, Al::C, g.fg2());
+            y += 34.0;
+        }
+        g.clip(None);
+        let end = y + p.scroll;
+        let max = (end - bot).max(0.0);
+        geo.viewport = R::new(M, top, w, (end.min(bot) - top).max(0.0));
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
+        (w, end.min(bot) + 8.0 - M, max)
     }
 
     /// 开始菜单：已固定 + 推荐，或全部应用

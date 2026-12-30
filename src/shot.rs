@@ -172,6 +172,19 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            "statusicons" => {
+                with(|a| {
+                    let old = (a.st.net, a.st.battery, a.cfg.st_percent);
+                    for (name, net, battery) in [("wifi", sys::Net::Wifi, (82, false)), ("wired", sys::Net::Wired, (46, true)), ("offline", sys::Net::Off, (9, false))] {
+                        a.st.net = net;
+                        a.st.battery = Some(battery);
+                        a.cfg.st_percent = true;
+                        a.draw_bar();
+                        a.bar.surf.save(&out.join(format!("{name}-bar.bmp")));
+                    }
+                    (a.st.net, a.st.battery, a.cfg.st_percent) = old;
+                });
+            }
             // Exercise real popup routing without sending any keys to the desktop.
             "panelanchors" => {
                 let mut binding = 0;

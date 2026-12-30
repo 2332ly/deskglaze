@@ -4,6 +4,7 @@ use crate::app::*;
 use crate::gfx::*;
 use crate::launcher::{AppsGeo, NavItem};
 use crate::popup::*;
+mod files;
 
 /// 停下多久才去问，问了多久没回就不再留旧的
 const REST: u32 = 120;
@@ -25,7 +26,15 @@ impl Found {
 struct Got { at: usize, id: String, name: String, icon: u32, n: u32, list: Vec<Found> }
 /// 正在搜什么、第几次问、已经收到的
 #[derive(Debug, Default)]
-pub struct Seek { q: String, n: u32, /** 改了还没去问，或者问了还没到清旧结果的时候 */ busy: bool, asked: bool, got: Vec<Got>, /** 有新内容要画 */ pub fresh: bool }
+pub struct Seek {
+    q: String, n: u32, busy: bool, asked: bool, got: Vec<Got>, pub fresh: bool,
+    engine: u8, worker: Option<files::Worker>, waiting: bool, unavailable: bool,
+}
+
+fn file_engine(view: u8, setting: u8, q: &str) -> u8 {
+    if view == 6 && q.chars().nth(1).is_some() && !q.contains(['"', '*', '?', '<', '>', '|', ':', '\\', '/'])
+        && !q.chars().any(char::is_control) { setting } else { 0 }
+}
 
 impl Seek {
     /// 输入变了没有；变成空的立刻全部丢掉。返回是不是要等一会儿去问
@@ -33,12 +42,40 @@ impl Seek {
         if q == self.q { return false; }
         if q.is_empty() { self.clear(); return false; }
         (self.q, self.busy, self.asked) = (q.into(), true, false);
+        self.got.retain(|g| !g.id.is_empty());
+        self.waiting = self.engine != 0;
+        self.unavailable = false;
         // 正在路上的旧结果不要了
         self.n = self.n.wrapping_add(1);
         true
     }
     /// n 不能倒退，否则迟到的会被当成新的
-    pub fn clear(&mut self) { if !self.q.is_empty() || !self.got.is_empty() { *self = Seek { n: self.n.wrapping_add(1), ..Default::default() }; } }
+    pub fn clear(&mut self) {
+        if !self.q.is_empty() || !self.got.is_empty() {
+            *self = Seek { n: self.n.wrapping_add(1), worker: self.worker.take(), ..Default::default() };
+        }
+    }
+    fn ask_files(&mut self, ui: isize) {
+        if !self.waiting { return; }
+        if self.worker.is_none() { self.worker = files::Worker::new(ui); }
+        if !self.worker.as_ref().is_some_and(|w| w.send.send((self.n, self.engine, self.q.clone())).is_ok()) {
+            self.worker = None;
+            self.receive_files(self.n, None);
+        }
+    }
+    fn receive_files(&mut self, n: u32, response: Option<Vec<Found>>) -> bool {
+        if n != self.n || !self.waiting { return false; }
+        self.waiting = false;
+        self.unavailable = response.is_none();
+        if let Some(list) = response.filter(|v| !v.is_empty()) {
+            self.got.push(Got { at: usize::MAX, id: String::new(), name: t!("apps.files").into(), icon: 0xE8B7, n, list });
+        }
+        true
+    }
+    pub fn files_hint(&self) -> Option<&'static str> {
+        if self.waiting { Some(t!("apps.files.wait")) }
+        else if self.unavailable { Some(t!("apps.files.offline")) } else { None }
+    }
     /// 收到一个插件的结果；过时的不要
     pub fn put(&mut self, n: u32, at: usize, p: &crate::plugin::Plugin, list: Vec<Found>) {
         if n != self.n || !self.asked { return; }
@@ -87,18 +124,33 @@ impl App {
     /// 每次重画面板时看一眼输入变了没有；没有搜索插件就什么也不做
     pub fn seek_watch(&mut self) {
         let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps)) else { return };
-        if !self.plugins.seeks() { return self.plugins.seek.clear(); }
         let q = if p.page.is_some() { "" } else { p.query.trim() };
         let q = q.char_indices().nth(200).map_or(q, |c| &q[..c.0]);
+        let engine = file_engine(self.view(), self.cfg.apps_files, q);
+        if engine == 0 && !self.plugins.seeks() { return self.plugins.seek.clear(); }
+        if self.plugins.seek.engine != engine {
+            self.plugins.seek.clear();
+            self.plugins.seek.engine = engine;
+        }
         if self.plugins.seek.typed(q) { self.timer(T_SEEK, REST); }
     }
     pub fn seek_tick(&mut self) {
         if !self.plugins.seek.busy { return self.untimer(T_SEEK); }
-        if !self.plugins.seek.asked { self.plugins.seek_ask(); self.seek_draw(); return self.timer(T_SEEK, STALE); }
+        if !self.plugins.seek.asked {
+            self.plugins.seek_ask();
+            self.plugins.seek.ask_files(self.ctl.0 as isize);
+            self.seek_draw();
+            return self.timer(T_SEEK, STALE);
+        }
         self.untimer(T_SEEK);
         // 一直没回的不留了；还在等的「没找到」也该显示出来
         self.plugins.seek.old();
         self.seek_draw();
+    }
+    pub fn files_ready(&mut self) {
+        let s = &mut self.plugins.seek;
+        let Some((n, result)) = s.worker.as_ref().and_then(|w| w.results.try_iter().last()) else { return };
+        if s.receive_files(n, result) { self.seek_draw(); }
     }
     pub fn seek_draw(&mut self) { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); }); }
     pub fn seek_close(&mut self) { self.plugins.seek.clear(); self.untimer(T_SEEK); }
@@ -145,6 +197,25 @@ impl App {
 mod tests {
     use super::*;
     use crate::plugin::Plugin;
+    #[test]
+    fn files_are_scoped_to_spotlight_and_latest_query() {
+        assert_eq!(file_engine(6, 1, "文档"), 1);
+        for q in ["", "a", "https://site", "*", "a\nb", r"C:\"] { assert_eq!(file_engine(6, 1, q), 0); }
+        assert_eq!(file_engine(2, 1, "mail"), 0);
+        assert_eq!(file_engine(6, 0, "mail"), 0);
+        let mut s = Seek { engine: 1, ..Default::default() };
+        s.typed("abc");
+        let n = s.n;
+        s.typed("abcd");
+        assert!(!s.receive_files(n, None));
+        assert!(s.receive_files(s.n, Some(vec![Found::default()])));
+        assert_eq!(s.got.len(), 1);
+        s.typed("abcde");
+        assert!(s.got.is_empty());
+        let n = s.n;
+        s.clear();
+        assert!(!s.receive_files(n, Some(vec![Found::default()])));
+    }
     #[test]
     fn prefix() {
         assert_eq!((wants("", "wx"), wants("tr", "TR  你好 吗"), wants("tr", "tr"), wants("tr", "tr "), wants("tr", "trx a")), (Some("wx"), Some("你好 吗"), None, None, None));

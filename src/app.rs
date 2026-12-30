@@ -3120,6 +3120,7 @@ impl App {
                 if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
             }
+            NOTE_FILE_SEARCH => self.files_ready(),
             NOTE_MIXER => self.on_pop(|a| if a.pop.as_ref().is_some_and(|p| p.mixer.is_some() && p.drag.is_none()) { a.pop_soon(); }),
             NOTE_AUDIODEV => {
                 self.on_pop(|a| {
