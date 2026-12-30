@@ -1,0 +1,178 @@
+# DeskGlaze user guide
+
+[Back to the project](../README.en.md) · [简体中文](guide.md)
+
+[Appearance](#preview) · [Windows](#window-and-bar-interactions) · [Settings](#settings) · [Plugins](#plugins) · [Privacy settings](#privacy-settings) · [Updates and backups](#updates-and-backups) · [Build from source](#build-from-source)
+
+## Getting started
+
+After [installing DeskGlaze](../README.en.md#getting-started), use the arrow keys to move through Quick start. You can turn off login startup and Admin Helper before confirming. Press `Esc` to discard pending choices. Language changes and edits in the full settings window take effect immediately.
+
+Right-click an empty part of the Dock or top bar to open **DeskGlaze settings**. Go to **About** to reopen Quick start or see what’s new. A curved arrow beside a changed option restores its default.
+
+| Task | How |
+| --- | --- |
+| Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
+| Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
+| Launch at login | Enable **Start when I sign in** under **System → General** |
+| Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations → Genie effect**. Approve the Windows prompt to install the helper. |
+| Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
+| **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
+
+> The Windows taskbar layout, the window switcher and WebDAV backups need [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) or later.
+
+## Preview
+
+Under **Settings → Appearance**, **hover to preview and click to apply**. Each card uses your wallpaper and Dock icons. Both demos use light mode and the WhiteSur icon pack from the plugin store.
+
+### Layout
+
+Choose **macOS** for a centered Dock, **Ubuntu** for a Dock on the left or **Windows taskbar** to keep the original taskbar. Your apps stay pinned when you switch layouts.
+
+![Previewing macOS, Windows 11, Ubuntu, Floating islands and Windows taskbar layouts in light mode](../assets/layout-en.gif)
+
+### Themes
+
+Choose from 23 themes, including Liquid glass, Solid and Floating island. To change the palette, go to **Colors & font**.
+
+![Previewing Liquid glass, Pills, Tinted, Floating island and Sakura themes in light mode](../assets/style-en.gif)
+
+Scroll down to **My setups** under **Appearance → Themes** to save up to three combinations of layout, theme, pinned apps and enabled plugins. Save your current setup before experimenting so you can switch back.
+
+## Window and bar interactions
+
+- **Drag a file to a window.** Hover over an app with multiple windows on the Dock or bar. Pause over the desired preview for about 0.3 seconds, then drop the file inside the activated app. Disabling previews restores cycling.
+- **Move a window.** Drag a preview card across displays. Release to place the window at the outline, or press `Esc` to cancel. Resizable windows snap to halves on the left and right edges and quarters at the corners.
+- **Search apps.** Exact matches come first. Repeating a short query favors the app you picked last time. Alphanumeric words of four or more characters tolerate one insertion, deletion, replacement or adjacent swap.
+- **Switch windows.** With the experimental switcher enabled, hold `Alt` after opening the cards. Press `1` through `9` to pick directly, or type letters to filter titles, app names and Pinyin. Backspace edits the filter. Release `Alt` to switch or press `Esc` to cancel.
+- **Customize the bar.** Choose Floating islands in Layout or enable independent modules in Appearance. When space runs out, plugins can switch to compact text, then icons, then the overflow menu. Right-click to give a plugin priority. Select a style in the system animation settings for a live preview. Natural adds a slight bounce, Lively gives the island a longer, springier transition, and Subtle fades panels in and out quickly.
+- **Preview screenshots.** Enable the option in your island provider's settings. Finish a WeChat `Alt+A` or Windows `PrtSc` capture and copy it to the clipboard for a five-second preview. Copying a regular PNG or bitmap also works. Saving a file alone does not trigger a preview. Clicking or dragging saves a PNG under Pictures/DeskGlaze and adds it to the shelf. Untouched images stay in memory only.
+
+## Settings
+
+| Where | What you can do |
+| --- | --- |
+| Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
+| Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
+| Pinned Dock app → Launch settings | Right-click a pinned desktop app to set arguments and a working directory. Extra arguments follow the shortcut’s own arguments. Changes apply on the next launch. Clicking an existing window still switches to it. Arguments are stored as plain text, so leave out passwords and tokens |
+| App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
+| Control center → Volume mixer | Expand to see the app count for the current output device, with active apps first. The list fits one to four rows. Scroll inside it to reach the rest. Mute apps individually or move a slider above zero to unmute. Sound and Volume mixer fold independently |
+| App panel → Starred | Right-click apps to star them and drag to reorder. The first two rows sit above your groups. Choose Starred as the default tab and bind Win to open Grid, List, Full screen or Compact list to return to it every time |
+| Appearance → Colors & font → macOS names for Chinese | Use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
+| Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
+| Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
+| Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
+| System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
+| App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
+| App panel → File search in Spotlight | Off by default. Type two or more characters to look up local files and folders by name. Auto tries a running Everything instance first, then Windows Search. Select a result with the arrow keys and press Enter to open it |
+| Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |
+| Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
+| Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
+| System → Animations | Adjust animation speed, toggle the Genie effect for minimizing and restoring windows, or make windows wobble as you drag them |
+| System → Displays | With multiple monitors connected, toggle the Dock and top bar per display and choose where the tray, island and alerts appear |
+
+**Using the Dock alone**? Turn off **Show top bar** under **Top bar**, then enable **Tray and plugins when there is no top bar** under **Dock → What to show**. You can also limit the Dock to windows on the current virtual desktop there.
+
+**Control center** lets you manage Wi-Fi, Bluetooth, brightness, volume and audio output. Open Resource monitor to sort apps by CPU or memory usage and end a task after confirmation.
+
+**Notification center** groups alerts by app. Reading Windows notifications requires permission in Windows privacy settings. When DeskGlaze shows its own banners, it temporarily disables the corresponding Windows banners and restores them when you turn the option off or quit.
+
+**Chat previews**
+
+- In QQ's message settings, choose Windows notifications and enable message details. Allow Windows to receive QQ notifications.
+- Turn on Feishu (Lark) and DingTalk previews under **Notifications → Chat apps**. Both are off by default. Enable desktop banners and message details in each app. DeskGlaze uses Windows accessibility APIs to read visible message labels, leaves the original pop-up in place and keeps the latest preview per app in the notification center. You can also show previews on the island.
+- If the app skips a banner, hides details or provides no accessible text, the full message is unavailable. Enable icon flash alerts to get a generic reminder when the app flashes.
+
+<details>
+<summary>Hotkeys, hot corners and config.ini examples</summary>
+
+Under **Settings → Hotkeys**, assign a tap of `Win` to open the app panel. Combinations like `Win+D` still work. You can also double-tap `Ctrl`, `Alt` or `Shift` to open a particular panel style, or assign actions like Control center and Task View to screen corners.
+
+Choose **System → General → Edit config file**, add these lines, save and click **Reload**.
+
+```ini
+hotkey=ctrl+alt+t|wt.exe
+hotkey=ctrl+alt+f|:apps:6
+hotkey=ctrl+alt+m|:monitor
+```
+
+These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps:6` uses Spotlight for that invocation only. Other targets include `:settings`, `:control`, `:calendar`, `:notes` and `:plugin:<plugin-id>`.
+
+</details>
+
+## Plugins
+
+Search by name, description or author in **Settings → Plugin center**. Choose **Source** to change the download source. Check the author and permissions first. Plugins that run scripts have the same permissions as your user account.
+
+**After installation, turn on the plugin under Installed.** Select the gear to change its settings. You can also disable plugins or check for updates here.
+
+Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
+
+- **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
+- To keep the Windows taskbar dark while switching apps between light and dark mode, set **Dark mode button** to **Apps only** in the island plugin settings. The default is **System and apps**. You can also choose **System only**.
+- **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.
+- **Widget appearance** — In Desktop widgets 1.1.0, right-click a widget and choose **Manage widgets** to change its material, background opacity and blur, or choose Paper or No background. Desktop liquid glass uses background blur and highlights so windows moving in front stay out of the reflection.
+- **Desktop interactions.** Look for Youtuan, capybaras and Falling Seasons in the **Fun** category. Click a plugin’s top bar icon to open its panel.
+- **AI assistants.** Follow the [setup guide](assistant-status.md) to see local task progress, pending approvals and reported quotas.
+
+### Plugin development
+
+<details>
+<summary>Build a top bar plugin that shows CPU and memory usage</summary>
+
+Create `%APPDATA%\DeskGlaze\plugins\my-stats\plugin.ini` and save the following as UTF-8. Under **Settings → Plugin center → Installed**, click **Reload** and enable the plugin.
+
+```ini
+name=System monitor
+icon=E9D9
+text=CPU {cpu}%  RAM {mem}%
+every=2
+menu=Task Manager | open=taskmgr.exe
+```
+
+Explore the [desktop clock](../examples/plugins/desk-clock), [app search](../examples/plugins/js-search), [Dock icon interaction](../examples/plugins/dock-paw), [theme](../examples/plugins/theme-paper) and [icon pack](../examples/plugins/icon-pack) examples.
+
+</details>
+
+Bar plugins can declare a short label and priority with `desk.bar({text:'Building 42%', compactText:'42%', icon:'E916', priority:75})`. Lower priorities collapse first. The range is 0 to 100 with a default of 50.
+
+Share your work in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
+
+[API 11 guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md#api-11) · [TypeScript definitions](../sdk/deskglaze.d.ts)
+
+**[Plugin developer handbook](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)** · [简体中文](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)
+
+Build your first plugin, publish island activities and explore native APIs, desktop layers, tray integration, testing and publishing.
+
+## Privacy settings
+
+Press `Ctrl+F` in Settings to find these controls. This table covers DeskGlaze itself. Third-party plugins may handle data differently.
+
+| Feature | Data and controls |
+| --- | --- |
+| App search | `%APPDATA%\DeskGlaze\usage.txt` stores launch targets, counts and timestamps. Search ranking keeps up to 400 hashed pairs of short queries and app choices with usage statistics. It does not save the original search text. It also reads Windows launch statistics locally. |
+| File search | **App panel → File search in Spotlight** is off by default. When enabled, it searches local Everything or Windows Search indexes by filename. |
+| Admin Helper | The helper controls elevated windows such as Task Manager. Windows asks for approval before installation. To remove it, turn off **Allow control of administrator windows** under **System → General**, then select **Remove administrator helper**. |
+| Window previews | On by default. On normal exit, DeskGlaze may save unencrypted thumbnails in `%TEMP%\deskglaze-shots.bin`. It deletes the file after reading it at the next launch. Turning off **Dock → Behavior → Show window previews on hover** clears the cache. |
+| Notifications and clipboard | Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only. Feishu and DingTalk pop-up previews are off by default. The optional **Send screenshots to the island** feature previews clipboard images and saves them only when you click or drag them out. |
+| Network access | **System → Updates → Check for updates automatically** is on by default. The plugin store fetches its catalog online. Weather sends a city name or coordinates to Open-Meteo. Online lyric searches may send a track title, artist or track ID. Calendar sync periodically contacts the services you configure. |
+
+## Updates and backups
+
+- **Updates** — Manage update checks for DeskGlaze and enabled plugins under **Settings → System → Updates**. DeskGlaze verifies [signed update manifests and plugin catalogs](distribution.md) and waits for confirmation before installing. To update manually, quit and extract the new archive over the program folder.
+- **Backups** — Export or import settings under **System → General**. Backups include plugins, plugin data and custom icons. Keep them private as they may contain plugin API keys. Importing replaces your current settings.
+- **Moving to another PC** — Upload a backup to your WebDAV server or NAS, then restore it on the other computer. Uploads are manual and only the most recent backup is kept. Windows encrypts the WebDAV password locally. The backup excludes that password.
+- **Reporting a problem.** In **System → Report a problem**, select **View all** to check system details and logs. Clear **Include the log** to omit logs. **Submit on GitHub** opens GitHub with the report fields prefilled. The [issue](https://github.com/perfree/deskglaze/issues) becomes public when you submit it.
+
+## Build from source
+
+DeskGlaze uses Rust and Win32. On Windows, install the [Rust](https://rustup.rs/) MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK.
+
+```powershell
+git clone https://github.com/perfree/deskglaze.git
+cd deskglaze
+cargo test --locked
+cargo build --release --locked
+```
+
+Keep `target\release\deskglaze.exe` and [`dist\恢复系统任务栏.cmd`](../dist/恢复系统任务栏.cmd) in the same folder. Translations are in [lang](../lang). Override individual entries locally in files of the same name under `%APPDATA%\DeskGlaze\lang\`.
