@@ -2246,6 +2246,7 @@ impl App {
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
         r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
+        r.switch(t!("set.recording"), t!("set.recording.sub"), self.cfg.recording_mode, Act::Toggle("recording_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         if self.cfg.genie {
             if let Some(prompt) = crate::admin::prompt(self.cfg.admin) { r.genie_admin(prompt); }
@@ -2897,7 +2898,7 @@ impl App {
             (t!("set.plugin.jobs"),format!("{} / {}",u.tasks,u.queued)),
             (t!("set.plugin.layers"),layers.to_string()),
         ];
-        r.head_badge(t!("set.plugin.usage"),if x.ext.isolated{t!("set.plugin.isolated")}else{""});
+        r.head_badge(t!("set.plugin.usage"),if !x.js.is_empty(){t!("set.plugin.isolated")}else{""});
         let w=(r.e()-r.x())/3.;
         for row in cells.chunks_exact(3){
             r.row();

@@ -1,4 +1,4 @@
-//! JS 插件的宿主进程（deskglaze.exe --plugin-host）：默认共享子进程，isolate=1 可按实例单独启动，脚本出问题不影响主程序。
+//! JS 插件的宿主进程（deskglaze.exe --plugin-host）：每个启用的脚本实例独占子进程，脚本出问题不影响主程序。
 //! 每个插件一个独立的 QuickJS 运行时，内存、栈、每次回调的时间都有上限；脚本只能碰到这里给它的接口。
 //! 与主程序一行一个 JSON：标准输入收 load / unload / event，标准输出发 ready / out / notify / open / log / error。
 //! 联网和运行命令在临时线程里做，结果送回同一个循环，脚本始终是单线程的。
@@ -45,7 +45,7 @@ const MEMORY: usize = 32 << 20;
 const STACK: usize = 256 << 10;
 /// 一次回调连同它引出的 Promise 最多跑这么久
 const TURN: Duration = Duration::from_secs(2);
-/// 连着超时几次就停掉：同一个进程里的其他插件要跟着等
+/// 连着超时几次就停掉，避免持续占用 CPU
 const STRIKES: u8 = 3;
 /// 一次发给主程序的单项内容、存的数据、联网发送和收到的内容各自的上限
 const PUT: usize = 256 << 10;
@@ -548,8 +548,7 @@ unsafe impl Allocator for Capped {
 // ---------- 一个插件 ----------
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
-#[derive(Clone, Debug, PartialEq)]
-struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool, /** 在哪块屏，空的是主位 */ screen: String }
+use crate::live::PeerLayer;
 type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
 type DirtyPeers = Rc<RefCell<Vec<String>>>;
 
@@ -580,6 +579,9 @@ struct Shared {
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
     says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
     peer_layers: PeerMap, peers_dirty: DirtyPeers, want_peers: bool,
+    bridge: bool, peer_depth: u8, sent: usize,
+    motion: Option<(f32, f32)>,
+    renderer: Option<crate::layer::Renderer>,
     /// 等着写盘的数据和最晚什么时候写；磁盘上现在那份的摘要
     store: Option<String>, save_at: Option<Instant>, saved: Option<u64>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
@@ -791,6 +793,7 @@ impl Plug {
     /// 一轮结束：存数据，变了的内容合成一条发出去
     fn flush(&self, out: &mut Vec<String>) {
         let mut s = self.s.borrow_mut();
+        s.sent = 0;
         if s.save_at.is_some_and(|t| t <= Instant::now()) { s.save(false); }
         let mut o = String::new();
         for (k, v) in std::mem::take(&mut s.now) {
@@ -882,7 +885,18 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
         let short = cut(&name, 40);
         // 主程序收不到的，也不告诉别的插件
-        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&short))) { return Ok(()); }
+        let motion = q.motion;
+        if let Some(renderer) = &mut q.renderer {
+            // 和旧协议用同样的长度、路径、坐标与指令校验。draw 永远不进主进程的管道。
+            let msg = format!("{{\"t\":\"layer\",\"name\":{},\"v\":{v}}}", quote(&short));
+            if let Some(crate::live::Msg { what: crate::live::What::Layer(mut patch), .. }) = crate::live::parse(&msg) {
+                patch.motion = motion;
+                renderer.submit(patch);
+            }
+            return Ok(());
+        }
+        let source = q.motion.map(|(x, y)| format!(",\"mx\":{x},\"my\":{y}")).unwrap_or_default();
+        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}{source}", quote(&short))) || q.bridge { return Ok(()); }
         let mut moved = false;
         {
             let mut map = q.peer_layers.borrow_mut();
@@ -910,7 +924,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                     if let Some(on) = on { item.screen = on; }
                     moved = *item != prev;
                 } else if list.len() < 16 {
-                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true), screen: on.unwrap_or_default() });
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true), deep: false, screen: on.unwrap_or_default() });
                     moved = true;
                 }
             }
@@ -947,7 +961,15 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PEER_PUT { return Err(oops(&c, &tr("消息内容超过 16 KB", "Message is larger than 16 KB"))); }
         let target = cut(to.trim(), 40);
-        if !target.is_empty() && q.peers.len() < PEERS { q.peers.push((target, v)); }
+        if target.is_empty() { return Ok(()); }
+        if q.bridge {
+            // 和同进程的分发一样，允许一次回复，避免两个监听器无限互发。
+            if q.sent < PEERS && q.peer_depth < 2 {
+                let reply = q.peer_depth;
+                q.sent += 1;
+                q.say("peer", &format!(",\"to\":{},\"body\":{},\"reply\":{reply}", quote(&target), quote(&v)));
+            }
+        } else if q.peers.len() < PEERS { q.peers.push((target, v)); }
         Ok(())
     })?)?;
     let q = s.clone();
@@ -1183,7 +1205,7 @@ const PRELUDE: &str = include_str!("plugin/runtime.js");
 
 // ---------- 循环 ----------
 
-enum Msg { /** 主程序来了一行，内容在 Host::feed 里 */ Line, Platform(String,u32,platform::Update), Done(String, u32, u32, Answer), End }
+enum Msg { Render(u32, crate::layer::Output), /** 主程序来了一行，内容在 Host::feed 里 */ Line, Platform(String,u32,platform::Update), Done(String, u32, u32, Answer), End }
 // 输入和后台任务可能比 Host 活得久，最后一个发送端退出后才能关掉唤醒事件。
 struct Wake(isize);
 impl Drop for Wake {
@@ -1227,25 +1249,50 @@ impl Host {
         }
     }
     fn line(&mut self, l: &str) {
+        if l.starts_with(r#"{"t":"paint","#) {
+            #[derive(serde::Deserialize)]
+            struct Paint { id: String, data: crate::raster::Request }
+            if let Ok(req) = serde_json::from_str::<Paint>(l) {
+                if let Some(p) = self.at(&req.id) {
+                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.paint(req.data); }
+                }
+            }
+            return;
+        }
         // (类型, 标识, 事件名, 事件内容或数据目录, 载入时的字段)
         let got = self.sort.with(|c| {
             let r = (|| -> rquickjs::Result<_> {
                 let o: Object = c.json_parse(l)?.get()?;
                 let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
                 let v: Value = o.get("data")?;
+                let motion = v.as_object().and_then(|obj| {
+                    if obj.get::<_, String>("type").ok()? != "move" { return None; }
+                    Some((obj.get::<_, f64>("x").ok()? as f32, obj.get::<_, f64>("y").ok()? as f32))
+                });
                 let data = if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
-                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default()))
+                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default(), o.get::<_, Option<bool>>("bridge")?.unwrap_or_default(), motion))
             })();
             if r.is_err() { c.catch(); }
             r
         });
-        let Ok((t, id, name, data, dir, file, perms, rev,level,quiet)) = got else { return };
+        let Ok((t, id, name, data, dir, file, perms, rev,level,quiet,bridge,motion)) = got else { return };
         match t.as_str() {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
                 let platform=(level>=11).then(||Box::new(platform::State::new(&id,self.gen,self.tx.clone(),quiet)));
-                let s = Shared { platform,id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
+                let layout = bridge.then(|| serde_json::from_str::<serde_json::Value>(l).ok()).flatten()
+                    .and_then(|mut v| serde_json::from_value::<crate::layer::Layout>(v["layout"].take()).ok());
+                let mut renderer = layout.and_then(|layout| {
+                    let (tx,gen) = (self.tx.clone(), self.gen);
+                    crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
+                        level >= 11 && perms.iter().any(|p| p == "files"), layout,
+                        move |out| { let _ = tx.send(Msg::Render(gen, out)); })
+                });
+                if let Some(r) = renderer.as_mut() {
+                    for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
+                }
+                let s = Shared { renderer,platform,bridge,id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
@@ -1253,13 +1300,57 @@ impl Host {
             }
             "unload" => self.unload(&id),
             "reset" => if let Some(p) = self.at(&id) { p.s.borrow_mut().rev = rev; },
-            "event" => if let Some(p) = self.at(&id) { p.event(&name, &data) },
+            "event" if name == "@layers" => {
+                let Ok(list) = serde_json::from_str::<Vec<PeerLayer>>(&data) else { return };
+                for p in &self.list {
+                    if let Some(r) = p.s.borrow().renderer.as_ref() { r.peer(&id, &list); }
+                }
+                let mut map = self.peer_layers.borrow_mut();
+                if list.is_empty() { map.remove(&id); } else { map.insert(id.clone(), list); }
+                let mut dirty = self.peers_dirty.borrow_mut();
+                if !dirty.contains(&id) { dirty.push(id); }
+            }
+            "event" if name.starts_with('@') && name != "@reply" => {
+                if let Some(p) = self.at(&id) {
+                    if let Some(r) = p.s.borrow_mut().renderer.as_mut() { r.command(&name, &data); }
+                }
+            }
+            "event" => if let Some(p) = self.at(&id) {
+                {
+                    let mut s = p.s.borrow_mut();
+                    if name == "layer" { s.motion = motion; }
+                    s.peer_depth = match name.as_str() { "peer" => 1, "@reply" => 2, _ => 0 };
+                }
+                p.event(if name == "@reply" { "peer" } else { &name }, &data);
+                let mut s = p.s.borrow_mut();
+                s.motion = None;
+                s.peer_depth = 0;
+            },
             _ => {}
         }
     }
     fn take(&mut self, m: Msg) -> bool {
         match m {
             Msg::Line => if let Some(l) = self.feed.next() { self.line(&l) },
+            Msg::Render(gen, output) => if let Some(p) = self.list.iter_mut().find(|p| p.gen == gen) {
+                match output {
+                    crate::layer::Output::Input(data) => {
+                        let point = serde_json::from_str::<serde_json::Value>(&data).ok().and_then(|v| {
+                            if v["type"] != "move" { return None; }
+                            Some((v["x"].as_f64()? as f32, v["y"].as_f64()? as f32))
+                        });
+                        p.s.borrow_mut().motion = point;
+                        p.event("layer", &data);
+                        p.s.borrow_mut().motion = None;
+                    }
+                    crate::layer::Output::Notice(n) => {
+                        let id = quote(&p.s.borrow().id);
+                        if let Ok(body) = serde_json::to_string(&n) {
+                            self.out.push(format!("{{\"t\":\"desktop\",\"id\":{id},\"data\":{body}}}"));
+                        }
+                    }
+                }
+            },
             // 重新载入过的不要旧结果
             Msg::Platform(id,gen,u)=>if let Some(p)=self.at(&id).filter(|p|p.gen==gen){platform::update(p,u)},
             Msg::Done(id, gen, call, r) => if let Some(p) = self.at(&id).filter(|p| p.gen == gen) { p.answer(call, r) },
@@ -1361,6 +1452,18 @@ impl Host {
 
 /// 子进程入口；主程序退出或关闭管道后自行结束
 pub fn main() {
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    // windows-rs 会跨线程缓存 DataWriter 等 WinRT 工厂。音效线程空闲时会退出，
+    // 让宿主一直持有 MTA，防止最后一个工作线程退出后，下次播放访问已失效的工厂。
+    if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+        crate::config::log(&format!("插件宿主初始化 WinRT 失败: {e}"));
+        return;
+    }
+    run_host();
+    unsafe { RoUninitialize(); }
+}
+
+fn run_host() {
     let _ = host_pid();
     crate::lang::set(crate::config::Config::pick_lang());
     let Some((mut h, rx)) = Host::new() else { return };

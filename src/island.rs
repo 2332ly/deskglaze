@@ -879,7 +879,8 @@ impl App {
                 let was_open = i.requested.is_some_and(|(_, open)| open);
                 i.resizing_page = was_open && i.open && i.cur.1 > line_box.1;
                 // No stale hit targets while waiting. Never delay native drop feedback.
-                i.pending_layout = (!calm && was_open && i.open && i.flash.is_none() && page != A::Drop
+                // 首次展开也保留紧凑画面，给插件与切页相同的 40ms 回传布局。绝不阻塞消息循环。
+                i.pending_layout = (!calm && i.open && i.flash.is_none() && page != A::Drop
                     && (i.pending_layout.is_some() || self.plugins.island_frame().is_some())
                     && !matches!(page, A::Plug(_))).then(Instant::now);
                 i.outgoing = if !calm && i.flash.is_none() && i.requested == Some((page, !i.open)) {
@@ -1515,6 +1516,7 @@ impl App {
         let vol = self.accent_fg();
         let header_limit = self.isle_opt("header").min(96) as f32;
         let provider=self.plugins.isle();
+        let _owner = crate::raster::owner(provider.map_or("", |p| p.id.as_str()));
         let current = self.plugins.island_frame().map(AsRef::as_ref);
         let (line, quiet) = (self.isle_line(), self.isle_quiet());
         let act = self.stage().0;
@@ -1759,7 +1761,7 @@ impl App {
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
         let words = big && i.open && matches!(act, A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
-        let cache = big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
+        let cache = !crate::raster::active() && big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
         i.surf.draw(g, |g| {
@@ -1894,6 +1896,7 @@ impl App {
                         };
                         // 动作执行中：顶边一条细线，和面板一样
                         if p.waiting() { g.fill(R::new(r.x + r.w / 2.0 - 18.0, y0 - 4.0, 36.0, 2.5), 1.2, vol); }
+                        let _page = crate::raster::owner(&p.id);
                         for (e, q) in &els {
                             let q = R::new(x + q.x, y0 + top_off + q.y, q.w, q.h);
                             if e.tag == Tag::Canvas {
@@ -1958,6 +1961,8 @@ impl App {
                                 hits.push((q, Do::UpdateProvider));
                             } else if owner.js.is_empty() || !owner.err.is_empty() {
                                 g.text(&owner.name, region, 14., true, Al::C, dim);
+                            } else if frame.is_none() {
+                                g.text(t!("panel.loading"), region, 14., false, Al::C, dim);
                             }
                         }
                     }
@@ -1996,6 +2001,7 @@ impl App {
                             let cr = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - THIN * ck) / 2.0, dw, THIN * ck);
                             g.ink.set(if soft && !lit { 2 } else { 1 });
                             // 伸缩途中图片按最终大小取，不必每帧重新读一份
+                            let _compact = crate::raster::owner(&p.id);
                             crate::canvas::draw(g, cr, ck, s / ck, p.isle_draw(), |f, sz| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|path| icons.pic(&path.to_string_lossy(), sz)));
                             g.ink.set(0);
                             continue;

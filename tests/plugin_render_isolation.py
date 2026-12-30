@@ -1,0 +1,109 @@
+"""Run on Windows with the release executable. Both fixtures stay off screen."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def layout():
+    # The Rust Opts macro supplies the defaults in the native layout protocol.
+    source = (Path(__file__).resolve().parents[1] / "src/config.rs").read_text(encoding="utf-8")
+    opts = source.split("opts! {", 1)[1].split("\n}", 1)[0]
+    values = {key: json.loads(value.replace("FROST", "0"))
+              for key, value in re.findall(r"(\w+)\s*=\s*([\w.-]+),", opts)}
+    values.update(accent=0x0a84ff, no_bar=False, no_dock=False, under=0, desk_ink=False, accent_auto=False)
+    screen = dict(tag="test", rect=[-24000, -24000, -22720, -23280], full=False, mon=0, hz=60, scale=1)
+    return dict(screens=[screen], opts=values, dark=False, tall=0, tones=None)
+
+
+def send(proc, **msg):
+    proc.stdin.write(json.dumps({**msg, "id": "fixture"}, separators=(",", ":")).encode() + b"\n")
+    proc.stdin.flush()
+
+
+def read(proc, count=None):
+    result = queue.Queue()
+
+    def receive():
+        result.put(proc.stdout.readline() if count is None else proc.stdout.read(count))
+
+    threading.Thread(target=receive, daemon=True).start()
+    data = result.get(timeout=10)
+    assert data, f"unexpected EOF ({proc.poll()})"
+    return data
+
+
+def open_layer(proc, folder):
+    assert json.loads(read(proc))["t"] == "ready"
+    send(proc, t="load", file="main.js", dir=str(folder), data=str(folder), level=11, api=11,
+         lang="en", perms=["layer"], rev=1, bridge=True, layout=layout(), sets={})
+    msg = json.loads(read(proc))
+    assert msg["t"] == "desktop", str(msg)[:200]
+    layer = msg["data"]["Windows"][0]
+    assert layer["shown"] and layer["x"] < -20000, layer
+    hwnd = ctypes.c_void_p(layer["hwnd"])
+    pid = ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    assert pid.value == proc.pid
+    return hwnd
+
+
+def responds(hwnd):
+    return bool(ctypes.windll.user32.SendMessageTimeoutW(hwnd, 0, 0, 0, 2, 200, None))
+
+
+def paint(proc, ticket):
+    send(proc, t="paint", data=dict(ticket=ticket, size=[512, 512], scale=1, zoom=1, ink=0,
+                                    ops=[{"Rect": [[0, 0, 512, 512, 0], {"Rgb": 0xff0000}]}]))
+    header = read(proc).decode().split()
+    assert header == ["DGPIX", str(ticket), "512", "512"], header
+
+
+def check_pixels(proc):
+    pixels = read(proc, 512 * 512 * 4)
+    assert len(pixels) == 512 * 512 * 4 and pixels[8192:8196] == bytes([0, 0, 255, 255])
+
+
+def test(exe):
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "main.js").write_text(
+            "desk.layer('test',{w:64,h:64,hit:false,draw:['rect 0 0 64 64 0 #ff0000']});",
+            encoding="utf-8")
+
+        def start():
+            return subprocess.Popen([str(exe.resolve()), "--plugin-host"], cwd=root,
+                                    env=dict(os.environ, APPDATA=folder),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+
+        with start() as a, start() as b:
+            try:
+                first = open_layer(a, root)
+                second = open_layer(b, root)
+                assert responds(first) and responds(second)
+                # Pause consumption of A's 1 MiB frame so its rendering thread blocks in WriteFile.
+                paint(a, 1)
+                assert not responds(first)
+                for ticket in range(2, 6):
+                    paint(b, ticket)
+                    check_pixels(b)
+                    assert responds(second)
+                assert not responds(first)
+                check_pixels(a)
+                assert responds(first)
+                print("A blocked and recovered. B drew four valid frames without blocking.", a.pid, b.pid)
+            finally:
+                for proc in (a, b):
+                    if proc.poll() is None:
+                        proc.kill()
+
+
+if __name__ == "__main__":
+    test(Path(sys.argv[1]))

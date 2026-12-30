@@ -6,11 +6,11 @@ use crate::gfx::*;
 pub const MAX: usize = 500;
 const POINTS: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Ink { Rgb(u32), Rgba(u32), Fg, Fg2, Accent, Track }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Side { L, C, R }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Rect([f32; 5], Ink), Line([f32; 5], Ink), Circle([f32; 3], Ink), /** x y 半径 粗细 比例 */ Ring([f32; 5], Ink),
     Text([f32; 5], Side, Ink, String, bool), Poly(f32, Ink, Vec<(f32, f32)>), Icon([f32; 3], u32, Ink),
@@ -80,8 +80,9 @@ pub fn pics(v: &[Op], k: f32, scale: f32) -> impl Iterator<Item = (&str, i32)> {
     v.iter().filter_map(move |o| match o { Op::Img(a, f) if a[2] > 0.0 && a[3] > 0.0 => Some((f.as_str(), photo(a, k * scale))), Op::Sprite(a, f, _) => Some((f.as_str(), sheet(a, k * scale))), _ => None })
 }
 /// 画在 r 里，k 是逻辑坐标到界面坐标的倍数
+#[track_caller]
 pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], mut pic: impl FnMut(&str, i32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
-    if g.dry.get() { return; }
+    if g.dry.get() || crate::raster::composite(g,r,k,scale,v) { return; }
     let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Rgba(x) => rgba(x >> 8, (x & 255) as f32 / 255.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
     let (x, y) = (|v: f32| r.x + v * k, |v: f32| r.y + v * k);
     // 字号取整到半档，动画里不会攒下一堆字体

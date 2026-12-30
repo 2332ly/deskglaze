@@ -867,10 +867,11 @@ const EYE_TICK: u32 = WM_APP + 5;
 const WM_SHIELD_SHOW: u32 = WM_APP + 6;
 const WM_SHIELD_HIDE: u32 = WM_APP + 7;
 const EYE_HOVER: u32 = WM_APP + 8;
+const EYE_PRESS: u32 = WM_APP + 9;
 /// 上次把鼠标位置告诉眼线程的时间
 static MOVED: AtomicU32 = AtomicU32::new(0);
 /// 兜底监听标题栏右上角左键按下：部分自绘标题栏框架（如 GPUI）会吞掉 WM_NCLBUTTONDOWN 而不调 SetCapture，
-/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调内不做锁、SendMessage 或耗时操作，只异步投递 NOTE_PRESS。
+/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调内不做锁、SendMessage 或耗时操作，只把坐标发给眼线程。
 unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lp.0 != 0 && DESKTOP_CLICKS.load(Ordering::Relaxed)
         && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
@@ -886,18 +887,10 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if t != 0 { let _ = PostThreadMessageW(t, EYE_HOVER, WPARAM(m.pt.x as u32 as usize), LPARAM(m.pt.y as isize)); }
         }
     }
-    if code >= 0 && wp.0 == WM_LBUTTONDOWN as usize && ARMED.load(Ordering::Relaxed) && lp.0 != 0 {
+    if code >= 0 && wp.0 == WM_LBUTTONDOWN as usize && ARMED.load(Ordering::Relaxed) && lp.0 != 0 && enabled(MINIMIZE | CLOSE) {
         let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-        let hit = WindowFromPoint(pt);
-        if !hit.0.is_null() {
-            let root = GetAncestor(hit, GA_ROOT);
-            if !root.0.is_null() && crate::taskbar::pid_of(root) != std::process::id() && !menuish(root) && on_buttons_at(root, pt) {
-                let ui = EYE.load(Ordering::Relaxed);
-                if ui != 0 {
-                    let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PRESS), LPARAM(root.0 as isize));
-                }
-            }
-        }
+        let t = EYE_TID.load(Ordering::Relaxed);
+        if t != 0 { let _ = PostThreadMessageW(t, EYE_PRESS, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize)); }
     }
     CallNextHookEx(None, code, wp, lp)
 }
@@ -914,13 +907,14 @@ pub fn desktop_clicks(on: bool) {
 /// 鼠标停到标题栏按钮上时提前取画面。Windows 10 上取画面要让窗口自己重画一遍，只是路过就不打扰它
 static HOVER: AtomicBool = AtomicBool::new(false);
 /// 鼠标现在停在哪：停在别人窗口的最小化 / 关闭按钮一带就叫动画线程预热
-unsafe fn hover(p: POINT) {
+unsafe fn title_pointer(p: POINT, down: bool) {
     thread_local! { static LAST: Cell<(isize, u32)> = const { Cell::new((0, 0)) }; }
     if !ARMED.load(Ordering::Relaxed) { return; }
     let hit = WindowFromPoint(p);
     if hit.0.is_null() { return; }
     let root = GetAncestor(hit, GA_ROOT);
     if root.0.is_null() || crate::taskbar::pid_of(root) == std::process::id() || menuish(root) || !on_buttons_at(root, p) { return; }
+    if down { press(root); return; }
     // 还停在同一个窗口上：隔一会儿续一次，画面不至于过期
     let (id, now) = (root.0 as isize, GetTickCount());
     if LAST.get().0 == id && now.wrapping_sub(LAST.get().1) < 400 { return; }
@@ -1017,8 +1011,10 @@ pub fn eye(ui: HWND) {
                 tick();
             } else if m.hwnd.0.is_null() && m.message == EYE_SWEEP {
                 sweep();
-            } else if m.hwnd.0.is_null() && m.message == EYE_HOVER {
-                hover(POINT { x: m.wParam.0 as u32 as i32, y: m.lParam.0 as i32 });
+            } else if m.hwnd.0.is_null() && matches!(m.message, EYE_HOVER | EYE_PRESS) {
+                if GetTickCount().wrapping_sub(m.time) < 100 {
+                    title_pointer(POINT { x: m.wParam.0 as u32 as i32, y: m.lParam.0 as i32 }, m.message == EYE_PRESS);
+                }
             } else if m.message == WM_INPUT {
                 click(HRAWINPUT(m.lParam.0 as _));
                 DispatchMessageW(&m);
@@ -2550,7 +2546,7 @@ impl Gpu {
     }
     /// 将刚通过 WGC 捕获到的窗口 GPU 纹理直接缩存为最小化预览帧（避免最小化瞬间抓不到或与动画抢时机）
     fn save_shot(&self, h: HWND, cap: &Cap) {
-        if !tasks::shots_enabled() { return; }
+        if !tasks::can_capture() { return; }
         let Some((src, _, tw, th)) = &cap.tex else { return };
         let (w, ht) = (cap.size.0.clamp(0, *tw as i32) as u32, cap.size.1.clamp(0, *th as i32) as u32);
         if w < 16 || ht < 16 { return; }
@@ -3368,7 +3364,10 @@ impl Fx {
             }
         }
         // 读回和缩略图纹理释放后再预取下一扇窗口。预取只使用取景池，无需全尺寸交换链。
-        if let (Some(w), Some(g)) = (&mut self.warm, &self.gpu) { let _ = w.cap.poll(g); }
+        // 预热只要首帧。实际点击后 wait 会先取最新帧，无需悬停时持续复制整个窗口。
+        if let (Some(w), Some(g)) = (&mut self.warm, &self.gpu) {
+            if w.cap.tex.is_none() { let _ = w.cap.poll(g); }
+        }
         if std::mem::take(&mut self.rest) { self.reset(); }
     }
 
@@ -3499,7 +3498,7 @@ impl Fx {
                     cap.live = None;
                     self.queue_shot(h, cap);
                 }
-            } else if iconic && tasks::shots_enabled() && unsafe { IsIconic(h) }.as_bool() {
+            } else if iconic && tasks::can_capture() && unsafe { IsIconic(h) }.as_bool() {
                 let cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
                 self.queue_shot(h, cap);
             }

@@ -1275,7 +1275,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 插件窗口变化 */ pub windows: Vec<(String, crate::layer::Notice)>, pub canvas_ready: bool, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 选择不可用时按稳定的插件 ID 回退。
@@ -1338,7 +1338,7 @@ impl Host {
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
             layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
-            if self.live.has(&p.id) && p.js==n.js && n.ext.isolated==p.ext.isolated && !n.too_new() {
+            if self.live.has(&p.id) && p.js==n.js && n.ext.isolated==p.ext.isolated && n.is_provider()==p.is_provider() && !n.too_new() {
                 if n.fields != p.fields {
                     self.live.set_fields(&n.id, &n.fields);
                     self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
@@ -1483,8 +1483,6 @@ impl Host {
     /// 有没有插件要每一块的位置、要名字
     pub fn wants_parts(&self) -> (bool, bool) { let has = |n: usize| self.list.iter().any(|p| p.on && p.may("layer") && p.detail() == n); (has(1), has(2)) }
     pub fn wants_layout(&self) -> bool { self.list.iter().any(|p| p.on && p.may("layer") && p.may("layout")) }
-    /// 知道有好几块屏的插件
-    pub fn wide(&self, id: &str) -> bool { self.list.iter().any(|p| p.id == id && p.detail() > 0) }
     /// 布局变了告诉用图层的插件；窗口的位置只告诉有 layout 权限的，areas 是每块屏的，只告诉写了 api=8 的
     pub fn space(&mut self, now: &[String; 3], wins: &str, areas: &[crate::layer::Area]) {
         for p in self.list.iter_mut().filter(|p| p.on && p.may("layer")) {
@@ -1499,7 +1497,9 @@ impl Host {
             if s != p.space { self.live.event(&p.id, "space", &s); p.space = s; }
         }
     }
-    pub fn layer_event(&mut self, id: &str, data: &str) { self.live.event(id, "layer", data); }
+    pub fn tell_renderers(&self, name: &str, data: &str) {
+        for p in self.list.iter().filter(|p| p.may("layer") && self.live.has(&p.id)) { self.live.event(&p.id, name, data); }
+    }
     /// 面板关上了
     pub fn hide(&mut self, id: &str) { self.live.event(id, "hide", "{}"); }
     pub fn refresh(&mut self, id: &str) {
@@ -1596,7 +1596,7 @@ impl Host {
                 if p.is_provider() { self.island_snapshot.clear(); self.island_pending = None; changed[2]=true; p.bar.text=crate::media::get(|n|n.name()).unwrap_or_default(); }
                 p.ext.quiet=self.quiet;
                 self.born.push(p.id.clone());
-                if let Err(e) = self.live.launch(p.ext.isolated, ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
+                if let Err(e) = self.live.launch(p.share_layers(), ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
             }
             if !timed && !wake { continue; }
@@ -1728,7 +1728,7 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.active_for(self.active_provider.as_deref()) && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Out(..) | What::Rpc(..) | What::Stats(..) | What::Found(..) | What::Layer(..) | What::Poke(..) | What::Set(..) | What::Hints(..));
+            changed |= !matches!(m.what, What::Log(..) | What::Peer(..) | What::Out(..) | What::Rpc(..) | What::Stats(..) | What::Found(..) | What::Pixels(..) | What::Desktop(..) | What::Layer(..) | What::Poke(..) | What::Set(..) | What::Hints(..));
             match m.what {
                 What::Rpc(_,req) => if self.requests.len()<128 && p.ext.allow_request() {self.requests.push((p.id.clone(),req));},
                 What::Stats(stats) => {p.ext.stats=serde_json::from_str(&stats).ok(); self.hints_dirty=true;}
@@ -1751,7 +1751,9 @@ impl Host {
                     if p.put(*o, isle) { self.pops.push(p.id.clone()); }
                 }
                 What::Poke(n, by, on) => if p.may("layer") && self.pokes.len() < 64 { self.pokes.push((n, by, on)); },
-                What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
+                What::Pixels(f) => self.canvas_ready |= crate::raster::receive(&p.id, f),
+                What::Desktop(n) => if p.may("layer") { self.windows.push((p.id.clone(), n)); },
+                What::Layer(_) => continue, // 旧协议的图层不能回退到主界面绘制
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { if let Some(s)=p.ext.platform.as_mut(){s.pending=None;} self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
@@ -1768,6 +1770,7 @@ impl Host {
                         }
                     }
                 }
+                What::Peer(..) => continue, // 已在 Link 内转发
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     p.ext.clear_frame();
@@ -1781,7 +1784,9 @@ impl Host {
                 What::Dead => {
                     lost_service |= p.services().next().is_some();
                     self.watches_removed |= p.ext.platform.is_some();
-                    p.ext.clear_live();
+                    self.windows.retain(|(id, _)| id != &p.id);
+                    self.requests.retain(|(id, _)| id != &p.id);
+                    p.reset();
                     p.next = Some(Instant::now());
                 },
             }

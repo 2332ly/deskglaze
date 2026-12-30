@@ -1307,14 +1307,14 @@ impl Departures {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum DrawMode { Reveal, Hidden, Parts }
+enum DrawMode<'a> { Reveal, Hidden, Parts, Overlay(&'a std::cell::Cell<bool>) }
 
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
-    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, false, vivid) }
+    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, None, vivid) }
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
-    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, vivid) }
+    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, Some(g), vivid) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
     pub fn prefs_frame(&self) -> Option<ID3D11Texture2D> {
         self.swap.borrow().as_ref()?.last_frame(self.w, self.h)
@@ -1357,7 +1357,9 @@ impl Surface {
         }
     }
     /// 不带毛玻璃的表面
-    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, false, vivid) }
+    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, None, vivid) }
+    /// 不接鼠标的装饰图层：与窗口动画一样保留分层、穿透样式，内容直接交给合成器。
+    pub fn overlay(g: &Gfx, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(None, class, false, scale, Some(g), vivid) }
     /// 鼠标穿透（只用于装饰性叠加层）
     pub fn pass(&self) { unsafe { SetWindowLongW(self.hwnd, GWL_EXSTYLE, GetWindowLongW(self.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as i32); } }
     /// 改为普通窗口（设置窗口用），不再置顶
@@ -1601,18 +1603,21 @@ impl Surface {
     pub fn pixels(&self) -> Option<Vec<u8>> { let mut v = None; self.bits(|px, _| v = Some(px.to_vec())); v }
     /// 应用列表和通知卡片只用系统背景模糊，避免旧画面参与合成时反复增强饱和度。
     pub fn panel(g: &Gfx, class: PCWSTR, scale: f32, apps: bool) -> Result<Surface> {
-        Self::make(Some(g), class, apps, scale, true, |c| c.CreateHostBackdropBrush()?.cast())
+        Self::make(Some(g), class, apps, scale, Some(g), |c| c.CreateHostBackdropBrush()?.cast())
     }
 
-    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, direct: bool, brush: GlassBrush) -> Result<Surface> {
+    fn make(glass_gfx: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, direct: Option<&Gfx>, brush: GlassBrush) -> Result<Surface> {
         unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
-            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, brush).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
-            let acrylic = g.filter(|g| g.acrylic).and_then(|_| Acrylic::new().map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
+            let overlay = glass_gfx.is_none() && direct.is_some();
+            let ex = if overlay { ex | WS_EX_TRANSPARENT } else { ex };
+            let glass = glass_gfx.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, brush).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let acrylic = glass_gfx.filter(|g| g.acrylic).and_then(|_| Acrylic::new().map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
             // 有显卡才值得直接上屏；建不成就照旧用分层窗口
-            let direct = g.filter(|g| direct && g.kind == RENDER_GPU).and_then(|g| g.gpu.as_ref()).and_then(|u| {
-                let h = CreateWindowExW(ex & !WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None).ok()?;
+            let direct = direct.filter(|g| g.kind == RENDER_GPU).and_then(|g| g.gpu.as_ref()).and_then(|u| {
+                let style = if overlay { ex } else { ex & !WS_EX_LAYERED };
+                let h = CreateWindowExW(style | WS_EX_NOREDIRECTIONBITMAP, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None).ok()?;
                 match crate::swap::Swap::new(h, &u.dev) {
                     Ok(s) => Some((h, s)),
                     Err(e) => { crate::config::log(&format!("直接上屏不可用: {e}")); let _ = DestroyWindow(h); None }
@@ -1875,6 +1880,16 @@ impl Surface {
     pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
     /// 与 draw_in 相同，但返回是否成功完成绘制与屏幕提交
     pub fn try_draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, part, DrawMode::Reveal, f, |_, _, _| {}) }
+    /// 队列繁忙就保留旧画面，只有真正出错时才回退到分层窗口。
+    pub fn draw_overlay(&mut self, g: &Gfx, alpha: u8, draw: impl Fn(&Gfx)) -> bool {
+        let busy = std::cell::Cell::new(false);
+        if self.draw_then_ex(g, alpha, None, DrawMode::Overlay(&busy), &draw, |_, _, _| {}) { return true; }
+        if busy.get() { return false; }
+        self.layered();
+        self.place(self.x, self.y, self.w, self.h);
+        self.draw_a(g, alpha, draw);
+        true
+    }
     /// 绘制离屏内容并更新位图，但不主动显示窗口（供亮屏前二次确认使用）；返回是否全部成功提交
     pub fn draw_hidden(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, None, DrawMode::Hidden, f, |_, _, _| {}) }
     /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
@@ -1965,8 +1980,14 @@ impl Surface {
                 u.dc.SetTarget(None);
                 if let Err(e) = &done { g.lost(e); return false; }
                 let Some(p) = pad else {
-                    let r = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| s.present());
-                    if let Err(e) = &r { g.lost(e); return false; }
+                    let result = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| {
+                        if let DrawMode::Overlay(busy) = mode {
+                            if !s.present_now()? { busy.set(true); }
+                            Ok(())
+                        } else { s.present() }
+                    });
+                    if let Err(e) = &result { g.lost(e); return false; }
+                    if matches!(mode, DrawMode::Overlay(busy) if busy.get()) { return false; }
                     self.follow_swap(alpha);
                     if let Some(a) = self.acrylic.as_ref().filter(|a| a.lifted.get()) { a.clear(); }
                     #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }

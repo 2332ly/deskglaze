@@ -13,6 +13,7 @@ mod backup;
 mod bar;
 mod beat;
 mod canvas;
+mod raster;
 mod caldav;
 mod catalog;
 mod center;
@@ -445,7 +446,6 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
 }
 /// 窗口动画需要的系统事件；关掉对应开关就不监听
 pub fn watch_windows(cfg: &config::Opts, active: bool) {
-    notify::preview::watch(cfg, active);
     let (genie, wobble) = (active && cfg.genie_enabled(), active && cfg.wobble);
     fx::configure(cfg);
     if taskbar::safe_graphics() { return; }

@@ -15,7 +15,7 @@ use crate::app::*;
 use crate::canvas::{self, Op};
 use crate::gfx::*;
 use crate::popup;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_MENU};
@@ -35,7 +35,7 @@ const LOST: u128 = 220;
 
 /// 要改的几项；gone 是拿掉
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Put { pub files:Option<bool>,pub opacity:Option<f32>,pub scale:Option<f32>,pub rotate:Option<f32>,pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>,
+pub struct Put { pub motion: Option<(f32, f32)>, pub files:Option<bool>,pub opacity:Option<f32>,pub scale:Option<f32>,pub rotate:Option<f32>,pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>,
     /** 外层是本次是否更新，内层为空恢复跟随 */ pub material: Option<Option<u8>>, pub alpha: Option<Option<f32>>, pub blur: Option<Option<f32>>,
     /** 鼠标离多近时告诉插件，0 是不用 */ pub near: Option<f32>, /** 放在哪块屏，空的是主位 */ pub screen: Option<String>, pub gone: bool }
 impl Put {
@@ -43,8 +43,26 @@ impl Put {
     pub fn join(&mut self, n: &mut Put) -> bool {
         if self.name != n.name || self.gone || n.gone { return false; }
         macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { self.$k = n.$k.take(); })* } }
+        if n.x.is_some() || n.y.is_some() { self.motion = n.motion; }
         over!(x y w h draw hit deep glass material alpha blur near screen files opacity scale rotate);
         true
+    }
+}
+
+/// 图层提交慢时给主窗口留出处理输入的时间。只推迟绘制，插件消息仍然合并为最新状态。
+#[derive(Default)]
+pub(crate) struct Schedule {
+    cursor: usize,
+    resume: Option<Instant>,
+}
+impl Schedule {
+    const BUDGET: Duration = Duration::from_millis(3);
+    fn ready(&self, now: Instant) -> bool { self.resume.is_none_or(|t| now >= t) }
+    fn finish(&mut self, start: Instant, now: Instant) {
+        let elapsed = now.saturating_duration_since(start);
+        // 分层窗口的提交也可能等待合成器。明显超预算时让出一到几帧，不在界面线程 sleep。
+        self.resume = (elapsed >= Self::BUDGET * 2)
+            .then(|| now + (elapsed * 2).min(Duration::from_millis(50)));
     }
 }
 
@@ -52,16 +70,17 @@ impl Put {
 #[derive(Default)]
 struct Reel(Vec<(Vec<Op>, Vec<u128>, (i32, i32), Vec<u8>)>);
 impl Reel {
-    /// 最多留几帧；一帧最多多少像素
+    /// 高 DPI 下也缓存桌宠，帧数按原有内存预算缩减。
     const MOST: usize = 48;
-    const AREA: i32 = 160 * 160;
+    const BYTES: usize = Self::MOST * 160 * 160 * 4;
     /// 只有图片的才留：文字、颜色会跟着主题和壁纸变
-    fn fits(v: &[Op], (w, h): (i32, i32)) -> bool { w > 0 && h > 0 && w.saturating_mul(h) <= Self::AREA && !v.is_empty() && v.iter().all(|o| matches!(o, Op::Img(..) | Op::Sprite(..))) }
+    fn fits(v: &[Op], (w, h): (i32, i32)) -> bool { w > 0 && h > 0 && w.saturating_mul(h) <= 320 * 320 && !v.is_empty() && v.iter().all(|o| matches!(o, Op::Img(..) | Op::Sprite(..))) }
     /// 图片文件换过（时间对不上）就不算
     fn get(&self, v: &[Op], t: &[u128], size: (i32, i32)) -> Option<&[u8]> { self.0.iter().find(|f| f.2 == size && f.1 == t && f.0 == v).map(|f| &f.3[..]) }
     fn put(&mut self, v: &[Op], t: Vec<u128>, size: (i32, i32), px: Vec<u8>) {
         self.0.retain(|f| f.2 == size && f.0 != v);
-        if self.0.len() >= Self::MOST { self.0.remove(0); }
+        let cap = (Self::BYTES / px.len().max(1)).clamp(1, Self::MOST);
+        if self.0.len() >= cap { self.0.remove(0); }
         self.0.push((v.to_vec(), t, size, px));
     }
 }
@@ -98,7 +117,40 @@ impl Appearance {
     }
 }
 
+/// 只在连续两次移动回调都证明图层跟随指针时，才让已绘制的窗口先走。
+/// at 始终是脚本给的位置，预测只影响显示，不参与吸附、跨屏换算和保存。
+#[derive(Default)]
+struct Follow {
+    sample: Option<((f32, f32), (f32, f32))>,
+    offset: Option<(f32, f32)>,
+    display: Option<(f32, f32)>,
+}
+impl Follow {
+    fn observe(&mut self, mouse: (f32, f32), at: (f32, f32)) {
+        let offset = (at.0 - mouse.0, at.1 - mouse.1);
+        if let Some((last, previous)) = self.sample {
+            if close(offset, previous, 1.5) {
+                if close(mouse, last, 3.0) { return; }
+                self.offset = Some(offset);
+            } else {
+                self.offset = None;
+            }
+        }
+        self.display = None;
+        self.sample = Some((mouse, offset));
+    }
+    fn project(&mut self, mouse: (f32, f32), screen: (f32, f32), size: (f32, f32)) -> Option<(f32, f32)> {
+        let (dx, dy) = self.offset?;
+        let (x, y) = (mouse.0 + dx, mouse.1 + dy);
+        // 边缘避让和跨屏由插件决定，不能替它越过边界。
+        if x < 0.0 || y < 0.0 || x + size.0 > screen.0 || y + size.1 > screen.1 { return None; }
+        self.display = Some((x, y));
+        self.display
+    }
+}
+
 pub struct Layer {
+    follow: Follow,
     pub takes_files:bool, opacity:f32, zoom:f32, rotation:f32,
     appearance: Appearance,
     /// 放在哪块屏，空的是主位；见 view::tag
@@ -155,12 +207,19 @@ pub fn refresh_glass(g: &Gfx, layers: &mut [Layer]) {
 
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
-    fn window(g: &Gfx, scale: f32, hit: bool, deep: bool, glass: bool) -> Option<Surface> {
-        let s = match glass {
-            true => Surface::new(g, crate::SURF_CLASS, false, scale),
-            false => Surface::bare(crate::SURF_CLASS, false, scale),
-        }.ok()?;
-        if !hit { s.pass(); }
+    // 交互图层靠分层窗口的逐像素透明度命中。只有大块纯装饰画布需要交换链。
+    fn overlay(hit: bool, glass: bool, size: (f32, f32), scale: f32) -> bool {
+        !hit && !glass && size.0 * size.1 * scale * scale >= 256. * 256.
+    }
+    fn window(g: &Gfx, scale: f32, hit: bool, deep: bool, glass: bool, size: (f32, f32)) -> Option<Surface> {
+        let s = if Self::overlay(hit, glass, size, scale) {
+            Surface::overlay(g, crate::SURF_CLASS, scale).ok()?
+        } else {
+            let s = if glass { Surface::new(g, crate::SURF_CLASS, false, scale) }
+                    else { Surface::bare(crate::SURF_CLASS, false, scale) }.ok()?;
+            if !hit { s.pass(); }
+            s
+        };
         if deep { s.sink(); }
         Some(s)
     }
@@ -172,19 +231,21 @@ impl Layer {
         if !std::mem::take(&mut self.down) { return false; }
         self.drag = false;
         self.said = Vec::new();
+        self.follow = Follow::default();
         unsafe { if GetCapture() == self.surf.hwnd { let _ = ReleaseCapture(); } }
         true
     }
     /// 看不见又放了很久：位图换成一个点的，下次显示时按记着的内容重画
-    fn rest(&mut self) {
+    fn rest(&mut self, g: &Gfx) {
         if self.surf.w.saturating_mul(self.surf.h) <= 1 { return; }
+        if self.surf.direct() { return self.renew(g, self.surf.scale); }
         let (x, y) = (self.surf.x, self.surf.y);
         self.surf.place(x, y, 1, 1);
         // 系统手里也留着一份，一起换掉；这样不会让窗口露出来
         self.surf.patch(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |px, _| px.fill(0));
         (self.dirty, self.reel) = (true, Reel::default());
     }
-    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { if self.takes_files{crate::drop::watch(s.hwnd,crate::drop::Accept::Files);} (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
+    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some(), self.size) { if self.takes_files{crate::drop::watch(s.hwnd,crate::drop::Accept::Files);} (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
     /// 换到缩放不同的屏
     fn fit(&mut self, g: &Gfx, scale: f32) {
         if self.surf.scale == scale && !self.stale { return; }
@@ -194,6 +255,7 @@ impl Layer {
     }
     /// 换到另一块屏。正按着时，手里抓着的那一点跟过去，插件接着照原来的办法算
     fn hop(&mut self, screen: String, was: &Spot, to: &Spot) {
+        self.follow = Follow::default();
         let grab = was.onto(to, self.grab);
         self.from = (grab.0 + self.from.0 - self.grab.0, grab.1 + self.from.1 - self.grab.1);
         self.grab = grab;
@@ -201,9 +263,9 @@ impl Layer {
         self.met = self.met.map(|m| was.onto(to, m));
         (self.screen, self.off, self.place, self.pick, self.dirty) = (screen, (0.0, 0.0), None, None, true);
     }
-    fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
+    fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>), size: (f32, f32)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
+        Some(Layer { takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some(), size)?, at: (0.0, 0.0), size, draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, follow: Default::default(), off: (0.0, 0.0), place: None, pick: None, hid: None })
     }
 }
 
@@ -260,6 +322,75 @@ fn tall(slots: bool, bar: f32, scale: f32) -> i32 { if slots { (bar * scale).cei
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> String { format!("\"x\":{x:.0},\"y\":{y:.0},\"w\":{w:.0},\"h\":{h:.0}") }
 
+mod worker;
+pub(crate) use worker::{Renderer, Output};
+struct Scene {
+    id: String,
+    dir: std::path::PathBuf,
+    bridge: worker::Bridge,
+    wide: bool, files: bool, tall: i32,
+    displays: Vec<(String, Spot)>,
+    peers: std::collections::HashMap<String, Vec<crate::live::PeerLayer>>,
+    layers: Vec<Layer>,
+    icons: Icons,
+    g: Gfx,
+    cfg: crate::config::Config,
+    layer_due: bool,
+    layer_schedule: Schedule,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Layout {
+    screens: Vec<Display>, opts: crate::config::Opts, tones: Option<[(u32, u32); 2]>, dark: bool, tall: i32,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Display { tag: String, mon: isize, rect: [i32; 4], scale: f32, hz: u32, full: bool }
+
+/// 坐标快照用于跨进程对齐、菜单和遮挡检测，不包含像素或绘制指令。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Window {
+    pub name: String, pub at: (f32,f32), pub size: (f32,f32), pub screen: String,
+    pub hit: bool, pub deep: bool, pub shown: bool, pub files: bool, pub hwnd: isize,
+    pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub scale: f32,
+}
+impl Window {
+    fn bounds(&self) -> RECT {
+        RECT { left: self.x, top: self.y, right: self.x.saturating_add(self.w), bottom: self.y.saturating_add(self.h) }
+    }
+}
+pub struct Remote { pub plug: String, window: Window, pick: Option<Instant> }
+impl std::ops::Deref for Remote { type Target = Window; fn deref(&self) -> &Window { &self.window } }
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Notice {
+    Windows(Vec<Window>), Menu(String,f32,f32), Pick(String), Clear, Drop(String,Vec<String>),
+}
+
+#[cfg(test)]
+pub(crate) fn test_layout() -> Layout {
+    Layout {
+        screens: vec![Display { tag:"test".into(), mon:0, rect:[-24000,-24000,-22720,-23280], scale:1., hz:60, full:false }],
+        opts: crate::config::Opts { desk_ink:false, accent_auto:false, ..Default::default() },
+        tones:None, dark:false, tall:0,
+    }
+}
+
+#[cfg(feature="shot")]
+impl App {
+    pub fn save_plugin_surface(&self, l: &Remote, path: &std::path::Path) {
+        self.plugins.live.event(&l.plug,"@shot",&serde_json::json!({"save":path,"name":l.name}).to_string());
+    }
+    pub fn layer_mouse(&self, h:isize, kind:&str, button:u8) {
+        if let Some(l) = self.layers.iter().find(|l|l.hwnd == h) {
+            let pt = *crate::shot::CURSOR.lock().unwrap();
+            self.plugins.live.event(&l.plug,"@shot",&serde_json::json!({"pt":pt,"kind":kind,"button":button,"name":l.name}).to_string());
+        }
+    }
+    pub fn plugin_wheel(&self,h:isize,d:i32) {
+        if let Some(l) = self.layers.iter().find(|l|l.hwnd == h) {
+            self.plugins.live.event(&l.plug,"@shot",&serde_json::json!({"wheel":d,"name":l.name}).to_string());
+        }
+    }
+}
 impl App {
     fn spot_home(&self) -> Spot { Spot { at: None, mon: self.mon, rect: self.screen, scale: self.scale, hz: self.hz, full: self.full } }
     fn spots(&self) -> impl Iterator<Item = (&str, Spot)> {
@@ -272,71 +403,32 @@ impl App {
         self.spots().find(|(id, _)| crate::view::tag(id) == tag).map(|s| s.1)
     }
     fn spot_or(&self, tag: &str) -> Spot { self.layer_spot(tag).unwrap_or_else(|| self.spot_home()) }
-    /// 图层现在能不能显示：那块屏接着，也没有全屏
-    fn layer_open(&self, l: &Layer) -> bool { self.layer_spot(&l.screen).is_some_and(|p| !p.full) }
-    /// 旧窗口被隐藏、重建或移除时，系统可能不再把松手事件交给它。
-    fn cancel_layer_press(&mut self, l: &mut Layer) {
-        if !l.finish_press() { return; }
-        l.dirty |= l.surf.lift(false);
-        let (x, y) = crate::dock::cursor_pt();
-        let c = POINT { x, y };
-        let p = self.spot_or(&l.screen);
-        let ((x, y), more) = (p.local(c), self.layer_over(&l.plug, &p, c));
-        self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"up\",\"x\":{:.1},\"y\":{:.1},\"button\":0{more}}}", crate::live::quote(&l.name), x - l.off.0, y - l.off.1));
-    }
-    /// 鼠标事件里多带的几项：坐标按哪块屏算的，鼠标实际在哪块屏的哪里。老插件不带
-    fn layer_over(&self, plug: &str, p: &Spot, c: POINT) -> String {
-        if !self.plugins.wide(plug) { return String::new(); }
-        let find = |mon: isize| self.spots().find(|s| s.1.mon == mon).unwrap_or((self.id.as_str(), self.spot_home()));
-        let (id, o) = find(self.spots().find(|s| in_rect(c, s.1.rect)).map_or_else(|| crate::view::mon_at(c.x, c.y), |s| s.1.mon));
-        let (x, y) = o.local(c);
-        format!(",\"screen\":\"{}\",\"over\":{{\"screen\":\"{}\",\"x\":{x:.1},\"y\":{y:.1}}}", crate::view::tag(find(p.mon).0), crate::view::tag(id))
-    }
     /// 顶栏上的小窗至少要多高（物理像素），0 是不限
     pub fn slot_tall(&self) -> i32 { tall(self.cfg.tray_host && self.cfg.bar_on() && self.plugins.has_slots(), self.cfg.bar_h, self.scale) }
-    /// 有插件要用图层时才定时看布局；都关了就收掉
+    // 只分发显示器和外观快照，界面进程不持有插件的窗口和绘制资源。
+    pub(crate) fn publish_displays(&mut self) {
+        if self.away() { return; }
+        let layout = Layout {
+            screens: self.spots().map(|(id,p)| Display {
+                tag: crate::view::tag(id), mon: p.mon, rect: [p.rect.left,p.rect.top,p.rect.right,p.rect.bottom],
+                scale: p.scale, hz: p.hz, full: p.full,
+            }).collect(),
+            opts: self.cfg.o, tones: self.cfg.tones, dark: self.g.dark, tall: self.slot_tall(),
+        };
+        self.plugins.live.layout(layout);
+    }
+    pub fn layer_redraw(&mut self) {
+        self.publish_displays();
+        self.plugins.tell_renderers("@redraw", "{}");
+    }
     pub fn layer_sync(&mut self) {
         if self.plugins.layered() { self.timer(T_LAYER, LOOK); self.layer_tick(); }
-        else {
-            self.untimer(T_LAYER);
-            let old = effects(&self.layers);
-            self.layers.clear();
-            self.sync_layer_effects(old);
-        }
-    }
-    fn sync_layer_effects(&mut self, old: bool) {
-        if old != effects(&self.layers) {
-            crate::app::sync_glass(&mut self.g, &self.cfg, &mut self.layers);
-        }
+        else { self.untimer(T_LAYER); self.layers.clear(); }
     }
     pub fn layer_tick(&mut self) {
         if self.away() { return self.home(|a| a.layer_tick()); }
-        let old = effects(&self.layers);
+        self.publish_displays();
         self.layer_clean();
-        self.sync_layer_effects(old);
-        let mut v = std::mem::take(&mut self.layers);
-        for l in &mut v {
-            // 截图工具等吞掉松手消息时，在原有的布局检查中补发一次。
-            if l.down && l.down_at.elapsed().as_millis() >= LOST && !crate::dock::button_down() {
-                self.cancel_layer_press(l);
-            }
-            // 那块屏拔掉了、被全屏占着：先藏起来，回来了再画
-            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else {
-                self.cancel_layer_press(l);
-                l.over = false;
-                if l.surf.shown.get() { l.surf.show(false); }
-                l.dirty = true;
-                if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(); }
-                continue;
-            };
-            // 换了缩放：窗口按新的比例来
-            l.fit(&self.g, p.scale);
-            l.surf.follow();
-            // 开关了插槽插件、顶栏换了高度，或者显示器挪了地方
-            if l.surf.shown.get() && (l.surf.h != l.high(p.scale, self.layer_tall(&p)) || (l.surf.x, l.surf.y) != p.pos(l.at)) { l.dirty = true; }
-            if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(); }
-        }
-        self.layers = v;
         // 老插件收到的和以前一样；要名字的另写一份
         let (parts, names) = self.plugins.wants_parts();
         let now = [self.space(0), if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
@@ -356,22 +448,11 @@ impl App {
             }
         }
         self.plugins.space(&now, &wins, &areas);
-        self.layer_near();
         if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
-        self.layer_draw();
     }
-    /// 任务栏小工具只托管在主位的顶栏上，别的屏不用加高
-    fn layer_tall(&self, p: &Spot) -> i32 { if p.at.is_none() { self.slot_tall() } else { 0 } }
-    /// 关掉的、重新载入的插件，它的图层都收掉，用过的图也不留
-    fn layer_clean(&mut self) {
+    pub(crate) fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
-        let before = self.layers.len();
-        self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.list.iter().any(|p| p.on && p.id == l.plug));
-        if (self.layers.len() < before || !born.is_empty()) && self.pop.is_none() {
-            let live = self.live_pics();
-            self.icons.drop_pics(self.prefs.is_some(), &live);
-            self.timer(T_TRIM, 5000);
-        }
+        self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.live.has(&l.plug));
     }
 
     /// 顶栏上的各块：(键, 是什么, 名字, 相对顶栏的位置)
@@ -462,15 +543,196 @@ impl App {
         out.join(",")
     }
 
-    /// 插件改了图层
+    /// 插件拨了 Dock 上的图标。关了系统动画、Dock 没露出来时不动
+    pub fn dock_pokes(&mut self) {
+        let v = std::mem::take(&mut self.plugins.pokes);
+        if v.is_empty() || !self.fx_ok() { return; }
+        self.home(|a| for (id, by, tag) in v {
+            let Some(p) = a.layer_spot(&tag) else { continue };
+            a.at_view(p.at, |a| if !a.full && a.cfg.dock_on() && a.dock.risen() { a.dock.poke(id, by); });
+        });
+    }
     pub fn layer_put(&mut self) {
         if self.away() { return self.home(|a| a.layer_put()); }
-        let old_effects = effects(&self.layers);
         self.layer_clean();
+        let mut raised = Vec::new();
+        for (id, notice) in std::mem::take(&mut self.plugins.windows) {
+            if !self.plugins.live.has(&id) { continue; }
+            match notice {
+                Notice::Windows(items) => {
+                    self.layers.retain(|l| l.plug != id || items.iter().any(|n| n.name == l.name));
+                    for w in items {
+                        let prev = self.layers.iter_mut().find(|l| l.plug == id && l.name == w.name);
+                        if w.shown && !w.deep && prev.as_ref().is_none_or(|l| !l.shown || l.hwnd != w.hwnd) {
+                            // 只用经过进程归属核对的窗口做遮挡检测，不向其发送同步窗口消息。
+                            if self.plugins.live.owns(&id, w.hwnd) {
+                                raised.push(Obstruction::remote(HWND(w.hwnd as _), w.bounds()));
+                            }
+                        }
+                        if let Some(l) = prev { l.window = w; }
+                        else { self.layers.push(Remote { plug: id.clone(), window: w, pick: None }); }
+                    }
+                }
+                Notice::Menu(name, x, y) => {
+                    let Some(k) = self.layers.iter().position(|l| l.plug == id && l.name == name && l.hit) else { continue };
+                    let Some(p) = self.layer_spot(&self.layers[k].screen).filter(|p| !p.full) else { continue };
+                    if let Some(i) = self.plugins.list.iter().position(|p| p.id == id) {
+                        let mut m = self.layer_menu(k);
+                        m.extend(self.layer_plugin_menu(i, x, y));
+                        self.at_view(p.at, |a| a.toggle(popup::Kind::Menu(m), popup::At::Point(x, y)));
+                    }
+                }
+                Notice::Pick(name) => if let Some(k) = self.layers.iter().position(|l| l.plug == id && l.name == name) { self.layer_pick(k); },
+                Notice::Clear => self.layer_unpick(),
+                Notice::Drop(name, paths) => {
+                    if self.layers.iter().any(|l| l.plug == id && l.name == name && l.files) {
+                        self.plugins.file_drop(&id, &name, &paths);
+                    }
+                }
+            }
+        }
+        if !raised.is_empty() { self.raise_sensors(raised); }
+    }
+
+    pub(crate) fn raise_top_layers(&self, chrome: &Surface, _: &mut Vec<Obstruction>) {
+        let cb = chrome.bounds();
+        for l in &self.layers {
+            if !l.deep && l.shown && crate::gfx::overlaps(cb, l.bounds()) {
+                self.plugins.live.event(&l.plug, "@raise", &crate::live::quote(&l.name));
+            }
+        }
+    }
+    pub fn live_pics(&mut self) -> Vec<String> { self.home(|a| a.isle_pics()) }
+    fn layer_fits(&self, l: &Remote) -> bool {
+        let (w,h) = self.spot_or(&l.screen).size();
+        l.deep && l.hit && l.shown && l.size.0 >= 8. && l.size.1 >= 8. && (l.size.0 < w * 0.8 || l.size.1 < h * 0.8)
+    }
+    fn sync_picks(&self) {
+        for l in &self.layers {
+            if l.deep && l.hit {
+                self.plugins.live.event(&l.plug, "@pick", &serde_json::to_string(&(&l.name, l.pick.is_some())).unwrap());
+            }
+        }
+    }
+    pub fn layer_pick(&mut self, k: usize) {
+        if !self.layer_fits(&self.layers[k]) { return; }
+        let now = Instant::now();
+        // 只能和同一块屏上的一起对齐
+        let mon = self.spot_or(&self.layers[k].screen).mon;
+        for i in 0..self.layers.len() {
+            if self.layers[i].pick.is_some() && self.spot_or(&self.layers[i].screen).mon != mon { self.layers[i].pick = None; }
+        }
+        let l = &mut self.layers[k];
+        l.pick = if l.pick.is_some() { None } else { Some(now) };
+        for l in &mut self.layers { if l.pick.is_some() { l.pick = Some(now); } }
+        self.sync_picks();
+    }
+    fn layer_unpick(&mut self) { if self.layers.iter_mut().map(|l| l.pick.take().is_some()).fold(false, |a,b| a || b) { self.sync_picks(); } }
+    /// 右键菜单里对齐的那几项
+    fn layer_menu(&self, k: usize) -> Vec<popup::Mi> {
+        let n = self.layers.iter().filter(|l| l.pick.is_some()).count();
+        if n == 0 || !self.layers[k].deep { return vec![]; }
+        let it = |t: &str, how| popup::mi(t, popup::Act::LayerAlign(how));
+        let mut v = vec![];
+        if n > 1 {
+            v.extend([it(t!("layer.left"), 1), it(t!("layer.right"), 2), it(t!("layer.top"), 3), it(t!("layer.bottom"), 4)]);
+            if n > 2 { v.extend([it(t!("layer.down"), 5), it(t!("layer.across"), 6)]); }
+        }
+        v.extend([it(&t!("layer.none", n), 0), popup::sep()]);
+        v
+    }
+    /// 对齐选中的图层，见 align；0 是取消选择
+    pub fn layer_align(&mut self, how: u8) {
+        if self.away() { return self.home(|a| a.layer_align(how)); }
+        if how == 0 { return self.layer_unpick(); }
+        let k: Vec<usize> = (0..self.layers.len()).filter(|i| self.layers[*i].pick.is_some()).collect();
+        let v: Vec<R> = k.iter().map(|i| { let l = &self.layers[*i]; R::new(l.at.0, l.at.1, l.size.0, l.size.1) }).collect();
+        let Some(p) = k.first().map(|i| self.spot_or(&self.layers[*i].screen)) else { return };
+        let (w, h) = p.size();
+        for (i, to) in k.into_iter().zip(align(&v, how)) {
+            let l = &mut self.layers[i];
+            let round = |v: f32, m: f32| (v.clamp(0.0, m.max(0.0)) * 10.0).round() / 10.0;
+            let to = (round(to.0, w - l.size.0), round(to.1, h - l.size.1));
+            l.pick = Some(Instant::now());
+            if close(to, l.at, 0.05) { continue; }
+            self.plugins.live.event(&l.plug, "@place", &serde_json::to_string(&(&l.name, to)).unwrap());
+        }
+    }
+}
+/// 遍历 Win32 顶层窗口链表，返回从最前（0）到最后的实时 Z 序排名
+impl Scene {
+    fn spot_home(&self) -> Spot { self.displays[0].1 }
+    fn spots(&self) -> impl Iterator<Item = (&str, Spot)> {
+        self.displays.iter().map(|(tag,p)| (tag.as_str(), *p))
+    }
+    /// 编号对应的屏，空的是主位；没接着时为空。这几个都只在主位上调用
+    fn layer_spot(&self, tag: &str) -> Option<Spot> {
+        if tag.is_empty() { return Some(self.spot_home()); }
+        self.spots().find(|(id, _)| *id == tag).map(|s| s.1)
+    }
+    fn spot_or(&self, tag: &str) -> Spot { self.layer_spot(tag).unwrap_or_else(|| self.spot_home()) }
+    /// 图层现在能不能显示：那块屏接着，也没有全屏
+    fn layer_open(&self, l: &Layer) -> bool { self.layer_spot(&l.screen).is_some_and(|p| !p.full) }
+    /// 旧窗口被隐藏、重建或移除时，系统可能不再把松手事件交给它。
+    fn cancel_layer_press(&mut self, l: &mut Layer) {
+        if !l.finish_press() { return; }
+        worker::interactive(false);
+        l.dirty |= l.surf.lift(false);
+        let (x, y) = crate::dock::cursor_pt();
+        let c = POINT { x, y };
+        let p = self.spot_or(&l.screen);
+        let ((x, y), more) = (p.local(c), self.layer_over(&l.plug, &p, c));
+        self.bridge.input(format!("{{\"name\":{},\"type\":\"up\",\"x\":{:.1},\"y\":{:.1},\"button\":0{more}}}", crate::live::quote(&l.name), x - l.off.0, y - l.off.1));
+    }
+    /// 鼠标事件里多带的几项：坐标按哪块屏算的，鼠标实际在哪块屏的哪里。老插件不带
+    fn layer_over(&self, _plug: &str, p: &Spot, c: POINT) -> String {
+        if !self.wide { return String::new(); }
+        let find = |mon: isize| self.spots().find(|s| s.1.mon == mon).unwrap_or((self.displays[0].0.as_str(), self.spot_home()));
+        let (id, o) = find(self.spots().find(|s| in_rect(c, s.1.rect)).map_or_else(|| crate::view::mon_at(c.x, c.y), |s| s.1.mon));
+        let (x, y) = o.local(c);
+        format!(",\"screen\":\"{}\",\"over\":{{\"screen\":\"{}\",\"x\":{x:.1},\"y\":{y:.1}}}", find(p.mon).0, id)
+    }
+    fn sync_layer_effects(&mut self, old: bool) {
+        if old != effects(&self.layers) {
+            crate::app::sync_glass(&mut self.g, &self.cfg, &mut self.layers);
+        }
+    }
+    fn layer_tick(&mut self) {
+        let mut v = std::mem::take(&mut self.layers);
+        for l in &mut v {
+            // 截图工具等吞掉松手消息时，在原有的布局检查中补发一次。
+            if l.down && l.down_at.elapsed().as_millis() >= LOST && !crate::dock::button_down() {
+                self.cancel_layer_press(l);
+            }
+            // 那块屏拔掉了、被全屏占着：先藏起来，回来了再画
+            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else {
+                self.cancel_layer_press(l);
+                l.over = false;
+                if l.surf.shown.get() { l.surf.show(false); }
+                l.dirty = true;
+                if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(&self.g); }
+                continue;
+            };
+            // 换了缩放：窗口按新的比例来
+            l.fit(&self.g, p.scale);
+            l.surf.follow();
+            // 开关了插槽插件、顶栏换了高度，或者显示器挪了地方
+            if l.surf.shown.get() && (l.surf.h != l.high(p.scale, self.layer_tall(&p)) || (l.surf.x, l.surf.y) != p.pos(l.follow.display.unwrap_or(l.at))) { l.dirty = true; }
+            if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(&self.g); }
+        }
+        self.layers = v;
+        self.layer_near();
+        self.layer_draw();
+    }
+    fn layer_tall(&self, p: &Spot) -> i32 { if p.at.is_none() { self.tall } else { 0 } }
+    /// 插件改了图层
+    fn layer_put(&mut self, patches: Vec<Put>) {
+        let old_effects = effects(&self.layers);
         // 按最大的那块屏算，挪到小屏上不会因此放不下
         let most = self.spots().map(|(_, p)| { let (w, h) = p.size(); w * h }).fold(0.0, f32::max);
         let mut layers = std::mem::take(&mut self.layers);
-        for (plug, mut p) in std::mem::take(&mut self.plugins.puts) {
+        for mut p in patches {
+            let plug = self.id.clone();
             let k = layers.iter().position(|l| l.plug == plug && l.name == p.name);
             if p.gone { if let Some(k) = k { self.cancel_layer_press(&mut layers.remove(k)); } continue; }
             let was = k.map(|k| layers[k].screen.clone()).unwrap_or_default();
@@ -482,7 +744,8 @@ impl App {
             let had = k.map(|k| &layers[k]);
             let size = had.map_or((0.0, 0.0), |l| l.size);
             let blank = p.draw.as_ref().map_or(had.is_none_or(|l| l.draw.is_empty()), |d| d.is_empty()) && p.glass.map_or(had.is_none_or(|l| l.glass.is_none()), |r| r < 0.0);
-            let (before, after) = (had.map_or(0.0, Layer::cost), cost((p.w.unwrap_or(size.0).clamp(0.0, sw), p.h.unwrap_or(size.1).clamp(0.0, sh)), blank));
+            let next_size = (p.w.unwrap_or(size.0).clamp(0.0, sw), p.h.unwrap_or(size.1).clamp(0.0, sh));
+            let (before, after) = (had.map_or(0.0, Layer::cost), cost(next_size, blank));
             let sum = |own: bool| layers.iter().filter(|l| !own || l.plug == plug).map(Layer::cost).sum::<f32>();
             if after > before && !fits(before, after, sum(true), sum(false), most) {
                 full(&plug, &p.name);
@@ -497,11 +760,19 @@ impl App {
                     if layers.iter().filter(|l| l.plug == plug).count() >= MOST { continue; }
                     // 一开始就按要的样子建窗口，免得建好又重建
                     let look = (p.hit.unwrap_or(true), p.deep.unwrap_or(false), p.glass.filter(|r| *r >= 0.0).map(|r| r.min(100.0)));
-                    let Some(l) = Layer::new(&self.g, &plug, &p.name, to.scale, look) else { continue };
+                    let Some(l) = Layer::new(&self.g, &plug, &p.name, to.scale, look, next_size) else { continue };
                     layers.push(l);
                     layers.len() - 1
                 }
             };
+            // 透明捕获层和同尺寸的穿透绘制层可以同时跟随同一次拖动。
+            let movement = p.motion.and_then(|m| {
+                let owner = layers.iter().find(|l| l.down && l.plug == plug && l.screen == tag)?;
+                if owner.name != p.name && (p.hit.unwrap_or(layers[k].hit) || next_size != owner.size) { return None; }
+                let mouse = (m.0 + owner.off.0, m.1 + owner.off.1);
+                if !owner.said.iter().any(|&s| close(s, mouse, 0.2)) { return None; }
+                Some((mouse, *owner.said.last()?))
+            });
             let l = &mut layers[k];
             if !open { self.cancel_layer_press(l); l.over = false; }
             if tag != l.screen { l.hop(tag, &old, &to); }
@@ -521,7 +792,10 @@ impl App {
             let was = (l.hit, l.deep, l.glass);
             (l.hit, l.deep) = (p.hit.unwrap_or(l.hit), p.deep.unwrap_or(l.deep));
             if let Some(r) = p.glass { l.glass = Some(r).filter(|r| *r >= 0.0).map(|r| r.min(100.0)); }
-            if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) {
+            let grow = self.g.kind == RENDER_GPU && !l.surf.direct()
+                && !Layer::overlay(l.hit, l.glass.is_some(), size, to.scale)
+                && Layer::overlay(l.hit, l.glass.is_some(), l.size, to.scale);
+            if grow || (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) {
                 self.cancel_layer_press(l);
                 l.over = false;
                 l.stale = false;
@@ -530,7 +804,7 @@ impl App {
             l.dirty |= was.2 != l.glass;
             l.dirty |= l.appearance.update(&p);
             if let Some(want)=p.files{
-                let allow=want && self.plugins.list.iter().any(|x|x.id==plug&&x.api>=11&&x.may("files"));
+                let allow=want && self.files;
                 if allow!=l.takes_files{
                     l.takes_files=allow;
                     if allow{crate::drop::watch(l.surf.hwnd,crate::drop::Accept::Files);}
@@ -547,23 +821,34 @@ impl App {
             l.dirty |= l.size != size;
             // 按着时改了大小：是在拉边，不是拖动
             if l.down && l.size != size { l.said.clear(); l.drag = false; }
+            if !open || l.size != size || l.glass.is_some() || l.hit && !l.down {
+                l.follow = Follow::default();
+            } else if p.x.is_some() || p.y.is_some() {
+                if let Some((mouse, latest)) = movement.filter(|_| p.x.is_some() && p.y.is_some()) {
+                    l.follow.observe(mouse, l.at);
+                    l.follow.project(latest, (sw, sh), l.size);
+                } else if l.at != at {
+                    l.follow = Follow::default();
+                }
+            }
             // 正被拖着走：Windows 10 上先去掉玻璃再动，松手恢复
             if l.down && l.at != at && l.surf.lift(true) { l.dirty = true; }
             // 只是挪动就不重画
-            if !l.dirty && l.at != at { let (x, y) = to.pos(l.at); l.surf.shift(x, y); }
+            if !l.dirty && l.at != at {
+                let (x, y) = to.pos(l.follow.display.unwrap_or(l.at));
+                if (x, y) != (l.surf.x, l.surf.y) { l.surf.shift(x, y); }
+            }
         }
         self.layers = layers;
         self.sync_layer_effects(old_effects);
         self.layer_draw();
     }
-    /// 插件拨了 Dock 上的图标。关了系统动画、Dock 没露出来时不动
-    pub fn dock_pokes(&mut self) {
-        let v = std::mem::take(&mut self.plugins.pokes);
-        if v.is_empty() || !self.fx_ok() { return; }
-        self.home(|a| for (id, by, tag) in v {
-            let Some(p) = a.layer_spot(&tag) else { continue };
-            a.at_view(p.at, |a| if !a.full && a.cfg.dock_on() && a.dock.risen() { a.dock.poke(id, by); });
-        });
+    pub(crate) fn layer_reset_device(&mut self) {
+        for l in &mut self.layers {
+            if l.surf.direct() || Layer::overlay(l.hit, l.glass.is_some(), l.size, l.surf.scale) {
+                l.renew(&self.g, l.surf.scale);
+            }
+        }
     }
     /// 画布重建后全部重画
     pub fn layer_redraw(&mut self) { for l in &mut self.layers { (l.dirty, l.reel) = (true, Reel::default()); } self.layer_draw(); }
@@ -571,14 +856,23 @@ impl App {
     pub fn layer_draw(&mut self) { self.layer_due = self.layers.iter().any(|l| l.dirty && self.layer_open(l)); }
     /// 画变了的小组件，一帧里最多花几毫秒，画不完的下一帧接着画
     pub fn layer_frame(&mut self) {
+        let t0 = Instant::now();
+        if !self.layer_schedule.ready(t0) { return; }
         self.layer_due = false;
         if !self.layers.iter().any(|l| l.dirty) { return; }
-        let t0 = Instant::now();
         let mut v = std::mem::take(&mut self.layers);
-        let mut newly_shown_top = Vec::new();
-        for l in v.iter_mut().filter(|l| l.dirty) {
+        // 用完时间后从被推迟的图层继续，持续重画的全屏特效不能堵住后面的桌宠。
+        let start = std::mem::take(&mut self.layer_schedule.cursor) % v.len();
+        for offset in 0..v.len() {
+            let i = (start + offset) % v.len();
+            let l = &mut v[i];
+            if !l.dirty { continue; }
             let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else { continue };
-            if t0.elapsed().as_micros() > 3000 { self.layer_due = true; break; }
+            if offset > 0 && t0.elapsed() > Schedule::BUDGET {
+                self.layer_schedule.cursor = i;
+                self.layer_due = true;
+                break;
+            }
             let (s, q, mon, tall) = (p.scale, p.rect, p.mon, self.layer_tall(&p));
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() {
                 self.cancel_layer_press(l);
@@ -587,16 +881,20 @@ impl App {
                 l.dirty = false;
                 continue;
             }
-            let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
-            let pic = |f: &str, n: i32| crate::panel::pic_file(&p.id, &p.dir, f).map_or(AppIcon::Missing, |f| self.icons.picture(&f.to_string_lossy(), n));
-            let (x, y) = pos(q, s, l.at);
+            // 同一张精灵图可能出现多次，查缓存、等解码和实际绘制共享一次路径解析。
+            let mut files = std::collections::HashMap::new();
+            for (f, _) in canvas::pics(&l.draw, 1.0, s) {
+                files.entry(f).or_insert_with(|| crate::panel::pic_file(&self.id, &self.dir, f).map(|p| p.to_string_lossy().into_owned()));
+            }
+            let file = |f: &str| files.get(f).and_then(Option::as_deref);
+            let pic = |f: &str, n: i32| file(f).map_or(AppIcon::Missing, |path| self.icons.picture(path, n, true));
+            let (x, y) = pos(q, s, l.follow.display.unwrap_or(l.at));
             let size = ((l.size.0 * s).ceil() as i32, l.high(s, tall));
             let was_shown = l.surf.shown.get();
-            let reel = (l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| crate::panel::pic_file(&p.id, &p.dir, f).map_or(0, |f| self.icons.pic_stamp(&f.to_string_lossy()).0)).collect::<Vec<_>>());
+            let reel = (!l.surf.direct() && l.opacity==1. && l.zoom==1. && l.rotation==0. && l.glass.is_none() && l.pick.is_none() && Reel::fits(&l.draw, size)).then(|| canvas::pics(&l.draw, 1.0, s).map(|(f, _)| file(f).map_or(0, |path| self.icons.pic_stamp(path).0)).collect::<Vec<_>>());
             if let Some(px) = reel.as_ref().and_then(|t| l.reel.get(&l.draw, t, size)) {
                 l.surf.place(x, y, size.0, size.1);
                 l.surf.poke(|to, _, _| if to.len() == px.len() { to.copy_from_slice(px) });
-                if !was_shown && l.surf.shown.get() && !l.deep { newly_shown_top.push(crate::app::Obstruction::new(&l.surf)); }
                 l.dirty = false;
                 continue;
             }
@@ -609,6 +907,12 @@ impl App {
                     AppIcon::Wait => wait = true,
                     AppIcon::Missing => complete = false,
                 }
+            }
+            // 完全透明的装饰层可以预取图片，但无需分配画布、读回或向桌面提交空帧。
+            if l.opacity == 0. && !l.hit && l.glass.is_none() {
+                if was_shown { l.surf.show(false); }
+                l.dirty = false;
+                continue;
             }
             if wait && l.surf.shown.get() { continue; }
             l.surf.place(x, y, size.0, size.1);
@@ -631,7 +935,8 @@ impl App {
                 })
             } else { 0 };
             let pick = l.pick.is_some();
-            l.surf.draw_a(&self.g,(l.opacity*255.).round() as u8, |g| {
+            let alpha = (l.opacity * 255.).round() as u8;
+            let draw = |g: &Gfx| {
                 if let Some(r) = glass {
                     // 明确指定材质时，整套风格的描边、渐变等不再覆盖它。
                     if l.appearance.material.is_some() { g.glass_plate(full, r, look); }
@@ -645,37 +950,22 @@ impl App {
                     g.fill(full, r, C { a: 0.10, ..g.accent });
                     g.stroke(full.inset(1.0), (r - 1.0).max(0.0), g.accent, 2.0);
                 }
-            });
-            if !was_shown && l.surf.shown.get() && !l.deep {
-                newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
+            };
+            if l.surf.direct() {
+                if !l.surf.draw_overlay(&self.g, alpha, draw) {
+                    self.layer_due = true;
+                    continue;
+                }
+            } else {
+                l.surf.draw_a(&self.g, alpha, draw);
             }
             l.dirty = wait;
             if let Some(t) = reel.filter(|_| complete && !wait) { if let Some(px) = l.surf.pixels() { l.reel.put(&l.draw, t, size, px); } }
         }
         self.layers = v;
-        crate::wall::pick(self.mon);
-        if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
+        crate::wall::pick(self.spot_home().mon);
+        self.layer_schedule.finish(t0, Instant::now());
     }
-    /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
-    pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
-        let cb = chrome.bounds();
-        for l in &self.layers {
-            if !l.deep && l.surf.shown.get() && crate::gfx::overlaps(cb, l.surf.bounds())
-                && l.surf.coverage(l.surf.bounds(), |h, _| h == chrome.hwnd) == crate::gfx::Coverage::Covered
-            {
-                l.surf.raise();
-                raised.push(crate::app::Obstruction::new(&l.surf));
-            }
-        }
-    }
-    /// 图层正在用的图片
-    pub fn layer_pics(&self) -> Vec<String> {
-        self.layers.iter().filter_map(|l| Some((l, self.plugins.list.iter().find(|p| p.id == l.plug)?)))
-            .flat_map(|(l, p)| canvas::pics(&l.draw, 1.0, 1.0).filter_map(|(f, _)| crate::panel::pic_file(&p.id, &p.dir, f))).map(|f| f.to_string_lossy().into_owned()).collect()
-    }
-    /// 岛和图层正在用的图片，清理缓存时要留着
-    pub fn live_pics(&mut self) -> Vec<String> { self.home(|a| { let mut v = a.isle_pics(); v.extend(a.layer_pics()); v }) }
-
     /// 鼠标到了要留意的图层附近：动了才说，走远了说一次
     fn layer_near(&mut self) {
         let mut c = POINT::default();
@@ -693,13 +983,13 @@ impl App {
             let Some((x, y)) = m.or(l.met) else { continue };
             l.met = now;
             let what = if now.is_some() { "near" } else { "far" };
-            self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{:.0},\"y\":{:.0}{more}}}", crate::live::quote(&l.name), x - l.off.0, y - l.off.1));
+            self.bridge.input(format!("{{\"name\":{},\"type\":\"{what}\",\"x\":{:.0},\"y\":{:.0}{more}}}", crate::live::quote(&l.name), x - l.off.0, y - l.off.1));
         }
     }
     /// 滚轮：delta 是格数，往上为正
     pub fn layer_wheel(&mut self, h: isize, d: i32) -> bool {
         let Some(l) = self.layers.iter().find(|l| l.surf.hwnd.0 as isize == h) else { return false };
-        self.plugins.layer_event(&l.plug.clone(), &format!("{{\"name\":{},\"type\":\"wheel\",\"delta\":{}}}", crate::live::quote(&l.name), d as f32 / 120.0));
+        self.bridge.input(format!("{{\"name\":{},\"type\":\"wheel\",\"delta\":{}}}", crate::live::quote(&l.name), d as f32 / 120.0));
         true
     }
     /// 图层上的鼠标：按下之后一直跟到松开。不是图层返回假
@@ -716,9 +1006,10 @@ impl App {
         let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         if what == "down" && b == 0 {
             // 按住 Ctrl 点桌面上的小组件是选中它，插件收不到这一下
-            if self.layers[k].deep && held(VK_CONTROL) { self.layer_pick(k); return true; }
-            self.layer_unpick();
+            if self.layers[k].deep && held(VK_CONTROL) { self.bridge.notice(Notice::Pick(self.layers[k].name.clone())); return true; }
+            self.bridge.notice(Notice::Clear);
             self.layer_draw();
+            worker::interactive(true);
         }
         let peers = if self.layers[k].deep && self.layers[k].down && self.layers[k].drag && !held(VK_MENU) { self.layer_peers(k) } else { vec![] };
         let l = &mut self.layers[k];
@@ -754,10 +1045,23 @@ impl App {
             _ => {}
         }
         let (plug, name, off) = (l.plug.clone(), l.name.clone(), l.off);
-        if what == "up" && b == 1 {
-            if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) { let mut m = self.layer_menu(k); m.extend(self.layer_plugin_menu(i, x, y)); self.at_view(p.at, |a| a.toggle(popup::Kind::Menu(m), popup::At::Point(x, y))); }
+        let release = say == "up" && (b == 0 || what == "cancel");
+        if release { worker::interactive(false); }
+        if say == "move" && l.down || release || say == "down" && b == 0 {
+            let screen = l.screen.clone();
+            for item in self.layers.iter_mut().filter(|item| item.plug == plug && (item.name == name || !item.hit)) {
+                if say != "move" { item.follow = Follow::default(); continue; }
+                if item.screen != screen || !item.surf.shown.get() { continue; }
+                if let Some(at) = item.follow.project((x, y), p.size(), item.size) {
+                    let (px, py) = p.pos(at);
+                    if (px, py) != (item.surf.x, item.surf.y) { item.surf.shift(px, py); }
+                }
+            }
         }
-        self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{:.1},\"y\":{:.1},\"button\":{b}{more}}}", crate::live::quote(&name), x - off.0, y - off.1));
+        if what == "up" && b == 1 {
+            self.bridge.notice(Notice::Menu(plug.clone(), x, y));
+        }
+        self.bridge.input(format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{:.1},\"y\":{:.1},\"button\":{b}{more}}}", crate::live::quote(&name), x - off.0, y - off.1));
         if land { self.layer_draw(); }
         true
     }
@@ -768,58 +1072,11 @@ impl App {
     }
     fn layer_peers(&self, k: usize) -> Vec<R> {
         let mon = self.spot_or(&self.layers[k].screen).mon;
-        self.layers.iter().enumerate().filter(|(i, l)| *i != k && self.spot_or(&l.screen).mon == mon && self.layer_fits(l)).map(|(_, l)| R::new(l.at.0, l.at.1, l.size.0, l.size.1)).collect()
-    }
-    pub fn layer_pick(&mut self, k: usize) {
-        if !self.layer_fits(&self.layers[k]) { return; }
-        let now = Instant::now();
-        // 只能和同一块屏上的一起对齐
-        let mon = self.spot_or(&self.layers[k].screen).mon;
-        for i in 0..self.layers.len() {
-            if self.layers[i].pick.is_some() && self.spot_or(&self.layers[i].screen).mon != mon { (self.layers[i].pick, self.layers[i].dirty) = (None, true); }
-        }
-        let l = &mut self.layers[k];
-        (l.pick, l.dirty) = (if l.pick.is_some() { None } else { Some(now) }, true);
-        for l in &mut self.layers { if l.pick.is_some() { l.pick = Some(now); } }
-        self.layer_draw();
-    }
-    fn layer_unpick(&mut self) { for l in &mut self.layers { if l.pick.take().is_some() { l.dirty = true; } } }
-    /// 右键菜单里对齐的那几项
-    fn layer_menu(&self, k: usize) -> Vec<popup::Mi> {
-        let n = self.layers.iter().filter(|l| l.pick.is_some()).count();
-        if n == 0 || !self.layers[k].deep { return vec![]; }
-        let it = |t: &str, how| popup::mi(t, popup::Act::LayerAlign(how));
-        let mut v = vec![];
-        if n > 1 {
-            v.extend([it(t!("layer.left"), 1), it(t!("layer.right"), 2), it(t!("layer.top"), 3), it(t!("layer.bottom"), 4)]);
-            if n > 2 { v.extend([it(t!("layer.down"), 5), it(t!("layer.across"), 6)]); }
-        }
-        v.extend([it(&t!("layer.none", n), 0), popup::sep()]);
-        v
-    }
-    /// 对齐选中的图层，见 align；0 是取消选择
-    pub fn layer_align(&mut self, how: u8) {
-        if self.away() { return self.home(|a| a.layer_align(how)); }
-        if how == 0 { self.layer_unpick(); return self.layer_draw(); }
-        let k: Vec<usize> = (0..self.layers.len()).filter(|i| self.layers[*i].pick.is_some()).collect();
-        let v: Vec<R> = k.iter().map(|i| { let l = &self.layers[*i]; R::new(l.at.0, l.at.1, l.size.0, l.size.1) }).collect();
-        let Some(p) = k.first().map(|i| self.spot_or(&self.layers[*i].screen)) else { return };
-        let (w, h) = p.size();
-        for (i, to) in k.into_iter().zip(align(&v, how)) {
-            let l = &mut self.layers[i];
-            let round = |v: f32, m: f32| (v.clamp(0.0, m.max(0.0)) * 10.0).round() / 10.0;
-            let to = (round(to.0, w - l.size.0), round(to.1, h - l.size.1));
-            (l.pick, l.dirty) = (Some(Instant::now()), true);
-            if close(to, l.at, 0.05) { continue; }
-            l.off = (l.off.0 + to.0 - l.at.0, l.off.1 + to.1 - l.at.1);
-            (l.at, l.place) = (to, Some(to));
-            let (x, y) = p.pos(to);
-            l.surf.shift(x, y);
-            self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"place\",\"x\":{:.1},\"y\":{:.1}}}", crate::live::quote(&l.name), to.0, to.1));
-        }
+        let local = self.layers.iter().enumerate().filter(|(i, l)| *i != k && self.spot_or(&l.screen).mon == mon && self.layer_fits(l)).map(|(_, l)| R::new(l.at.0, l.at.1, l.size.0, l.size.1));
+        let other = self.peers.values().flatten().filter(|l| l.hit && l.deep && self.spot_or(&l.screen).mon == mon);
+        local.chain(other.map(|l| R::new(l.x,l.y,l.w,l.h))).collect()
     }
 }
-/// 遍历 Win32 顶层窗口链表，返回从最前（0）到最后的实时 Z 序排名
 fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
     let mut map = std::collections::HashMap::with_capacity(128);
     unsafe {
@@ -892,6 +1149,31 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 mod tests {
     use super::*;
     #[test]
+    fn drag_follows_latest_cursor_without_replaying_old_positions() {
+        let mut f = Follow::default();
+        let (screen, size) = ((1280., 720.), (72., 72.));
+        f.observe((100., 80.), (64., 72.));
+        assert_eq!(f.project((180., 120.), screen, size), None);
+        f.observe((110., 90.), (74., 82.));
+        // 回复还在路上时指针已经到了 180,120，下一帧不能倒退到 74,82。
+        assert_eq!(f.project((180., 120.), screen, size), Some((144., 112.)));
+        f.observe((119., 94.), (83., 86.));
+        assert_eq!(f.project((188., 130.), screen, size), Some((152., 122.)));
+        assert_eq!(f.project((1290., 300.), screen, size), None);
+        // 脚本改成吸附或限制范围后，它自己的位置立即生效。
+        f.observe((210., 150.), (90., 140.));
+        assert_eq!(f.project((220., 160.), screen, size), None);
+        assert!(f.display.is_none());
+    }
+    #[test]
+    fn drag_ignores_clicks_and_stationary_widgets() {
+        let mut f = Follow::default();
+        for x in [30., 30., 30.5, 50., 70.] {
+            f.observe((x, 30.), (10., 10.));
+            assert!(f.project((90., 40.), (800., 600.), (90., 50.)).is_none());
+        }
+    }
+    #[test]
     fn reel_keeps_only_matching_frames() {
         let pic = |n: f32| vec![Op::Sprite([0.0, 0.0, 9.0, 9.0, 8.0, 6.0, n], "a.png".into(), 0.0)];
         let size = (2, 1);
@@ -943,11 +1225,112 @@ mod tests {
         assert!(a.update(&Put { material: Some(None), alpha: Some(None), blur: Some(Some(1.0)), ..Default::default() }));
         assert_eq!(a.resolve(&c), ((SOLID, 0.9), 1.0));
     }
+    #[test]
+    fn slow_layer_yields_without_losing_the_next_update() {
+        let mut plan = Schedule::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        plan.finish(now, now + ms(2));
+        assert!(plan.ready(now + ms(2)));
+        plan.finish(now, now + ms(10));
+        assert!(!plan.ready(now + ms(18)));
+        assert!(plan.ready(now + ms(30)));
+        plan.finish(now, now + ms(150));
+        assert!(plan.ready(now + ms(200)));
+    }
+    #[test]
+    fn only_large_pass_through_layers_use_composition() {
+        assert!(Layer::overlay(false, false, (2048., 1280.), 1.25));
+        assert!(!Layer::overlay(true, false, (2048., 1280.), 1.25));
+        assert!(!Layer::overlay(false, true, (2048., 1280.), 1.25));
+        assert!(!Layer::overlay(false, false, (1., 1.), 1.25));
+        let pic = canvas::parse("sprite 0 0 160 160 4 4 0 cat.png");
+        assert!(Reel::fits(&pic, (320, 320)));
+        let mut r = Reel::default();
+        for i in 0..20 {
+            r.put(&canvas::parse(&format!("sprite 0 0 160 160 5 4 {i} cat.png")), vec![7], (320, 320), vec![1; 320*320*4]);
+        }
+        assert_eq!(r.0.len(), 12);
+    }
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn overlay_keeps_alpha_and_click_through_on_fallback() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        let class = windows::core::w!("STATIC");
+        let mut s = Surface::overlay(&g, class, 1.25).unwrap();
+        assert!(s.direct());
+        s.shown.set(true);
+        let mut snapshots = vec![];
+        for _ in 0..2 {
+            s.place(-9000, -9000, 400, 320);
+            let draw = |g: &Gfx| g.fill(R::new(20., 20., 100., 100.), 5., rgba(0xFF8040, 0.6));
+            if s.direct() {
+                assert!(s.draw_overlay(&g, 180, draw) && s.direct());
+            } else {
+                assert!(s.try_draw_in(&g, 180, None, draw));
+            }
+            let ex = unsafe { GetWindowLongW(s.hwnd, GWL_EXSTYLE) } as u32;
+            let flags = (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE).0;
+            assert_eq!(ex & flags, flags);
+            assert!(!unsafe { IsWindowVisible(s.hwnd) }.as_bool());
+            let px = s.test_pixels();
+            assert_eq!(px[3], 0);
+            assert_eq!(px[4 * (400 * 50 + 50) + 3], 153);
+            snapshots.push(px);
+            s.layered();
+            assert!(!s.direct());
+        }
+        assert_eq!(snapshots[0].iter().zip(&snapshots[1]).filter(|(a,b)| a != b).count(), 0);
+    }
+
+    /// 同一线程、同一设备交替画顶栏、Dock、展开的岛和全屏图层。仅测提交开销，不要求特定显卡速度。
+    #[cfg(not(feature = "shot"))]
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn overlay_desktop_profile() {
+        let g = Gfx::new(RENDER_GPU).unwrap();
+        assert_eq!(g.kind, RENDER_GPU);
+        let class = windows::core::w!("STATIC");
+        let hidden = |mut s: Surface, w, h| {
+            s.shown.set(true);
+            s.place(-9000, -9000, w, h);
+            s
+        };
+        let ui = [(2560, 58), (1560, 122), (650, 460)]
+            .map(|(w, h)| hidden(Surface::bare(class, false, 1.).unwrap(), w, h));
+        let image = g.bitmap(2048, &vec![180; 2048 * 2048 * 4]).unwrap();
+        for direct in [false, true] {
+            let mut layer = hidden(if direct { Surface::overlay(&g, class, 1.).unwrap() }
+                else { Surface::bare(class, false, 1.).unwrap() }, 2560, 1600);
+            let mut times = vec![];
+            let mut skipped = 0;
+            for frame in 0..121 {
+                let start = Instant::now();
+                let paint = |g: &Gfx| g.image(&image, R::new(-(frame as f32), 0., 3000., 1600.), 0.9);
+                if !direct && frame % 5 == 0 { assert!(layer.try_draw_in(&g, 255, None, paint)); }
+                for s in &ui {
+                    let rect = R::new(0., 0., s.w as f32, s.h as f32);
+                    assert!(s.try_draw_in(&g, 255, None, |g| g.fill(rect, 12., rgba(0x243650, 0.9))));
+                }
+                if direct && frame % 5 == 0 && !layer.draw_overlay(&g, 255, paint) { skipped += 1; }
+                if frame > 0 && frame % 5 == 0 { times.push(start.elapsed().as_micros()); }
+                std::thread::sleep(Duration::from_micros(8333).saturating_sub(start.elapsed()));
+            }
+            assert_eq!(layer.direct(), direct);
+            assert!(skipped < 25);
+            assert!(!unsafe { IsWindowVisible(layer.hwnd) }.as_bool());
+            times.sort_unstable();
+            println!("direct={direct} n={} skipped={skipped} p50_us={} p95_us={} max_us={}",
+                times.len(), times[times.len()/2], times[times.len()*95/100], times.last().unwrap());
+        }
+    }
+
     fn test_layer() -> Layer {
         Layer {
             takes_files:false, opacity:1., zoom:1., rotation:0., appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
             draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),
-            grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None,
+            grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, follow: Default::default(), off: (0.0, 0.0), place: None, pick: None, hid: None,
         }
     }
     #[test]
@@ -986,14 +1369,15 @@ mod tests {
     /// 释放后窗口不会露出来，要画的还在
     #[test]
     fn resting_keeps_the_content() {
+        let g = Gfx::new(RENDER_OLD).unwrap();
         let mut l = test_layer();
         l.surf.place(-9000, -9000, 300, 200);
         assert_eq!(l.surf.pixels().unwrap().len(), 300 * 200 * 4);
-        l.rest();
+        l.rest(&g);
         assert_eq!((l.surf.pixels().unwrap().len(), l.dirty, l.size, l.draw.len(), l.surf.shown.get()), (4, true, (300.0, 200.0), 1, false));
         // 再来一次什么也不做
         l.dirty = false;
-        l.rest();
+        l.rest(&g);
         assert!(!l.dirty);
     }
     #[test]

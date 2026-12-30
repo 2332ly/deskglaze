@@ -410,6 +410,7 @@ impl App {
     }
 
     pub fn panel(&self, g: &Gfx, p: &Popup, id: &str, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let _owner = crate::raster::owner(id);
         let Some(q) = self.plugins.list.iter().find(|p| p.id == id) else { return (280.0, 60.0, 0.0) };
         let v = q.els();
         let [el, _, er, _] = self.edges();

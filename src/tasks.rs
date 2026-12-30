@@ -1559,6 +1559,8 @@ fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u
 
 /// 关闭窗口预览时，动画帧不入库、不落盘。
 static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 全屏或录屏只暂停采集，现有预览仍可查看和保存。
+static SHOTS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 留下来的预览帧：窗口 → (宽, 高, 像素)
 type Shot = (u32, u32, std::sync::Arc<Vec<u8>>);
 static SHOTS: std::sync::Mutex<Option<HashMap<isize, Shot>>> = std::sync::Mutex::new(None);
@@ -1569,12 +1571,20 @@ fn shots_gen() -> u32 { SHOTS_GEN.load(std::sync::atomic::Ordering::SeqCst) }
 /// 存一帧；开关关着、或从开始抓到现在动过，就不存
 fn put_shot(h: isize, gen: u32, s: (u32, u32, Vec<u8>)) -> bool {
     let mut g = SHOTS.lock().unwrap();
-    if !shots_enabled() || gen != shots_gen() { return false; }
+    if !can_capture() || gen != shots_gen() { return false; }
     g.get_or_insert_with(HashMap::new).insert(h, (s.0, s.1, s.2.into()));
     true
 }
 
 pub fn shots_enabled() -> bool { SHOTS_ON.load(std::sync::atomic::Ordering::SeqCst) }
+pub fn can_capture() -> bool { shots_enabled() && !SHOTS_PAUSED.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// 暂停时撤掉排队的任务，已经在等目标窗口重画的旧请求即使在恢复后返回也不能覆盖缓存。
+pub fn pause_shots(paused: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if SHOTS_PAUSED.swap(paused, SeqCst) == paused || !paused { return; }
+    SHOTS_GEN.fetch_add(1, SeqCst);
+}
 
 fn remove_shots_file(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
@@ -1605,7 +1615,7 @@ fn who_of(h: isize) -> Who {
 /// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
 pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
     let gen = shots_gen();
-    if !shots_enabled() { return false; }
+    if !can_capture() { return false; }
     if h == 0 || sw < 16 || sh < 16 || row_pitch < (sw * 4) as usize || src.len() < (sh as usize - 1) * row_pitch + (sw * 4) as usize { return false; }
     let (mut opaque, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, sw, 0u32, sh, 0u32);
     for y in 0..sh {
@@ -2104,6 +2114,25 @@ mod tests {
     }
 
     static SHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pause_keeps_cache_and_rejects_late_shots() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _guard = SHOT_TEST_LOCK.lock().unwrap();
+        let prev = SHOTS_ON.swap(true, SeqCst);
+        let id = -837;
+        let old = shots_gen();
+        seed_preview(id, 1, 1, vec![7; 4]);
+        pause_shots(true);
+        assert!(shots_enabled() && !can_capture());
+        assert!(!put_shot(id, shots_gen(), (1, 1, vec![8; 4])));
+        pause_shots(false);
+        assert!(!put_shot(id, old, (1, 1, vec![9; 4])));
+        assert_eq!(shot(id, |_, _, p| p[0]), Some(7));
+        assert!(put_shot(id, shots_gen(), (1, 1, vec![10; 4])));
+        keep_shots(|h| h != id);
+        SHOTS_ON.store(prev, SeqCst);
+    }
 
     #[test]
     fn shot_callback_releases_cache_lock_and_keeps_pixels_alive() {

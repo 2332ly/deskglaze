@@ -233,6 +233,8 @@ impl Host {
 }
 impl Plugin {
     pub fn is_provider(&self) -> bool { self.ext.island.is_some() }
+    // 保持原来的图层联动范围。显式隔离的插件和灵动岛提供方不参与旧版联动。
+    pub(super) fn share_layers(&self) -> bool { self.may("layer") && !self.ext.isolated && !self.is_provider() }
     pub fn active_for(&self, provider: Option<&str>) -> bool {
         self.on && (!self.is_provider() || provider == Some(self.id.as_str()))
     }

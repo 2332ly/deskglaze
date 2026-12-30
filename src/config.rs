@@ -115,7 +115,7 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
         pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool, /** 这块屏底边留着的系统任务栏有多高，不存盘（见 view.rs） */ pub under: f32 }
         impl Default for Opts {
             fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false, under: 0.0 } }
@@ -140,6 +140,7 @@ opts! {
     flag {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
         sound_folded = false, mixer_open = false,
+        recording_mode = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
@@ -308,6 +309,8 @@ pub struct Config {
 }
 impl Opts {
     pub fn genie_enabled(&self) -> bool { self.genie && (self.genie_min || self.genie_open || self.genie_close || self.genie_tray) }
+    /// 录屏选区消失后也要保持暂停，直到用户手动关闭。全屏与窗口动画沿用同一套多屏判断。
+    pub fn pause_capture(&self, game: bool, any_full: bool) -> bool { self.recording_mode || game || any_full }
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
 impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
@@ -925,11 +928,14 @@ mod tests {
     #[test]
     fn compatibility_and_slot_screen_round_trip() {
         let mut c = Config::default();
-        assert!(c.game_mode && c.slot_screen.is_empty());
+        assert!(c.game_mode && c.slot_screen.is_empty() && !c.recording_mode);
+        assert!(!c.pause_capture(false, false));
+        assert!(c.pause_capture(false, true) && c.pause_capture(true, false));
+        c.recording_mode = true;
         c.game_mode = false;
         c.slot_screen = r"\\?\DISPLAY#ABC#2".into();
         let saved = Config::parse(&c.text());
-        assert!(!saved.game_mode);
+        assert!(!saved.game_mode && saved.recording_mode && saved.pause_capture(false, false));
         assert_eq!(saved.slot_screen, c.slot_screen);
     }
     #[test]

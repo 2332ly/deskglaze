@@ -158,7 +158,7 @@ pub fn run() {
         a.bar.surf.save(&out.join(format!("{n}-bar.bmp")));
         a.dock.surf.save(&out.join(format!("{n}-dock.bmp")));
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
-        for l in &a.layers { l.surf.save(&out.join(format!("{n}-layer-{}.bmp", l.name))); }
+        for l in &a.layers { a.save_plugin_surface(l, &out.join(format!("{n}-layer-{}.bmp", l.name))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
         // 横幅和右键菜单不会同时出现，存在同一层；若有级联二级菜单一并保存
@@ -660,7 +660,7 @@ pub fn run() {
             "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
             "laymenu" => {
                 let mut at = None;
-                with(|a| at = a.layers.iter().find(|l| l.plug == v).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2)));
+                with(|a| at = a.layers.iter().find(|l| l.plug == v).map(|l| (l.hwnd, l.x + l.w / 2, l.y + l.h / 2)));
                 let Some((h, x, y)) = at else { say(format!("没有图层 {v}")); continue };
                 *CURSOR.lock().unwrap() = Some((x, y));
                 with(|a| { a.layer_mouse(h, "down", 1); });
@@ -745,13 +745,13 @@ pub fn run() {
                 with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
             }
             // 插件的图层都在哪、多大
-            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, (l.surf.x, l.surf.y), l.surf.w, l.surf.h, l.surf.scale, l.surf.shown.get())).collect::<Vec<_>>()))),
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, (l.x, l.y), l.w, l.h, l.scale, l.shown)).collect::<Vec<_>>()))),
             // 拖桌面小组件：laydrag:插件/横,竖（逻辑像素）；laypick:插件,插件 选中；layalign:方式 对齐
             "laydrag" => {
                 let (id, d) = v.split_once('/').unwrap_or((v, "0,0"));
                 let (dx, dy) = d.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0f32), y.parse().unwrap_or(0.0f32))).unwrap_or_default();
                 let mut at = None;
-                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2, a.scale)));
+                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.hwnd, l.x + l.w / 2, l.y + l.h / 2, a.scale)));
                 let Some((h, x, y, k)) = at else { say(format!("没有图层 {id}")); continue };
                 for i in 0..=14 {
                     let t = (i as f32 / 12.0).min(1.0) * k;
@@ -775,7 +775,7 @@ pub fn run() {
             // 对插件做一个动作：plugact:标识/动作
             "plugact" => { let (id, x) = v.split_once('/').unwrap_or((v, "")); with(|a| a.plugins.act(a.ctl, id, x, "")); pump(900); }
             // 图层收滚轮：layerwheel:名字/格数
-            "layerwheel" => { let (n, d) = v.split_once('/').unwrap_or((v, "1")); let mut h = 0; with(|a| h = a.layers.iter().find(|l| l.name == n).map_or(0, |l| l.surf.hwnd.0 as isize)); emit(Ev::Wheel(h, d.parse::<i32>().unwrap_or(1) * 120)); pump(400); }
+            "layerwheel" => { let (n, d) = v.split_once('/').unwrap_or((v, "1")); let mut h = 0; with(|a| h = a.layers.iter().find(|l| l.name == n).map_or(0, |l| l.hwnd)); with(|a| a.plugin_wheel(h, d.parse::<i32>().unwrap_or(1) * 120)); pump(400); }
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们
@@ -1118,7 +1118,7 @@ pub fn run() {
                 let mut on = false;
                 while !on && t.elapsed() < Duration::from_secs(12) { pump(4); with(|a| on = a.dock.poked() > 0); }
                 say(format!("拨了={on}，等了 {} ms", t.elapsed().as_millis()));
-                for k in 0..12 { with(|a| { a.dock.surf.save(&out.join(format!("{v}{k:02}-dock.bmp"))); for l in &a.layers { l.surf.save(&out.join(format!("{v}{k:02}-layer.bmp"))); } }); pump(50); }
+                for k in 0..12 { with(|a| { a.dock.surf.save(&out.join(format!("{v}{k:02}-dock.bmp"))); for l in &a.layers { a.save_plugin_surface(l, &out.join(format!("{v}{k:02}-layer.bmp"))); } }); pump(50); }
                 pump(700);
                 with(|a| say(format!("停稳: 还在晃的={} 动画={}", a.dock.poked(), a.dock.moving(&a.cfg))));
             }

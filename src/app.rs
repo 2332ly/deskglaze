@@ -116,6 +116,9 @@ static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new
 #[derive(Clone, Default)]
 pub struct Info { pub wifi: Option<bool>, pub ssid: Option<String>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32>, /** 蓝牙外设的电量 */ pub gear: Vec<crate::gear::Gear> }
 pub static INFO: Mutex<Option<Info>> = Mutex::new(None);
+
+// 窗口预览通过 DWM 获取。
+
 /// 缓存按 16px 分档，覆盖悬浮动画的最大尺寸；小屏沿用原先的内存预算。
 pub fn app_pixels(icon: f32, scale: f32, fx: u8) -> i32 {
     let zoom = match fx { 1 => 1.04, 2 => 1.10, 3 => 1.0, _ => 1.17 };
@@ -159,7 +162,9 @@ fn pics_over(v: &[Pic], max: usize, live: impl Fn(&str) -> bool, open: bool) -> 
     if sum <= max { return vec![]; }
     let mut last: HashMap<&str, u128> = HashMap::new();
     for p in v.iter().filter(|p| p.now) { let l = last.entry(p.file).or_insert(p.idle); *l = p.idle.min(*l); }
-    let mut o: Vec<(u8, std::cmp::Reverse<u128>, usize)> = v.iter().enumerate().filter(|(_, p)| p.idle >= 10_000).filter_map(|(i, p)| {
+    let mut o: Vec<(u8, std::cmp::Reverse<u128>, usize)> = v.iter().enumerate().filter_map(|(i, p)| {
+        // 全屏动画的精灵图一张就有 16 MiB。超预算时只给已经切走的大图留半秒。
+        if p.idle < (if !open && p.bytes >= 8 << 20 { 500 } else { 10_000 }) { return None; }
         let at = if !p.now { 0 } else if p.idle > last[p.file] + 2000 { 1 } else if live(p.file) || open && p.idle < 120_000 { return None } else { 2 };
         Some((at, std::cmp::Reverse(p.idle), i))
     }).collect();
@@ -206,6 +211,10 @@ impl AppFrames {
 
 type IconRequest = (String, String, isize, i32, bool);
 
+struct PictureUse { last: Instant, layer_only: bool }
+#[derive(Default)]
+struct IconUpdates { apps: bool, other: bool, shop: bool, layers: bool, more: bool }
+
 pub struct Icons {
     ctl: HWND,
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
@@ -224,7 +233,7 @@ pub struct Icons {
     /// 刚关掉的面板用的 (底板开关, 缓存)，和磁盘上的一样，到期释放
     spare: RefCell<Option<(u8, Cache)>>,
     /// 图片（PIC）上次画的时间。加载中保留时间，失败后只保留 map 里的空位。
-    drawn: RefCell<HashMap<String, Instant>>,
+    drawn: RefCell<HashMap<String, PictureUse>>,
     /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 低位是底板开关，高位是图标尺寸档位。
@@ -234,7 +243,7 @@ pub struct Icons {
     app_frames: RefCell<AppFrames>,
 }
 impl Icons {
-    fn new(ctl: HWND) -> Icons {
+    pub(crate) fn new(ctl: HWND) -> Icons {
         let (tx, rx) = channel::<IconRequest>();
         let ui = ctl.0 as isize;
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
@@ -414,22 +423,23 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        match self.picture(file, size) { AppIcon::Ready(b) => Some(b), _ => None }
+        match self.picture(file, size, false) { AppIcon::Ready(b) => Some(b), _ => None }
     }
     /// 不另存失败列表。图片键包含修改时间，文件改变或占位被淘汰后自然重新排队。
-    pub(crate) fn picture(&self, file: &str, size: i32) -> AppIcon {
+    pub(crate) fn picture(&self, file: &str, size: i32, layer: bool) -> AppIcon {
         let (t, max_dim) = self.pic_stamp(file);
         let size = size.min(max_dim);
         let k = format!("{PIC}{size}:{t}:{file}");
         let mut d = self.drawn.borrow_mut();
         if let Some(slot) = self.map.borrow().get(&k) {
-            let Some(last) = d.get_mut(&k) else { return AppIcon::Missing };
-            *last = Instant::now();
+            let Some(usage) = d.get_mut(&k) else { return AppIcon::Missing };
+            usage.last = Instant::now();
+            usage.layer_only &= layer;
             return slot.clone().map_or(AppIcon::Wait, AppIcon::Ready);
         }
         self.map.borrow_mut().insert(k.clone(), None);
         if self.tx.send((k.clone(), file.into(), 0, size, false)).is_err() { return AppIcon::Missing; }
-        d.insert(k, Instant::now());
+        d.insert(k, PictureUse { last: Instant::now(), layer_only: layer });
         AppIcon::Wait
     }
     fn finish_load(&self, key: &str, bitmap: Option<ID2D1Bitmap>) {
@@ -441,14 +451,14 @@ impl Icons {
     fn pic_bytes(k: &str, b: &Option<ID2D1Bitmap>) -> usize { b.as_ref().filter(|_| k.starts_with(PIC)).map_or(0, |b| { let s = unsafe { b.GetPixelSize() }; s.width as usize * s.height as usize * 4 }) }
     /// 图片占得太多了，该清一清
     fn pics_full(&self) -> bool { self.map.borrow().iter().map(|(k, b)| Self::pic_bytes(k, b)).sum::<usize>() > PICS }
-    fn pics_trim(&self, live: &[String], open: bool) {
+    pub(crate) fn pics_trim(&self, live: &[String], open: bool) {
         let gone: Vec<String> = {
             let (map, drawn, stamp) = (self.map.borrow(), self.drawn.borrow(), self.stamp.borrow());
             let v: Vec<(&String, Pic)> = map.iter().filter_map(|(k, b)| {
                 let (t, file) = k.strip_prefix(PIC)?.split_once(':')?.1.split_once(':')?;
                 let bytes = Self::pic_bytes(k, b);
                 // 没解好的不占地方
-                (bytes > 0).then(|| (k, Pic { file, now: stamp.get(file).is_none_or(|s| s.1.to_string() == t), bytes, idle: drawn.get(k).map_or(u128::MAX / 2, |d| d.elapsed().as_millis()) }))
+                (bytes > 0).then(|| (k, Pic { file, now: stamp.get(file).is_none_or(|s| s.1.to_string() == t), bytes, idle: drawn.get(k).map_or(u128::MAX / 2, |d| d.last.elapsed().as_millis()) }))
             }).collect();
             let (keys, v): (Vec<_>, Vec<_>) = v.into_iter().unzip();
             pics_over(&v, PICS, |f| live.iter().any(|l| l == f), open).into_iter().map(|i| keys[i].clone()).collect()
@@ -515,16 +525,24 @@ impl Icons {
         }
     }
     /// 返回 (有应用列表的图标, 有其他图标, 有商店的图片, 还有没传完的)
-    fn drain(&self, g: &Gfx) -> (bool, bool, bool, bool) {
+    pub(crate) fn drain_layer_pics(&self, g: &Gfx) -> bool { self.drain(g).more }
+    fn drain(&self, g: &Gfx) -> IconUpdates {
         ICON_NOTED.store(false, SeqCst);
-        let mut r = (false, false, false);
+        let mut r = IconUpdates::default();
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
         let (t0, mut all) = (Instant::now(), std::mem::take(&mut *LOADED.lock().unwrap()).into_iter());
         while let Some((k, p)) = all.next() {
             // 预热只需要 FRESH，已关面板的请求也不必再上传到显卡。
             if !self.map.borrow().contains_key(&k) { continue; }
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
-            if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
+            if let Some(t) = k.strip_prefix(APP) {
+                r.apps = true;
+                if b.is_none() { self.none.borrow_mut().insert(t.into()); }
+            } else if self.drawn.borrow().get(&k).is_some_and(|usage| usage.layer_only) {
+                r.layers = true;
+            } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) {
+                r.shop = true;
+            } else { r.other = true; }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
             self.finish_load(&k, b);
@@ -533,10 +551,11 @@ impl Icons {
         let rest: Vec<_> = all.collect();
         if !rest.is_empty() {
             LOADED.lock().unwrap().splice(0..0, rest);
-            return (r.0, r.1, r.2, true);
+            r.more = true;
+            return r;
         }
         self.warm_done();
-        (r.0, r.1, r.2, false)
+        r
     }
     /// 设置里小样用的应用图标。look 是配色方式，accent 是染色用的颜色，与正用着的配色无关
     pub fn card(&self, look: u8, tile: bool, accent: u32, key: &str, target: &str, win: isize) -> Option<ID2D1Bitmap> {
@@ -594,7 +613,7 @@ pub struct App {
     pub haul: Option<crate::haul::Drag>,
     pub spring: Option<crate::drop::Spring>,
     /// 插件放在屏幕上的画布
-    pub layers: Vec<crate::layer::Layer>,
+    pub layers: Vec<crate::layer::Remote>,
     /// 开始菜单最近一次出现
     start_at: Instant,
     pub st: Status,
@@ -615,10 +634,9 @@ pub struct App {
     fit_on: bool,
     /// 刚退出全屏，插件还没恢复
     back: bool,
-    /// 有小组件等着重画
-    pub layer_due: bool,
     pub wins: Vec<Win>,
     pub fg: isize,
+    capture_paused: Option<bool>,
     game: crate::compat::Foreground,
     pub mru: Vec<isize>,
     pub flash: HashSet<isize>,
@@ -824,7 +842,7 @@ fn import_pins() -> Vec<Pin> {
 }
 
 /// 把外观设置同步到绘图层
-fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
+pub(crate) fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
     g.dark = c.dark();
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
@@ -998,6 +1016,7 @@ pub(crate) struct Obstruction {
 }
 
 impl Obstruction {
+    pub(crate) fn remote(hwnd: HWND, bounds: RECT) -> Self { Self { hwnd, bounds, monitor: None } }
     pub(crate) fn new(s: &Surface) -> Self {
         Self { hwnd: s.hwnd, bounds: s.bounds(), monitor: None }
     }
@@ -1119,7 +1138,6 @@ impl App {
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         a.calendar_timer();
-        crate::watch_windows(&a.cfg, true);
         fx::desktop_clicks(a.cfg.desk_dbl);
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
@@ -1141,7 +1159,8 @@ impl App {
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
-            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
+            capture_paused: None,
+            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
@@ -1372,7 +1391,9 @@ impl App {
         let fill = self.dock_fill();
         let bar = self.shows_plugs() || fill;
         self.plugins.theme(self.g.dark);
+        self.publish_displays();
         let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar, self.cfg.tray_host);
+        if !self.plugins.born.is_empty() { self.layer_clean(); }
         if std::mem::take(&mut self.plugins.watches_removed) {
             self.session_watch();
             self.sync_clip_watch();
@@ -1520,7 +1541,7 @@ impl App {
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
         let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
-        look(&mut self.g, &self.cfg, &mut self.layers);
+        look(&mut self.g, &self.cfg, &mut []);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
@@ -1558,7 +1579,7 @@ impl App {
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
-        crate::watch_windows(&n, !self.game.active);
+        self.sync_capture(true);
         if n.tray_blink != old.tray_blink || n.tray_host != old.tray_host { self.update_tray_blink(false); }
         fx::desktop_clicks(n.desk_dbl);
         if old.desk_dbl && !n.desk_dbl { crate::desk::restore_visibility(None); }
@@ -1727,6 +1748,7 @@ impl App {
         // 设置窗口可能是直接用显卡上屏的：画布换了，窗口也换一个
         self.prefs_rebuild();
         self.icons.clear();
+        crate::raster::reset();
         self.switcher_cache = None;
         self.switcher.clear_bitmaps();
         self.each(|a| { a.bar.tray.borrow_mut().clear(); a.dock.forget_cover(); });
@@ -2222,13 +2244,7 @@ impl App {
             // 藏起来以后把玻璃收掉：留着的话，退出全屏时会先按原来的位置闪一下空底板，再滑出来
             if full { for s in [&a.bar.surf, &a.dock.surf] { s.glass(None, 0.0, 0.0); } }
         });
-        let (main, rest) = (self.full_win, &self.rest);
-        if self.game.update(self.cfg.game_mode, |id| id == main || rest.iter().any(|v| v.full_win == id)) {
-            let resume = !self.game.active;
-            crate::watch_windows(&self.cfg, resume);
-            fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
-            if !resume { fx::tend(&[]); }
-        }
+        self.sync_capture(false);
         if !any { return; }
         self.over();
         // 每块屏都全屏时插件全部暂停。退出后等顶栏、Dock 滑到位再一起恢复，不和动画抢时间
@@ -2237,6 +2253,22 @@ impl App {
             self.island_full_changed();
             self.anim();
         }
+    }
+
+    /// 动画和预览共用全局资源。任一屏全屏时，撤下动画监听并通知动画线程释放捕获会话。
+    /// 每次都重算暂停条件，覆盖启动时已全屏、同一窗口切换全屏及断开副屏。
+    fn sync_capture(&mut self, settings_changed: bool) {
+        let (main, rest) = (self.full_win, &self.rest);
+        let game_changed = self.game.update(self.cfg.game_mode, |id| id == main || rest.iter().any(|v| v.full_win == id));
+        if settings_changed || game_changed || self.capture_paused.is_none() {
+            notify::preview::watch(&self.cfg, !self.game.active);
+        }
+        let paused = self.cfg.pause_capture(self.game.active, self.any_full());
+        if self.capture_paused.replace(paused) == Some(paused) && !settings_changed { return; }
+        tasks::pause_shots(paused);
+        crate::watch_windows(&self.cfg, !paused);
+        fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
+        if paused { fx::tend(&[]); }
     }
 
     fn update_tray_blink(&mut self, tick: bool) {
@@ -2309,7 +2341,7 @@ impl App {
                 let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
-        self.fanning || self.relay || self.relay_dock || self.layer_due || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
+        self.fanning || self.relay || self.relay_dock || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
     }
 
     /// 开着的各个面板
@@ -2329,7 +2361,6 @@ impl App {
         if self.fades().any(|p| p.restless() || p.fading()) || self.prefs_moving() || self.relay || self.relay_dock || self.dock.moving(&self.cfg) || self.bar.moving(&self.cfg.o, false) {
             sys::MOVED.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.layer_due { self.home(|a| a.layer_frame()); }
         if self.g.lost.get() { self.repaint(); }
         if self.g.grew() { self.timer(T_SLIM, SLIM_MS); }
         crate::fade::tick();
@@ -2517,7 +2548,7 @@ impl App {
             Ev::Timer(T_GLANCE) => { self.untimer(T_GLANCE); self.on_pop(|a| a.glance_show()); }
             Ev::Timer(T_PEEK) => { self.untimer(T_PEEK); self.each(|a| if std::mem::take(&mut a.dock.peek) { a.dock.dirty = true; }); }
             Ev::Born(h) => match self.refresh_soon() { Some(n) => self.born_wait.push((h, n)), None => self.born_open(h) },
-            Ev::Drag(h) => if self.cfg.wobble && self.fx_ok() { let _ = fx::send(fx::Cmd::Drag(h)); },
+            Ev::Drag(h) => if self.cfg.wobble && !self.cfg.recording_mode && self.fx_ok() { let _ = fx::send(fx::Cmd::Drag(h)); },
             Ev::Shell(c, h) => {
                 if c & 0xFFFF == 1 {
                     self.no_fx.retain(|x| *x != h);
@@ -2753,7 +2784,7 @@ impl App {
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
-                look(&mut self.g, &self.cfg, &mut self.layers);
+                look(&mut self.g, &self.cfg, &mut []);
                 self.plugins.theme(self.g.dark);
                 if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
                 self.layer_redraw();
@@ -2787,7 +2818,6 @@ impl App {
                 if h == self.bar.surf.hwnd.0 as isize { self.bar_down(0, x, y, true); } else if self.on_title(x, y) { self.run(Act::Win(2)); } else { self.on_down(h, 0, x, y); }
             }
             Ev::Wheel(h, d) => {
-                if self.layer_wheel(h, d) { return; }
                 if h == self.bar.surf.hwnd.0 as isize {
                     match self.cfg.bar_wheel {
                         0 => self.wheel_volume(d),
@@ -2818,7 +2848,6 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.haul.as_ref().is_some_and(|d| d.owner == h) { self.haul_cancel(); self.close_pop_ex(false); return; }
-                if self.layer_mouse(h, "cancel", 0) { return; }
                 if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }
                 if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
                     let _ = self.finish_prefs();
@@ -2835,9 +2864,7 @@ impl App {
             } else if self.is_pop(h) { self.apps_shell_drop(targets, x, y); },
             Ev::Drop(h,f,x,y)=>{
                 if h==self.dock.surf.hwnd.0 as isize {self.dock_drop(f,x,y);}
-                else if let Some(l)=self.layers.iter().find(|l|l.surf.hwnd.0 as isize==h&&l.takes_files){
-                    self.plugins.file_drop(&l.plug,&l.name,&f);
-                }else if self.pop.as_ref().is_some_and(|p|p.surf.hwnd.0 as isize==h){
+                else if self.pop.as_ref().is_some_and(|p|p.surf.hwnd.0 as isize==h){
                     if let Some(id)=self.panel_id(){self.plugins.file_drop(&id,"panel",&f);}
                 }else if self.island.as_ref().is_some_and(|i|i.surf.hwnd.0 as isize==h){
                     if !self.isle_plug().is_some_and(|id|self.plugins.file_drop(&id,"island",&f)){self.isle_drop(f)}
@@ -3130,7 +3157,7 @@ impl App {
             NOTE_WALL => {
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
-                    look(&mut self.g, &self.cfg, &mut self.layers);
+                    look(&mut self.g, &self.cfg, &mut []);
                     if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
                 }
                 self.draw_prefs();
@@ -3190,16 +3217,15 @@ impl App {
             }
             NOTE_ICON => {
                 // 商店的图片一次来几十张，只有设置窗口用得上，不要连累 Dock、顶栏和小组件重画
-                let (apps, other, shop, more) = self.icons.drain(&self.g);
+                let IconUpdates { apps, other, shop, layers, more } = self.icons.drain(&self.g);
                 // 用定时器接着来：消息排在绘制前面，直接再发一条会一口气传完
                 if more { self.timer(T_MORE, 1); }
-                if (other || shop) && self.icons.pics_full() {
+                if (other || shop || layers) && self.icons.pics_full() {
                     let (live, open) = (self.live_pics(), self.pop.is_some() || self.prefs.is_some() || self.rest.iter().any(|v| v.pop.is_some()));
                     self.icons.pics_trim(&live, open);
                 }
                 if other { self.dirty_docks(); if !self.cfg.icons.is_empty() || !self.arts.is_empty() || self.shows("tasks") || self.shows("ime") { self.dirty_bars(); } }
                 if other || shop { self.prefs_soon(); }
-                if other { self.home(|a| a.layer_draw()); }
                 if other && self.isle_pic_due() { self.island_draw(); }
                 // 图标陆续到达，攒一批再重绘整个面板
                 if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
@@ -3303,7 +3329,11 @@ impl App {
                     if frame { self.island_update(); self.anim(); }
                     if hints_dirty { self.draw_prefs(); }
                 }
-                if !self.plugins.puts.is_empty() { self.layer_put(); }
+                if std::mem::take(&mut self.plugins.canvas_ready) {
+                    self.island_draw();
+                    self.on_pop(|a| if a.panel_id().is_some() { a.pop_soon(); });
+                }
+                if !self.plugins.windows.is_empty() { self.layer_put(); }
                 self.dock_pokes();
                 if dirty && self.pop.is_none() {
                     let live = self.live_pics();
@@ -3345,7 +3375,7 @@ impl App {
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()
     }
-    pub fn genie_ok(&self) -> bool { self.cfg.genie_enabled() && self.fx_ok() }
+    pub fn genie_ok(&self) -> bool { !self.cfg.recording_mode && self.cfg.genie_enabled() && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.cfg.genie_min && self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         tasks::minimize(h);
@@ -3494,9 +3524,12 @@ mod tests {
         let file = "layer.png";
         let stamp = |t| { icons.stamp.borrow_mut().insert(file.into(), (Instant::now(), t, 128)); };
         stamp(1);
-        let pic = || icons.picture(file, 64);
+        let pic = || icons.picture(file, 64, true);
         assert!(matches!(pic(), AppIcon::Wait));
         let key = rx.try_recv().unwrap().0;
+        assert!(icons.drawn.borrow()[&key].layer_only);
+        assert!(icons.pic(file, 64).is_none());
+        assert!(!icons.drawn.borrow()[&key].layer_only);
         assert!(matches!(pic(), AppIcon::Wait) && rx.try_recv().is_err());
         icons.finish_load(&key, None);
         for _ in 0..120 { assert!(matches!(pic(), AppIcon::Missing)); }
@@ -3531,6 +3564,8 @@ mod tests {
         // 同一张图同时画成两个大小：都算在用
         let two = [p("a", true, 10, 50_000), p("a", true, 10, 50_500)];
         assert!(pics_over(&two, 0, |f| f == "a", false).is_empty());
+        let sheets = [p("old", true, 16<<20, 500), p("current", true, 16<<20, 800), p("next", true, 16<<20, 100)];
+        assert_eq!(pics_over(&sheets, 32<<20, |f| f == "current", false), [0]);
     }
 
     #[test]

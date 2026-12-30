@@ -68,7 +68,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
 | Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
-| System → Animations | Adjust animation speed, toggle the Genie effect for minimizing and restoring windows, or make windows wobble as you drag them |
+| System → Animations | Adjust animation speed, the Genie effect and window wobble. Turn on **Recording compatibility** to pause window effects and background preview capture, then turn it off after recording |
 | System → Displays | With multiple monitors connected, toggle the Dock and top bar per display and choose where the tray, island and alerts appear |
 
 **Using the Dock alone**? Turn off **Show top bar** under **Top bar**, then enable **Tray and plugins when there is no top bar** under **Dock → What to show**. You can also limit the Dock to windows on the current virtual desktop there.
@@ -155,6 +155,7 @@ Press `Ctrl+F` in Settings to find these controls. This table covers DeskGlaze i
 | File search | **App panel → File search in Spotlight** is off by default. When enabled, it searches local Everything or Windows Search indexes by filename. |
 | Admin Helper | The helper controls elevated windows such as Task Manager. Windows asks for approval before installation. To remove it, turn off **Allow control of administrator windows** under **System → General**, then select **Remove administrator helper**. |
 | Window previews | On by default. On normal exit, DeskGlaze may save unencrypted thumbnails in `%TEMP%\deskglaze-shots.bin`. It deletes the file after reading it at the next launch. Turning off **Dock → Behavior → Show window previews on hover** clears the cache. |
+| Screen recording | **System → Animations → Recording compatibility** pauses window effects and background preview capture. Existing previews stay cached. Turn it off after recording. |
 | Notifications and clipboard | Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only. Feishu and DingTalk pop-up previews are off by default. The optional **Send screenshots to the island** feature previews clipboard images and saves them only when you click or drag them out. |
 | Network access | **System → Updates → Check for updates automatically** is on by default. The plugin store fetches its catalog online. Weather sends a city name or coordinates to Open-Meteo. Online lyric searches may send a track title, artist or track ID. Calendar sync periodically contacts the services you configure. |
 

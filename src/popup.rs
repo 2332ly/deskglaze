@@ -2414,7 +2414,6 @@ impl App {
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
         if self.haul.as_ref().is_some_and(|d| d.owner == h) { return; }
-        if self.layer_mouse(h, "move", 0) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { crate::fx::warm(); return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
@@ -2583,7 +2582,6 @@ impl App {
     }
 
     pub fn on_leave(&mut self, h: isize) {
-        if self.layer_mouse(h, "leave", 0) { return; }
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
             // 撤掉承接条、提顶或跨窗口切换也会产生离开消息。贴边时由 T_LEAVE 继续跟踪。
@@ -2628,7 +2626,6 @@ impl App {
     }
 
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
-        if self.layer_mouse(h, "down", b) { return; }
         if b == 0 && self.haul_begin(h, x, y) { return; }
         if self.is_pop(h) {
             if !self.pop.as_ref().is_some_and(|p| p.hover_only) { self.pop_now(); }
@@ -2786,7 +2783,6 @@ impl App {
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
         if b == 0 && self.haul.as_ref().is_some_and(|d| d.owner == h) { return self.haul_poll(true); }
-        if self.layer_mouse(h, "up", b) { return; }
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }

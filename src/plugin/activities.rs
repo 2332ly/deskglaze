@@ -88,6 +88,13 @@ mod tests {
         test_plugin as plug, Place, ISLE_ORDER, ISLE_PREFS, LEGACY_ISLE as ISLE, PROVIDER,
     };
     #[test]
+    fn only_layer_peers_can_exchange_geometry() {
+        assert!(!plug("isle", "api=11\npermissions=layer\nprovides=island-host").share_layers());
+        assert!(!plug("separate", "api=11\npermissions=layer\nisolate=1").share_layers());
+        assert!(!plug("other", "api=11").share_layers());
+        assert!(plug("pet", "api=11\npermissions=layer").share_layers());
+    }
+    #[test]
     fn island_settings_after_the_legacy_limit_are_bounded() {
         let fields = (1..=49).map(|i| format!("set=k{i} | Slot {i} | switch 1\n")).collect::<String>();
         let p = plug("custom", &format!("api=10\nprovides=island-host\n{fields}flash_hist={{@k38}}"));

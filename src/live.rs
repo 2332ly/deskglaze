@@ -1,4 +1,4 @@
-//! JS 插件：清单里写 js=main.js。所有 JS 插件跑在同一个子进程里（deskglaze.exe --plugin-host，见 jshost.rs），
+//! JS 插件：清单里写 js=main.js。每个启用的 JS 插件各有自己的子进程（deskglaze.exe --plugin-host，见 jshost.rs），
 //! 界面进程不加载脚本引擎；没有启用 JS 插件时没有这个子进程。双方每行一个 JSON，写法见 jshost.rs 开头。
 //! 子进程是按不可信的对方来读的：长度有上限，字段逐个校验，没有权限的操作在这边再拦一次。
 use crate::panel::{self, El};
@@ -42,6 +42,7 @@ fn sort(l: &str) -> (&str, Option<String>) {
         // 名字里的引号都转义过，不会和后面的字段混起来
         let which = match name.trim_matches('"') {
             "volume" | "power" | "notifications" | "desktop" | "network" | "outputs" | "islandState" | "space" | "theme" | "media" | "window" | "set" | "search" => "",
+            "@layers" | "@layout" | "@redraw" => "",
             "input" => data.split_once(",\"text\":")?.0,
             "layer" => {
                 let (layer, what) = data.split_once(",\"type\":")?;
@@ -115,7 +116,7 @@ impl Feed {
     }
 }
 /// 发送端：没了就把剩下的写完、关掉管道，子进程随之退出
-struct Wire { feed: Arc<Feed>, child: Arc<Mutex<Child>> }
+struct Wire { feed: Arc<Feed>, child: Arc<Mutex<Option<Child>>> }
 impl Drop for Wire { fn drop(&mut self) { self.feed.shut(false); } }
 
 /// 只有写了的部分才变
@@ -132,7 +133,7 @@ impl Out {
     }
 }
 #[derive(Debug, PartialEq)]
-pub enum What { Rpc(u32,serde_json::Value), Stats(String), Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
+pub enum What { Pixels(crate::raster::Frame), Desktop(crate::layer::Notice), Peer(String, String, bool), Rpc(u32,serde_json::Value), Stats(String), Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -276,7 +277,8 @@ fn layer(m: &JsonObject) -> crate::layer::Put {
         let n = v.GetNumber().ok()?;
         n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
     };
-    crate::layer::Put { name, material, opacity:n("opacity"),scale:n("scale"),rotate:n("rotate"),
+    let coord = |k: &str| get(m, k)?.GetNumber().ok().map(|v| v as f32).filter(|v| v.is_finite());
+    crate::layer::Put { name, motion: coord("mx").zip(coord("my")), material, opacity:n("opacity"),scale:n("scale"),rotate:n("rotate"),
         files:get(&o,"acceptDrop").map(|v|v.GetArray().ok().is_some_and(|a|(0..a.Size().unwrap_or(0).min(8)).any(|i|a.GetStringAt(i).is_ok_and(|v|v=="files")))),
         alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
@@ -306,6 +308,17 @@ fn line_in(o: &JsonObject, depth: u8) -> Line {
     Line { text: clean("text", 80), compact: clean("compactText", 40), priority: word(o,"priority").parse::<u8>().ok().map(|n|n.min(100)), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", check, sub, refresh: false, box_w }
 }
 pub fn parse(s: &str) -> Option<Msg> {
+    if s.starts_with(r#"{"t":"desktop","#) {
+        #[derive(serde::Deserialize)]
+        struct Report { id: String, data: crate::layer::Notice }
+        let r: Report = serde_json::from_str(s).ok()?;
+        if let crate::layer::Notice::Windows(v) = &r.data {
+            if v.len() > 16 || v.iter().any(|w| w.name.chars().count() > 40 || w.screen.len() > 160
+                || !(0.1..=16.).contains(&w.scale) || w.size.0 < 0. || w.size.1 < 0.
+                || w.size.0 > 20000. || w.size.1 > 20000. || w.at.0.abs() > 50000. || w.at.1.abs() > 50000.) { return None; }
+        }
+        return Some(Msg { id: r.id, what: What::Desktop(r.data) });
+    }
     let o = JsonObject::Parse(&HSTRING::from(s)).ok()?;
     let short = |k: &str, n: usize| word(&o, k).chars().take(n).collect::<String>();
     let what = match word(&o, "t").as_str() {
@@ -326,6 +339,11 @@ pub fn parse(s: &str) -> Option<Msg> {
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
             ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
+        "peer" => {
+            let body = get(&o, "body")?.GetString().ok()?.to_string();
+            if body.len() > 16 << 10 || serde_json::from_str::<serde_json::Value>(&body).is_err() { return None; }
+            What::Peer(short("to", 40), body, word(&o, "reply") == "1")
+        }
         "stats" => What::Stats(short("text",512)),
         "rpc" => {
             let body=word(&o,"body");
@@ -398,6 +416,15 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             }
             What::Out(n)
         }
+        What::Desktop(n @ crate::layer::Notice::Windows(_)) => {
+            if let Some((g, last)) = v.last_mut() {
+                if *g == gen && last.id == id && matches!(last.what, What::Desktop(crate::layer::Notice::Windows(_))) {
+                    last.what = What::Desktop(n);
+                    return false;
+                }
+            }
+            What::Desktop(n)
+        }
         // 一秒几十次的挪动，界面忙的时候只留最后的样子
         What::Layer(mut n) => {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Layer(o) if x.0 == gen && x.1.id == id && o.name == n.name => Some(o), _ => None });
@@ -417,119 +444,306 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
         w => w,
     };
     if v.len() >= QUEUE && what != What::Dead { return false; }
+    if matches!(what, What::Pixels(..)) && v.iter().filter(|(_,m)| matches!(m.what, What::Pixels(..))).count() >= 8 { return false; }
     v.push((gen, Msg { id, what }));
     v.len() == 1
 }
 
-/// 和子进程的连接
+/// 每个脚本自己的管道和重启记录。进程启动、读写、等待退出都不占用界面线程。
 #[derive(Default)]
-pub struct Link { private: std::collections::HashMap<String, Box<Link>>, tx: Option<Wire>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
-impl Link {
-    /// 子进程久久不收、攒满了：和它自己退出一样处理，结束掉，读的那边会报 Dead，再重新载入
-    fn send(&mut self, s: String) {
+struct Worker {
+    tx: Option<Wire>,
+    gen: u32,
+    inbox: Arc<Mutex<Inbox>>,
+    born: Vec<Instant>,
+    layers: Option<Vec<PeerLayer>>,
+}
+
+#[derive(Default)]
+pub struct Link {
+    workers: std::collections::BTreeMap<String, Worker>,
+    layout: Option<(crate::layer::Layout, String)>,
+    pub dark: bool,
+    wake: Arc<std::sync::atomic::AtomicBool>,
+    ui: isize,
+}
+
+fn wake(ui: isize, posted: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ui == 0 || posted.swap(true, Relaxed) { return; }
+    unsafe {
+        if PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)).is_err() {
+            posted.store(false, Relaxed);
+        }
+    }
+}
+
+// 鼠标捕获时的调度由拥有窗口的插件进程处理。
+
+fn read_frame(header: &[u8], r: &mut impl Read) -> Option<crate::raster::Frame> {
+    let mut it = std::str::from_utf8(header).ok()?.split_ascii_whitespace();
+    let ticket = it.next()?.parse().ok()?;
+    let w = it.next()?.parse().ok()?;
+    let h = it.next()?.parse().ok()?;
+    if it.next().is_some() { return None; }
+    let mut pixels = vec![0; crate::raster::bytes(w,h)?];
+    r.read_exact(&mut pixels).ok()?;
+    Some(crate::raster::Frame { ticket,w,h,pixels })
+}
+
+// 和 run= 一样限制单个插件的 CPU 占用。宿主启动的外部程序另有自己的调度策略。
+fn cpu_job(c: &Child) -> Option<windows::Win32::Foundation::HANDLE> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::JobObjects::*;
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION { ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, ..Default::default() };
+        rate.Anonymous.CpuRate = 2500;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim as *const _ as _, size_of_val(&lim) as u32).is_ok()
+            && SetInformationJobObject(job, JobObjectCpuRateControlInformation, &rate as *const _ as _, size_of_val(&rate) as u32).is_ok()
+            && AssignProcessToJobObject(job, HANDLE(c.as_raw_handle())).is_ok() {
+            Some(job)
+        } else { let _ = CloseHandle(job); None }
+    }
+}
+
+impl Worker {
+    fn send(&self, s: String) {
         let Some(t) = &self.tx else { return };
         if t.feed.send(&s) != Fed::Full { return; }
         #[cfg(not(test))]
         crate::config::log("插件进程一直不处理消息，重新启动它");
         t.feed.shut(true);
-        // 读的线程只有在子进程已经退出时才拿着它，那就不用再管
-        if let Ok(mut c) = t.child.try_lock() { let _ = c.kill(); }
+        if let Ok(mut slot) = t.child.try_lock() {
+            if let Some(c) = slot.as_mut() { let _ = c.kill(); }
+        }
     }
-    fn start(&mut self, ui: isize) -> Result<(), String> {
+    fn start(&mut self, ui: isize, posted: Arc<std::sync::atomic::AtomicBool>, id: String) -> Result<(), String> {
         if self.tx.is_some() { return Ok(()); }
         self.born.retain(|t| t.elapsed() < Duration::from_secs(600));
         if self.born.len() > TRIES { return Err(t!("plugin.js.crash").into()); }
         use std::os::windows::process::CommandExt;
         let e = |e: std::io::Error| t!("plugin.js.start", e);
-        // 0x0800_4000：不要控制台窗口，低于普通优先级
-        let mut c = Command::new(std::env::current_exe().map_err(e)?).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn().map_err(e)?;
-        let (Some(mut w), Some(r)) = (c.stdin.take(), c.stdout.take()) else { return Err(t!("plugin.js.start", "stdio")) };
-        self.gen += 1;
+        #[cfg(not(test))]
+        let exe = std::env::current_exe().map_err(e)?;
+        #[cfg(test)]
+        let exe = std::env::var_os("DESKGLAZE_TEST_HOST").ok_or("missing DESKGLAZE_TEST_HOST")?;
+        self.gen = self.gen.wrapping_add(1);
         let gen = self.gen;
         let inbox = self.inbox.clone();
-        let (feed, child) = (Arc::new(Feed::new(LINES, BYTES)), Arc::new(Mutex::new(c)));
+        let (feed, child) = (Arc::new(Feed::new(LINES, BYTES)), Arc::new(Mutex::new(None)));
         let wire = Wire { feed: feed.clone(), child: child.clone() };
         let small = || std::thread::Builder::new().stack_size(256 * 1024);
-        // 写在单独的线程：脚本正忙时管道会满，不能卡住界面。发送端没了就关掉管道，子进程随之退出
-        small().spawn(move || while let Some(s) = feed.pull() { if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { return; } }).map_err(e)?;
         small().spawn(move || {
-            let mut r = BufReader::new(r);
-            let mut b = vec![];
-            let tell = |m| if inbox.lock().unwrap().receive(gen, m) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_PLUGIN), LPARAM(0)); } };
-            loop {
-                b.clear();
-                match (&mut r).take(LINE).read_until(b'\n', &mut b) { Ok(n) if n > 0 && b.ends_with(b"\n") => {} _ => break }
-                if let Some(m) = std::str::from_utf8(&b).ok().and_then(parse) { tell(m); }
-            }
-            // 一行太长也按坏了处理
-            {
-                let mut c = child.lock().unwrap();
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            tell(Msg { id: String::new(), what: What::Dead });
+            let tell = |m| if inbox.lock().unwrap().receive(gen, m) { wake(ui, &posted); };
+            let run = || -> std::io::Result<()> {
+                let mut c = Command::new(exe).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string())
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn()?;
+                let mut w = c.stdin.take().unwrap();
+                let mut r = BufReader::new(c.stdout.take().unwrap());
+                let job = cpu_job(&c);
+                *child.lock().unwrap() = Some(c);
+                let writer = small().spawn(move || {
+                    while let Some(s) = feed.pull() {
+                        if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { break; }
+                    }
+                });
+                if writer.is_ok() {
+                    let mut b = vec![];
+                    loop {
+                        b.clear();
+                        match (&mut r).take(LINE).read_until(b'\n', &mut b) { Ok(n) if n > 0 && b.ends_with(b"\n") => {} _ => break }
+                        if let Some(header) = b.strip_prefix(b"DGPIX ") {
+                            let Some(frame) = read_frame(header, &mut r) else { break };
+                            tell(Msg { id: id.clone(), what: What::Pixels(frame) });
+                        } else if let Some(m) = std::str::from_utf8(&b).ok().and_then(parse).filter(|m| m.id == id) { tell(m); }
+                    }
+                }
+                if let Some(mut c) = child.lock().unwrap().take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if let Some(job) = job { unsafe { let _ = CloseHandle(job); } }
+                writer.map(|_| ())
+            };
+            if let Err(err) = run() { crate::config::log(&format!("插件 {id} 启动失败: {err}")); }
+            tell(Msg { id: id.clone(), what: What::Dead });
         }).map_err(e)?;
         self.tx = Some(wire);
         Ok(())
     }
-    /// 载入或重新载入一个插件；rest 是 load 消息里除了 t、id、dark 以外的部分
-    pub fn launch(&mut self, isolated:bool, ui:isize, id:&str, rest:&str, fields:&[crate::plugin::Field]) -> Result<(),String> {
-        if isolated {
-            if self.on.iter().any(|x| x==id) {
-                self.send(format!("{{\"t\":\"unload\",\"id\":{}}}",quote(id)));
-                self.on.retain(|x|x!=id);
-            }
-            let link=self.private.entry(id.into()).or_default();
-            link.dark=self.dark;
-            link.load(ui,id,rest,fields)
-        } else {
-            self.private.remove(id);
-            self.load(ui,id,rest,fields)
-        }
+    fn event(&self, id: &str, name: &str, data: &str) {
+        self.send(format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name)));
     }
-    pub fn load(&mut self, ui: isize, id: &str, rest: &str, fields: &[crate::plugin::Field]) -> Result<(), String> {
-        self.start(ui)?;
-        let rev = self.inbox.lock().unwrap().register(id, fields);
-        self.send(format!("{{\"t\":\"load\",\"id\":{},\"rev\":{rev},\"dark\":{},{rest}}}", quote(id), self.dark));
-        if !self.has(id) { self.on.push(id.into()); }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PeerLayer {
+    pub name: String, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub hit: bool, #[serde(default)] pub deep: bool, pub screen: String,
+}
+fn merge_layers(list: &mut Vec<PeerLayer>, p: &crate::layer::Put) -> bool {
+    let at = list.iter().position(|l| l.name == p.name);
+    if p.gone {
+        if let Some(k) = at { list.remove(k); return true; }
+        return false;
+    }
+    let i = match at {
+        Some(k) => k,
+        None if list.len() < 16 => {
+            list.push(PeerLayer { name: p.name.clone(), hit: true, ..Default::default() });
+            list.len() - 1
+        }
+        _ => return false,
+    };
+    let l = &mut list[i];
+    let mut changed = at.is_none();
+    macro_rules! set { ($($key:ident)*) => { $(if let Some(v) = &p.$key {
+        if *v != l.$key { l.$key.clone_from(v); changed = true; }
+    })* } }
+    set!(x y w h hit deep screen);
+    changed
+}
+
+impl Link {
+    pub(crate) fn layout(&mut self, layout: crate::layer::Layout) {
+        if self.layout.as_ref().is_some_and(|(last,_)| last == &layout) { return; }
+        crate::raster::reset();
+        let json = serde_json::to_string(&layout).unwrap();
+        for (id,w) in &self.workers { w.event(id, "@layout", &json); }
+        self.layout = Some((layout, json));
+    }
+    pub fn owns(&self, id: &str, hwnd: isize) -> bool {
+        let Some(t) = self.workers.get(id).and_then(|w| w.tx.as_ref()) else { return false };
+        let Ok(c) = t.child.try_lock() else { return false };
+        let mut pid = 0;
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)); }
+        c.as_ref().is_some_and(|p| p.id() == pid)
+    }
+    pub fn launch(&mut self, share_layers: bool, ui: isize, id: &str, rest: &str, fields: &[crate::plugin::Field]) -> Result<(), String> {
+        self.ui = ui;
+        self.clear_layers(id);
+        let w = self.workers.entry(id.into()).or_default();
+        // 重载时窗口、图片、合成器和旧队列一起退场。不等旧进程退出。
+        if w.tx.is_some() {
+            w.send(format!(r#"{{"t":"unload","id":{}}}"#, quote(id)));
+            w.tx = None;
+            w.inbox = Default::default();
+        }
+        w.start(ui, self.wake.clone(), id.into())?;
+        w.layers = share_layers.then(Vec::new);
+        let rev = w.inbox.lock().unwrap().register(id, fields);
+        // 在脚本首次执行前送入当前快照，desk.peers() 在顶层也能用。
+        let w = &self.workers[id];
+        if share_layers {
+            for (from, src) in &self.workers {
+                if let Some(list) = src.layers.as_ref().filter(|l| !l.is_empty()) {
+                    w.event(from, "@layers", &serde_json::to_string(list).unwrap());
+                }
+            }
+        }
+        if let Some(t) = &w.tx {
+            if self.layout.is_some() { crate::raster::attach(id, &t.feed); }
+        }
+        let layout = self.layout.as_ref().map_or("null", |(_,s)| s.as_str());
+        w.send(format!("{{\"t\":\"load\",\"id\":{},\"bridge\":true,\"layout\":{layout},\"rev\":{rev},\"dark\":{},{rest}}}", quote(id), self.dark));
         Ok(())
     }
-    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.reset(id,fields);}
-        if !self.has(id) { return; }
-        let rev = self.inbox.lock().unwrap().register(id, fields);
-        self.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
-    }
-    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.set_fields(id,fields);} self.inbox.lock().unwrap().set_fields(id, fields); }
-    pub fn forget_sets(&mut self, id: &str) { if let Some(child)=self.private.get_mut(id) {return child.forget_sets(id);} self.inbox.lock().unwrap().forget(id); }
-    /// 只留下 keep 里的；一个都不剩就结束子进程
-    pub fn keep(&mut self, keep: &[&str]) {
-        self.private.retain(|id,child|{
-            if keep.contains(&id.as_str()){true}else{child.keep(&[]);false}
-        });
-        let gone: Vec<String> = self.on.iter().filter(|x| !keep.contains(&x.as_str())).cloned().collect();
-        for id in gone { self.forget_sets(&id); self.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); self.on.retain(|x| *x != id); }
-        if self.on.is_empty() { self.tx = None; }
-    }
-    /// data 是 JSON 对象
-    pub fn event(&mut self, id: &str, name: &str, data: &str) { if let Some(child)=self.private.get_mut(id) {return child.event(id,name,data);}
-        if self.has(id) { self.send(format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name))); }
-    }
-    pub fn has(&self, id: &str) -> bool { if let Some(child)=self.private.get(id) {return child.has(id);} self.on.iter().any(|x| x == id) }
-    /// 收到的消息。子进程没了时，Dead 换成每个受影响的插件各一条
-    pub fn take(&mut self) -> Vec<Msg> {
-        let mut o = vec![];
-        for link in self.private.values_mut() {o.extend(link.take());}
-        let messages = std::mem::take(&mut self.inbox.lock().unwrap().queue);
-        for (gen, m) in messages {
-            if gen != self.gen || self.tx.is_none() { continue; }
-            if m.what == What::Dead {
-                // 只有意外退出才计次，主人开关插件不算
-                (self.tx, _) = (None, self.born.push(Instant::now()));
-                self.inbox.lock().unwrap().fields.clear();
-                o.extend(std::mem::take(&mut self.on).into_iter().map(|id| Msg { id, what: What::Dead }));
-            } else if self.on.contains(&m.id) { o.push(m); }
+    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+        if let Some(w) = self.workers.get(id).filter(|w| w.tx.is_some()) {
+            let rev = w.inbox.lock().unwrap().register(id, fields);
+            w.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
         }
-        o
+    }
+    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+        if let Some(w) = self.workers.get(id) { w.inbox.lock().unwrap().set_fields(id, fields); }
+    }
+    pub fn forget_sets(&mut self, id: &str) {
+        if let Some(w) = self.workers.get(id) { w.inbox.lock().unwrap().forget(id); }
+    }
+    pub fn keep(&mut self, keep: &[&str]) {
+        let gone: Vec<_> = self.workers.keys().filter(|id| !keep.contains(&id.as_str())).cloned().collect();
+        for id in gone {
+            self.clear_layers(&id);
+            crate::raster::detach(&id);
+            if let Some(w) = self.workers.remove(&id) { w.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); }
+        }
+    }
+    pub fn event(&self, id: &str, name: &str, data: &str) {
+        if let Some(w) = self.workers.get(id) { w.event(id, name, data); }
+    }
+    pub fn has(&self, id: &str) -> bool { self.workers.get(id).is_some_and(|w| w.tx.is_some()) }
+    // 图层变更只分发几何数据。
+    fn publish(&self, from: &str, list: &[PeerLayer]) {
+        let mut json = None;
+        for (id, w) in &self.workers {
+            if id != from && w.layers.is_some() {
+                w.event(from, "@layers", json.get_or_insert_with(|| serde_json::to_string(list).unwrap()));
+            }
+        }
+    }
+    fn clear_layers(&mut self, id: &str) {
+        if self.workers.get_mut(id).and_then(|w| w.layers.take()).is_some_and(|l| !l.is_empty()) {
+            self.publish(id, &[]);
+        }
+    }
+    fn relay(&self, from: &str, to: &str, body: &str, reply: bool) {
+        let data = format!("{{\"from\":{},\"data\":{body}}}", quote(from));
+        for (id, w) in &self.workers {
+            if id != from && w.layers.is_some() && (to == "*" || to == id) {
+                w.event(id, if reply { "@reply" } else { "peer" }, &data);
+            }
+        }
+    }
+    /// 每轮给每个进程固定份额，积压的下一轮再处理。退出时丢掉这一代尚未显示的内容。
+    pub fn take(&mut self) -> Vec<Msg> {
+        self.wake.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut out = vec![];
+        let mut updates = vec![];
+        let mut peers = vec![];
+        let mut more = false;
+        for (id, w) in &mut self.workers {
+            if w.tx.is_none() { continue; }
+            let Ok(mut inbox) = w.inbox.try_lock() else { more = true; continue };
+            if inbox.queue.last().is_some_and(|(gen,m)| *gen == w.gen && m.what == What::Dead) {
+                w.tx = None;
+                crate::raster::detach(id);
+                w.born.push(Instant::now());
+                inbox.queue.clear();
+                inbox.fields.clear();
+                if w.layers.take().is_some_and(|l| !l.is_empty()) { updates.push(id.clone()); }
+                out.push(Msg { id: id.clone(), what: What::Dead });
+                continue;
+            }
+            let n = inbox.queue.len().min(16);
+            more |= n < inbox.queue.len();
+            let mut moved = false;
+            for (gen, m) in inbox.queue.drain(..n) {
+                if gen != w.gen || &m.id != id { continue; }
+                match m.what {
+                    What::Peer(to, data, reply) => {
+                        if w.layers.is_some() { peers.push((id.clone(), to, data, reply)); }
+                        continue;
+                    }
+                    What::Desktop(crate::layer::Notice::Windows(ref items)) => if let Some(list) = &mut w.layers {
+                        let next = items.iter().map(|l| PeerLayer {
+                            name:l.name.clone(), screen:l.screen.clone(), hit:l.hit, deep:l.deep,
+                            x:l.at.0, y:l.at.1, w:l.size.0, h:l.size.1,
+                        }).collect::<Vec<_>>();
+                        if next != *list { *list = next; moved = true; }
+                    },
+                    What::Layer(ref p) => if let Some(list) = &mut w.layers { moved |= merge_layers(list, p); },
+                    _ => {}
+                }
+                out.push(m);
+            }
+            if moved { updates.push(id.clone()); }
+        }
+        for id in updates { self.publish(&id, self.workers[&id].layers.as_deref().unwrap_or_default()); }
+        for (id, to, data, reply) in peers { self.relay(&id, &to, &data, reply); }
+        if more { wake(self.ui, &self.wake); }
+        out
     }
 }
 
@@ -537,6 +751,210 @@ impl Link {
 mod tests {
     use super::*;
     use crate::panel::Tag;
+    fn mock() -> Worker {
+        Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default() }), ..Default::default() }
+    }
+    #[test]
+    fn independent_queues_and_restart_budgets() {
+        let mut l = Link::default();
+        let mut a = mock();
+        let b = mock();
+        let log = |id: &str| Msg { id: id.into(), what: What::Log("info".into(), "test".into()) };
+        for _ in 0..60 { a.inbox.lock().unwrap().receive(0, log("a")); }
+        b.inbox.lock().unwrap().receive(0, log("spoofed"));
+        b.inbox.lock().unwrap().receive(0, log("b"));
+        a.born = vec![Instant::now(); TRIES];
+        l.workers.insert("a".into(), a);
+        l.workers.insert("b".into(), b);
+        let batch = l.take();
+        assert_eq!(batch.len(), 17);
+        assert_eq!(batch.last().unwrap().id, "b");
+        l.workers["a"].inbox.lock().unwrap().receive(0, Msg { id: "a".into(), what: What::Dead });
+        assert_eq!(l.take(), [Msg { id: "a".into(), what: What::Dead }]);
+        assert!(!l.has("a") && l.has("b"));
+        assert!(l.launch(false, 0, "a", "", &[]).is_err());
+        assert!(l.workers["b"].born.is_empty());
+        l.keep(&["b"]);
+        assert_eq!(l.workers.len(), 1);
+    }
+    #[test]
+    fn relay_is_permission_scoped_and_coalesces_per_source() {
+        let mut l = Link::default();
+        for id in ["a", "b", "c", "private"] {
+            let mut w = mock();
+            w.layers = (id != "private").then(Vec::new);
+            l.workers.insert(id.to_string(), w);
+        }
+        let mut p = crate::layer::Put { name: "pet".into(), x: Some(12.), y: Some(7.), ..Default::default() };
+        let mut list = vec![];
+        assert!(merge_layers(&mut list, &p));
+        assert!(!merge_layers(&mut list, &p));
+        l.publish("a", &list);
+        p.x = Some(22.);
+        p.y = None;
+        assert!(merge_layers(&mut list, &p));
+        l.publish("a", &list);
+        l.publish("b", &list);
+        l.relay("a", "*", "42", false);
+        let feed = |id: &str| l.workers[id].tx.as_ref().unwrap().feed.clone();
+        assert!(feed("private").next().is_none());
+        assert!(feed("a").next().unwrap().contains(r#""id":"b""#));
+        assert!(feed("a").next().is_none());
+        let v: serde_json::Value = serde_json::from_str(&feed("c").next().unwrap()).unwrap();
+        assert_eq!(v["id"], "a");
+        assert_eq!(v["data"][0]["x"], 22.);
+        assert_eq!(v["data"][0]["y"], 7.);
+        assert!(feed("c").next().unwrap().contains(r#""id":"b""#));
+        assert!(feed("c").next().unwrap().contains(r#""from":"a""#));
+        assert!(feed("c").next().is_none());
+        p.gone = true;
+        assert!(merge_layers(&mut list, &p));
+        assert!(list.is_empty());
+    }
+    #[test]
+    #[ignore = "set DESKGLAZE_TEST_HOST to the production executable"]
+    fn real_worker_crash_and_recovery() {
+        use std::fs;
+        fn wait(l: &mut Link, wanted: impl Fn(&Msg) -> bool) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                for m in l.take() {
+                    eprintln!("{m:?}");
+                    if wanted(&m) { return; }
+                    assert!(!matches!(m.what, What::Err(..) | What::Dead));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("plugin response timed out");
+        }
+        fn sub(m: &Msg, id: &str, text: &str) -> bool {
+            m.id == id && matches!(&m.what, What::Out(o) if o.sub.as_deref() == Some(text))
+        }
+        let root = std::env::temp_dir().join(format!("deskglaze-process-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.js"), r#"
+            desk.on('layer', e => desk.layer('pet', {x:e.x-9,y:e.y-4,w:72,h:72}));
+            desk.on('act', () => desk.send('b',{t:'ping'}));
+            desk.on('peer', e => desk.sub(e.from + ':' + e.data.t));
+            desk.sub('started');
+        "#).unwrap();
+        fs::write(root.join("b.js"), r#"
+            let count = 0;
+            desk.on('peer', e => desk.send(e.from,{t:'pong'}));
+            desk.on('act', () => desk.sub((++count) + ':' + desk.peers('a').length));
+            desk.sub('layers:' + desk.peers('a').length);
+        "#).unwrap();
+        let mut l = Link::default();
+        let launch = |l: &mut Link, id: &str| {
+            let dir = quote(&root.to_string_lossy());
+            let rest = format!(r#""dir":{dir},"file":"{id}.js","data":{dir},"perms":["layer"],"sets":{{}},"lang":"en","api":11,"level":11"#);
+            l.launch(true, 0, id, &rest, &[]).unwrap();
+        };
+        let child = |l: &Link, id: &str| l.workers[id].tx.as_ref().unwrap().child.clone();
+        let pid = |l: &Link, id: &str| child(l, id).lock().unwrap().as_ref().unwrap().id();
+        launch(&mut l, "a");
+        wait(&mut l, |m| sub(m, "a", "started"));
+        l.event("a", "layer", r#"{"name":"pet","type":"move","x":70,"y":80,"button":0}"#);
+        wait(&mut l, |m| matches!(&m.what, What::Layer(p) if p.motion == Some((70.,80.)) && p.x == Some(61.)));
+        launch(&mut l, "b");
+        wait(&mut l, |m| sub(m, "b", "layers:1"));
+        let survivor = pid(&l, "b");
+        assert_ne!(pid(&l, "a"), survivor);
+        l.event("a", "act", "{}");
+        wait(&mut l, |m| sub(m, "a", "b:pong"));
+        l.event("b", "act", "{}");
+        wait(&mut l, |m| sub(m, "b", "1:1"));
+        child(&l, "a").lock().unwrap().as_mut().unwrap().kill().unwrap();
+        wait(&mut l, |m| m.id == "a" && m.what == What::Dead);
+        l.event("b", "act", "{}");
+        wait(&mut l, |m| sub(m, "b", "2:0"));
+        launch(&mut l, "a");
+        wait(&mut l, |m| sub(m, "a", "started"));
+        assert_eq!(pid(&l, "b"), survivor);
+        assert_eq!(l.workers["a"].born.len(), 1);
+        assert!(l.workers["b"].born.is_empty());
+        l.event("a", "act", "{}");
+        wait(&mut l, |m| sub(m, "a", "b:pong"));
+        l.keep(&[]);
+        for id in ["a", "b"] { fs::remove_file(root.join(format!("{id}.js"))).unwrap(); }
+        let _ = fs::remove_dir(&root);
+    }
+    #[test]
+    fn pixel_frames_are_bounded_and_do_not_consume_the_next_line() {
+        let mut input = &b"\x00\x12\x56\x78json"[..];
+        let f = read_frame(b"12 1 1\n", &mut input).unwrap();
+        assert_eq!(f.pixels, [0,0x12,0x56,0x78]);
+        assert_eq!(input,b"json");
+        for header in ["12 0 1","12 1 -1","12 4294967295 2","12 4096 4096","1 2 2 extra","1 2"] {
+            assert!(read_frame(header.as_bytes(), &mut input).is_none());
+            assert_eq!(input,b"json");
+        }
+        assert!(read_frame(b"1 8 8",&mut input).is_none());
+    }
+    #[test]
+    #[ignore = "requires a Windows desktop and DESKGLAZE_TEST_HOST, creates off-screen fixtures"]
+    fn separate_render_windows_and_frames() {
+        use crate::layer::Notice;
+        use std::fs;
+        fn wait(l:&mut Link, id:&str, want:impl Fn(&What)->bool) -> Msg {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(12) {
+                for m in l.take() {
+                    if id==m.id && want(&m.what) { return m; }
+                    assert!(!matches!(m.what, What::Err(..)|What::Dead|What::Layer(..)), "{m:?}");
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("no response from {id}");
+        }
+        fn window(l:&mut Link, id:&str, x:f32) -> isize {
+            let m = wait(l,id,|what| matches!(what,What::Desktop(Notice::Windows(v)) if v.len()==1 && v[0].shown && v[0].at.0==x));
+            let What::Desktop(Notice::Windows(v)) = m.what else {unreachable!()};
+            let hwnd = v[0].hwnd;
+            assert!(l.owns(id,hwnd));
+            eprintln!("plugin {id}, hwnd {hwnd}, x {x}");
+            hwnd
+        }
+        let root = std::env::temp_dir().join(format!("deskglaze-render-test-{}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.js"), r#"
+            desk.layer('canvas',{x:12,y:10,w:88,h:64,hit:false,draw:['rect 0 0 88 64 0 #f08060']});
+            desk.on('act', e=>desk.layer('canvas',{x:e.x}));
+        "#).unwrap();
+        let mut l=Link::default();
+        l.layout(crate::layer::test_layout());
+        let dir=quote(&root.to_string_lossy());
+        let rest=format!(r#""dir":{dir},"file":"main.js","data":{dir},"perms":["layer"],"sets":{{}},"level":11,"lang":"en","api":11"#);
+        l.launch(true,0,"a",&rest,&[]).unwrap();
+        let a=window(&mut l,"a",12.);
+        l.launch(true,0,"b",&rest,&[]).unwrap();
+        let b=window(&mut l,"b",12.);
+        assert_ne!(a,b);
+        assert!(!l.owns("a",b) && !l.owns("b",a));
+        let pixels = |l:&mut Link, ticket| {
+            let req = crate::raster::Request {ticket, size:[64.,32.], zoom:1., scale:1., ink:0,
+                ops:crate::canvas::parse("rect 0 0 64 32 0 #ff0000")};
+            let data = serde_json::to_string(&req).unwrap();
+            l.workers["b"].send(format!(r#"{{"t":"paint","id":"b","data":{data}}}"#));
+            let m = wait(l,"b", |what| matches!(what,What::Pixels(f) if f.ticket==ticket));
+            let What::Pixels(f)=m.what else {unreachable!()};
+            assert_eq!((f.w,f.h),(64,32));
+            assert_eq!(&f.pixels[4*65..4*66], &[0,0,255,255]);
+        };
+        pixels(&mut l, 1);
+        l.workers["a"].tx.as_ref().unwrap().child.lock().unwrap().as_mut().unwrap().kill().unwrap();
+        wait(&mut l,"a", |what| *what==What::Dead);
+        assert!(!unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(a as _))) }.as_bool());
+        l.event("b","act",r#"{"x":36}"#);
+        assert_eq!(window(&mut l,"b",36.),b);
+        pixels(&mut l, 2);
+        l.launch(true,0,"a",&rest,&[]).unwrap();
+        window(&mut l,"a",12.);
+        assert!(l.owns("b",b));
+        l.keep(&[]);
+        fs::remove_file(root.join("main.js")).unwrap();
+        let _ = fs::remove_dir(root);
+    }
     #[test]
     fn isolate_only_provider_frames() {
         let mut o = Out { extra: Some(serde_json::json!({"frame":{"rev":5},"commands":{},"dock":{}})), ..Default::default() };
@@ -688,12 +1106,12 @@ mod tests {
         use std::os::windows::process::CommandExt;
         // 不读标准输入、自己也不退出
         let c = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
-        let (feed, child) = (Arc::new(Feed::new(4, 1 << 20)), Arc::new(Mutex::new(c)));
-        let mut l = Link { tx: Some(Wire { feed: feed.clone(), child: child.clone() }), on: vec!["a".into()], ..Default::default() };
+        let (feed, child) = (Arc::new(Feed::new(4, 1 << 20)), Arc::new(Mutex::new(Some(c))));
+        let l = Worker { tx: Some(Wire { feed: feed.clone(), child: child.clone() }), ..Default::default() };
         for _ in 0..4 { l.event("a", "act", "{}"); }
-        assert!(child.lock().unwrap().try_wait().unwrap().is_none());
+        assert!(child.lock().unwrap().as_mut().unwrap().try_wait().unwrap().is_none());
         for _ in 0..100 { l.event("a", "act", "{}"); }
-        assert!(!child.lock().unwrap().wait().unwrap().success());
+        assert!(!child.lock().unwrap().as_mut().unwrap().wait().unwrap().success());
         assert!(feed.next().is_none() && feed.send("x") == Fed::Shut);
     }
     #[test]
@@ -761,8 +1179,9 @@ mod tests {
         let src = "js=main.js\nset=mode | 权限 | text net\npermissions={@mode}\nset=label | 标题 | text A\nmenu={@label}\nset=sw | 开关 | switch 0";
         let mut h = crate::plugin::Host::default();
         h.list.push(crate::plugin::test_plugin("a", src));
-        h.live.on.push("a".into());
-        let inbox = h.live.inbox.clone();
+        let worker = h.live.workers.entry("a".into()).or_default();
+        worker.tx = Some(Wire { feed: Arc::new(Feed::new(4, 4096)), child: Default::default() });
+        let inbox = worker.inbox.clone();
         let a = inbox.lock().unwrap().register("a", &h.list[0].fields);
         let write = |id: &str, rev, k: &str| Msg { id: id.into(), what: What::Set(rev, k.into(), "1".into()) };
         assert!(!inbox.lock().unwrap().receive(1, write("a", a, "label")));

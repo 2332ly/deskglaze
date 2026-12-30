@@ -109,6 +109,13 @@ impl Swap {
             f.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
+    /// 装饰图层不能因为呈现队列已满卡住主线程。false 表示留到下次动画帧重试。
+    pub fn present_now(&self) -> Result<bool> {
+        let f = self.face.as_ref().ok_or_else(none)?;
+        let hr = unsafe { f.chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
+        if hr == DXGI_ERROR_WAS_STILL_DRAWING { return Ok(false); }
+        hr.ok().map(|_| true)
+    }
     pub fn alpha(&mut self, a: f32) {
         if std::mem::replace(&mut self.alpha, a) == a { return; }
         unsafe { let _ = self.fade.SetOpacity2(a); let _ = self.comp.Commit(); }
