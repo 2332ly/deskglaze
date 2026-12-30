@@ -49,7 +49,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 ### Plugin store and desktop interactions
 
-Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Browse categories or search in **Settings → Plugins → Plugin store**. **After installation, return to Plugins and switch the plugin on.**
+Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Browse categories or search in **Settings → Plugin center → Plugin store**. **After installation, select Installed and switch the plugin on.**
 
 Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
 
@@ -65,7 +65,7 @@ Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras o
 | Plugin store → macOS names for Chinese | Toggle this bundled pack to use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
-| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
+| Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
 | System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
@@ -104,9 +104,9 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 
 ## Plugins
 
-DeskGlaze ships without plugins. Open the **Plugin store** in **Settings → Plugins** and search by name, description or author. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
+DeskGlaze ships without plugins. Open **Settings → Plugin center → Plugin store** and search by name, description or author. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
 
-Return to **Plugins** to switch a plugin on, adjust its settings with the gear button or check for updates. You can turn individual plugins off and back on without reinstalling them.
+Select **Installed** to switch a plugin on, adjust its settings with the gear button or check for updates. You can turn individual plugins off and back on without reinstalling them.
 
 Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
 
@@ -117,7 +117,7 @@ Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit]
 <details>
 <summary>Build a top bar plugin that shows CPU and memory usage</summary>
 
-Create `%APPDATA%\DeskGlaze\plugins\my-stats\plugin.ini` and save the following as UTF-8. Under **Settings → Plugins**, click **Reload** and enable the plugin.
+Create `%APPDATA%\DeskGlaze\plugins\my-stats\plugin.ini` and save the following as UTF-8. Under **Settings → Plugin center → Installed**, click **Reload** and enable the plugin.
 
 ```ini
 name=System monitor

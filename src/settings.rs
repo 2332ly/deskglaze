@@ -31,18 +31,18 @@ const WIDE: f32 = 820.0;
 pub const FIND: &str = "#find";
 use crate::lang::tr;
 const TABS: [(&str, u32, u32); 14] = [
-    ("tab.style", 0xE790, 0xBF5AF2),
-    ("Dock", 0xE90E, 0x0A84FF),
-    ("tab.bar", 0xE7F4, 0x5E5CE6),
+    ("nav.style", 0xE790, 0xBF5AF2),
+    ("nav.dock", 0xE90E, 0x0A84FF),
+    ("nav.bar", 0xE7F4, 0x5E5CE6),
     ("set.apps", 0xE71D, 0xFF9F0A),
     ("tab.switcher", 0xE7C4, 0x0EA5E9),
     ("tab.panels", 0xE737, 0x00A5A8),
-    ("tab.icons", 0xEB9F, 0xFF375F),
+    ("nav.icons", 0xEB9F, 0xFF375F),
     ("tab.control", 0xE9E9, 0x64748B),
     ("tab.notes", 0xEA8F, 0xFF453A),
-    ("set.hotkeys", 0xE765, 0xAC8E68),
+    ("nav.keys", 0xE765, 0xAC8E68),
     ("tab.system", 0xE713, 0x8E8E93),
-    ("tab.plugins", 0xEA86, 0x30B94D),
+    ("tab.plugins", 0xEA86, 0x0BA86B),
     ("tab.about", 0xE946, 0x3A7BD5),
     ("tab.support", 0xEB52, 0xF47535),
 ];
@@ -64,13 +64,31 @@ pub const SUPPORT: usize = 13;
 const HOME: &str = "https://github.com/perfree/deskglaze";
 use crate::people::AUTHOR;
 
-/// 矮窗口优先收窄分隔间距，确保最后一项也在可点击区域内。
-fn sidebar_tab(i: usize, h: f32) -> R {
+// 页面编号也供搜索、通知和插件跳转使用，分组只改变显示顺序。
+const SIDEBAR: [usize; TABS.len()] = [
+    0, 1, 2, ICONS,
+    PLUG,
+    APPS, SWITCHER, PANELS, CONTROL, NOTES, KEYS,
+    SYS, ABOUT,
+    SUPPORT,
+];
+
+fn sidebar_layout(h: f32) -> [(usize, R); TABS.len()] {
+    // 先收起分组留白和插件卡片的额外高度，再压缩行距。
+    let k = ((h - 420.0) / 210.0).clamp(0.0, 1.0);
+    let (gap, divider, extra) = (1.0 + 9.0 * k, 4.0 + 14.0 * k, 2.0 + 10.0 * k);
     let top = TOP + 36.0;
-    let gap = ((h - 400.0) * 0.1).clamp(6.0, 18.0);
-    let step = ((h - top - 8.0 - gap) / TABS.len() as f32).min(34.0);
-    let y = M + top + i as f32 * step + if i == SUPPORT { gap } else { 0.0 };
-    R::new(M + 10.0, y, SIDE - 20.0, step - 2.0)
+    let step = ((h - top - 8.0 - 2.0 * (gap + divider) - extra) / TABS.len() as f32).min(34.0);
+    let mut y = M + top;
+    SIDEBAR.map(|id| {
+        if matches!(id, SYS | SUPPORT) { y += divider; }
+        if id == PLUG { y += gap; }
+        let height = if id == PLUG { step + extra } else { step };
+        let rect = R::new(M + 10.0, y, SIDE - 20.0, height - 2.0);
+        y += height;
+        if id == PLUG { y += gap; }
+        (id, rect)
+    })
 }
 
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
@@ -860,6 +878,9 @@ impl App {
     /// 打开第 i 个搜索结果：翻到那一页，滚到它那里，亮一下
     fn jump(&mut self, i: usize) {
         let Some((f, zoom)) = self.prefs_mut().and_then(|p| Some((p.found.get(i)?.clone(), p.zoom))) else { return };
+        if f.tab == PLUG && f.name == t!("set.store") {
+            return self.setting(Act::PlugPage(crate::store::PAGE.into()));
+        }
         // 搜完以后窗口可能变过大小、设置可能改过，位置按现在的算
         let r = self.index(zoom).into_iter().find(|x| (x.tab, x.sec, &x.name, &x.path) == (f.tab, f.sec, &f.name, &f.path)).map_or(f.r, |x| x.r);
         if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.page, p.scroll, p.finding, p.sel) = (f.tab, f.sec, None, (r.y - 90.0).max(0.0), false, 0); p.plug.clear(); }
@@ -977,6 +998,43 @@ impl App {
     }
 
 
+    /// 插件市场和已安装列表是平级入口，详情仍走原有的返回路径。
+    fn plugin_tabs(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, (cx, w, h): (f32, f32, f32), store: bool) -> f32 {
+        let compact = h < 540.0;
+        let height = if compact { 34.0 } else { 56.0 };
+        let width = (w - 46.0) / 2.0;
+        if !g.dry.get() {
+            let left = with_frame_shop(|s| s.list.iter().filter(|e| e.have == crate::store::Have::No).count());
+            let market = if left > 0 { t!("set.store.left", left) } else { t!("set.store.what").to_string() };
+            let enabled = self.plugins.list.iter().filter(|p| p.on).count();
+            let installed = t!("set.plugins.count", enabled, self.plugins.list.len());
+            for (i, (title, sub, icon)) in [(t!("set.store"), market, 0xE719), (t!("set.store.installed"), installed, TABS[PLUG].1)].into_iter().enumerate() {
+                let q = R::new(cx + 18.0 + i as f32 * (width + 10.0), M + TOP - 2.0, width, height);
+                let active = store == (i == 0);
+                let green = rgba(if g.dark { 0x6AE0A5 } else { 0x08794B }, 1.0);
+                plate(g, q, 11.0);
+                if active {
+                    g.fill(q, 11.0, rgba(0x22BD78, 0.12));
+                    g.stroke(q.inset(0.6), 10.5, rgba(0x15AA68, 0.70), 1.2);
+                } else {
+                    if q.has(p.mouse.0, p.mouse.1) { g.fill(q, 11.0, g.hover()); }
+                    let dest = if i == 0 { crate::store::PAGE.into() } else { String::new() };
+                    hits.push((q, Act::PlugPage(dest)));
+                }
+                let ink = if active { green } else { g.fg() };
+                let size = if compact { 22.0 } else { 32.0 };
+                let b = R::new(q.x + 12.0, q.y + (height - size) / 2.0, size, size);
+                g.fill(b, 8.0, if active { rgba(0x0C9961, 1.0) } else { g.track() });
+                g.glyph(icon, b, size * 0.54, if active { rgba(0xFFFFFF, 1.0) } else { g.fg2() });
+                let x = b.x + b.w + 10.0;
+                let room = q.x + q.w - x - 8.0;
+                g.text(title, R::new(x, q.y + 7.0, room, 20.0), 13.5, true, Al::L, ink);
+                if !compact { g.text(&sub, R::new(x, q.y + 28.0, room, 18.0), 11.5, false, Al::L, g.fg2()); }
+            }
+        }
+        height + 6.0
+    }
+
     /// 普通设置的侧栏和分节。向导只替换导航，复用同一个滚动视口和窗口按钮。
     fn prefs_nav(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, (cx, w, h, edge): (f32, f32, f32, f32),
                  (find, store, page, store_title): (bool, bool, Option<&plugin::Plugin>, Option<&str>)) -> (usize, f32) {
@@ -1000,39 +1058,68 @@ impl App {
             g.glyph(0xE711, x, 8.0, g.fg2());
             hits.push((x, Act::FindClear));
         }
-        for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
+        let mut bottom = 0.0;
+        for (i, r) in sidebar_layout(h) {
+            let (t, ic, c) = TABS[i];
             let t = tr(t);
-            let r = sidebar_tab(i, h);
-            if i == SUPPORT {
-                let prev = sidebar_tab(ABOUT, h);
-                let line = (prev.y + prev.h + r.y) / 2.0;
-                g.fill(R::new(r.x + 6.0, line, r.w - 12.0, 0.8), 0.0, g.line());
-                g.fill(r, 9.0, rgba(c, if g.dark { 0.15 } else { 0.10 }));
+            if matches!(i, SYS | SUPPORT) {
+                g.fill(R::new(r.x + 6.0, (bottom + r.y) / 2.0, r.w - 12.0, 0.8), 0.0, g.line());
+            }
+            bottom = r.y + r.h;
+            if i == SUPPORT { g.fill(r, 9.0, rgba(c, if g.dark { 0.15 } else { 0.10 })); }
+            if i == PLUG {
+                g.wash(r, 10.0, &[rgba(0x2BD58A, if g.dark { 0.24 } else { 0.18 }), rgba(c, 0.08)]);
+                g.stroke(r.inset(0.5), 9.5, rgba(c, 0.38), 1.0);
             }
             // 选中的底色在原地亮起来，上一项同时暗下去
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
-            if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
+            if on > 0.0 {
+                let color = if i == PLUG { rgba(0x0A8655, 1.0) } else { g.accent };
+                g.fill(r, 9.0, C { a: color.a * on, ..color });
+            }
             if !g.dry.get() {
                 let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
                 let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
                 if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
             }
-            let k = (r.h - 5.0).min(21.0);
-            let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
+            let k = (r.h - 5.0).min(if i == PLUG { 25.0 } else { 21.0 });
+            let q = R::new(r.x + 18.5 - k / 2.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, 5.5, rgba(c, 1.0));
             g.fill(R::new(q.x, q.y, k, k * 0.48), 5.5, rgba(0xFFFFFF, 0.12));
             // 图标与强调色相近时也分得开
             if on > 0.0 { g.stroke(q.inset(-0.5), 6.0, rgba(0xFFFFFF, 0.55 * on), 1.0); }
             g.glyph(ic, q, k * 0.57, rgba(0xFFFFFF, 1.0));
-            let ink = if i == SUPPORT { rgba(if g.dark { 0xFFB581 } else { 0xA64413 }, 1.0) } else { g.fg() };
-            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, r.h), 13.0, i == SUPPORT, Al::L, mix(ink, rgba(0xFFFFFF, 1.0), on));
+            let ink = match i {
+                SUPPORT => rgba(if g.dark { 0xFFB581 } else { 0xA64413 }, 1.0),
+                PLUG => rgba(if g.dark { 0x6AE0A5 } else { 0x08794B }, 1.0),
+                _ => g.fg(),
+            };
+            let fg = mix(ink, rgba(0xFFFFFF, 1.0), on);
+            let reserve = if i == PLUG { 36.0 } else { 2.0 };
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 38.0 - reserve, r.h), 13.0, matches!(i, SUPPORT | PLUG), Al::L, fg);
+            if i == PLUG && !g.dry.get() {
+                let updates = FRAME_SHOP.with_borrow(|shop| match shop {
+                    Some(s) => s.available_updates(&self.plugins.list),
+                    None => crate::store::SHOP.try_lock().map_or(0, |s| s.available_updates(&self.plugins.list)),
+                });
+                if updates == 0 {
+                    g.glyph(0xE76C, R::new(r.x + r.w - 25.0, r.y, 16.0, r.h), 11.0, fg);
+                } else {
+                    let label = if updates > 99 { "99+".into() } else { updates.to_string() };
+                    let w = (g.width(&label, 10.5, true) + 9.0).max(19.0);
+                    let h = (r.h - 1.0).min(19.0);
+                    let b = R::new(r.x + r.w - w - 8.0, r.y + (r.h - h) / 2.0, w, h);
+                    g.fill(b, h / 2.0, mix(rgba(0x098653, 1.0), rgba(0xFFFFFF, 1.0), on));
+                    g.text(&label, b, 10.5, true, Al::C, mix(rgba(0xFFFFFF, 1.0), rgba(0x08794B, 1.0), on));
+                }
+            }
             hits.push((r, Act::Tab(i)));
         }
 
         // 标题；插件子页面多一个返回按钮
         let mut tx = cx + 24.0;
-        let back_to = if store_title.is_some() { Some(crate::store::PAGE.to_string()) } else if page.is_some() || store { Some(String::new()) } else { None };
+        let back_to = if store_title.is_some() { Some(crate::store::PAGE.to_string()) } else if page.is_some() { Some(String::new()) } else { None };
         if let Some(to) = back_to {
             let b = R::new(cx + 16.0, M + 11.0, 30.0, 28.0);
             g.fill(b, 14.0, g.track());
@@ -1041,7 +1128,7 @@ impl App {
             hits.push((b, Act::PlugPage(to)));
             tx = cx + 58.0;
         }
-        let title = if find { t!("set.find.title") } else if let Some(t) = store_title { t } else { page.map(|x| x.name.as_str()).unwrap_or(if store { t!("set.store") } else { tr(TABS[p.tab].0) }) };
+        let title = if find { t!("set.find.title") } else if let Some(t) = store_title { t } else { page.map(|x| x.name.as_str()).unwrap_or(tr(TABS[p.tab].0)) };
         g.text(title, R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
         if !g.dry.get() && p.tab == SWITCHER && !find && !store && page.is_none() && store_title.is_none() {
             badge(g, tx + g.width(title, 17.0, true) + 8.0, M + 26.0, t!("set.experimental"));
@@ -1061,6 +1148,9 @@ impl App {
             }
         }
 
+        if p.tab == PLUG && !find && page.is_none() && store_title.is_none() {
+            return (0, self.plugin_tabs(g, p, hits, (cx, w, h), store));
+        }
         // 小节：标题下面的一排，不跟着滚
         if !secs.is_empty() {
             let tw: Vec<f32> = secs.iter().map(|t| g.width(t, 12.5, true) + 12.0).collect();
@@ -2483,39 +2573,20 @@ impl App {
         // 插件每行的高度
         const LINE: f32 = 56.0;
         let g = r.g;
-        // 按钮画在标题栏上，这里只让搜索找得到
-        if r.log.is_some() { for t in [t!("set.plugins.folder"), t!("set.reload")] { r.seen(t, ""); r.shut(); } }
+        // 标题栏和固定换页按钮也能通过设置搜索找到。
+        if r.log.is_some() {
+            r.seen(t!("set.store"), t!("set.store.alias"));
+            for t in [t!("set.store.installed"), t!("set.plugins.folder"), t!("set.reload")] { r.seen(t, ""); }
+        }
         r.y += 2.0;
-        // 商店的入口放在最上面，写明里面有什么：只有一个按钮时容易看漏，不知道有它
-        let (left, banned, kind, kinds, tips, oops) = with_frame_shop(|s| {
-            let left = s.list.iter().filter(|e| e.have == crate::store::Have::No).count();
+        let (banned, kind, kinds, tips, oops) = with_frame_shop(|s| {
             let banned = s.banned.clone();
             let m: std::collections::HashMap<&str, String> = self.plugins.list.iter().map(|p| (p.id.as_str(), s.kind_of(&p.id, &p.tag))).collect();
             let v = s.kinds(&m.values().map(String::as_str).collect::<Vec<_>>());
             let tips: std::collections::HashMap<&str, Tip> = self.plugins.list.iter().map(|p| (p.id.as_str(), self.plug_tip(s, p))).collect();
-            (left, banned, m, v, tips, s.oops.clone())
+            (banned, m, v, tips, s.oops.clone())
         });
-        let sub = if left > 0 { t!("set.store.left", left) } else { t!("set.store.what").to_string() };
-        let c = R::new(r.cx + 18.0, r.y, r.w - 36.0, 66.0);
-        r.seen_in(c, t!("set.store"), &sub);
-        // 系统关了动画就直接变，不慢慢过渡
         let calm = !self.fx_ok();
-        let up = r.warm("商店", c, calm);
-        g.fill(c, 12.0, C { a: 0.13 + 0.09 * up, ..g.accent });
-        g.stroke(c.inset(0.5), 11.5, C { a: 0.38 + 0.42 * up, ..g.accent }, 1.0);
-        let q = R::new(c.x + 14.0, c.y + 14.0, 38.0, 38.0).inset(-1.5 * up);
-        g.fill(q, 10.0, g.accent);
-        g.glyph(0xE719, q, 19.0, rgba(0xFFFFFF, 1.0));
-        let t = t!("set.store.go");
-        let bw = g.width(t, 12.5, true) + 32.0;
-        let b = R::new(c.x + c.w - 14.0 - bw, c.y + 18.0, bw, 30.0);
-        let (x, w) = (c.x + 64.0, b.x - c.x - 74.0);
-        g.text(t!("set.store"), R::new(x, c.y + 12.0, w, 22.0), 14.5, true, Al::L, g.fg());
-        g.text(&sub, R::new(x, c.y + 35.0, w, 17.0), 11.5, false, Al::L, g.fg2());
-        g.fill(b, 15.0, g.accent);
-        g.text(t, b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
-        r.hit(c, Act::PlugPage(crate::store::PAGE.into()));
-        r.y += c.h + 12.0;
         for (id, why) in banned.iter() { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
         let ups = tips.values().filter(|t| t.up.is_some()).count();
@@ -2528,7 +2599,7 @@ impl App {
             r.chips(&v, pick, Act::PlugKind);
         }
         let mut none = true;
-        for (w, t) in [(plugin::Place::Bar, if pick.is_empty() { t!("set.plugins.bar") } else { tr(TABS[2].0) }), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
+        for (w, t) in [(plugin::Place::Bar, if pick.is_empty() { t!("set.plugins.bar") } else { t!("tab.bar") }), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
             let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).filter(|p| match pick { "" => true, HAVE => p.on, UP => tips[p.id.as_str()].up.is_some(), k => kind[p.id.as_str()] == k }).collect();
             if v.is_empty() { continue; }
             none = false;
@@ -2647,7 +2718,7 @@ impl App {
         }
         if self.plugins.list.is_empty() {
             r.note(t!("set.plugins.none"));
-            r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
+            r.btns(vec![(t!("set.store.go"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
         }
         r.note(t!("set.plugins.note"));
         self.old_rows(r);
@@ -4269,14 +4340,21 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
 mod tests {
     use super::*;
     #[test]
-    fn support_follows_about_and_fits_small_windows() {
-        assert_eq!(TABS[SUPPORT].0, "tab.support");
-        assert_eq!(SUPPORT, TABS.len() - 1);
-        for h in [320.0, LEAST.1, SIZE.1, 1080.0] {
-            let about = sidebar_tab(ABOUT, h);
-            let support = sidebar_tab(SUPPORT, h);
-            assert!(support.y >= about.y + about.h + 8.0);
-            assert!(support.h >= 13.0 && support.y + support.h <= M + h - 8.0);
+    fn sidebar_keeps_page_ids_and_fits_small_windows() {
+        let mut ids = SIDEBAR;
+        ids.sort_unstable();
+        assert_eq!(ids, std::array::from_fn(|i| i));
+        assert_eq!(SIDEBAR[3..6], [ICONS, PLUG, APPS]);
+        assert_eq!(&SIDEBAR[SIDEBAR.len() - 3..], &[SYS, ABOUT, SUPPORT]);
+        for h in [320.0, LEAST.1, 520.0, SIZE.1, 1080.0] {
+            let rows = sidebar_layout(h);
+            let mut end = M + TOP + 26.0;
+            for (id, q) in rows {
+                assert!(q.y >= end && q.h >= 13.0 && q.y + q.h <= M + h - 8.0);
+                if matches!(id, SYS | SUPPORT) { assert!(q.y - end >= 5.9); }
+                end = q.y + q.h;
+            }
+            assert!(rows[4].1.h > rows[3].1.h);
         }
     }
 
