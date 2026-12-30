@@ -1888,6 +1888,15 @@ pub fn run() {
                 with(|a| if let Some(p) = &a.pop { say(format!("面板 {:?} 高 {:.0}", p.kind.id(), p.surf.h as f32 / a.scale)); });
             }
             "pinfake" => { with(|a| { a.cfg.pins = ["notepad", "calc", "mspaint", "cmd"].map(|n| config::Pin { name: n.into(), target: format!("C:\\Windows\\System32\\{n}.exe"), ..Default::default() }).to_vec(); a.sync_dock(); a.draw_bar(); }); pump(200); }
+            // 用实际右键菜单打开第一个固定应用的启动设置，配合 type、uikey 和 save 检查编辑及回读。
+            "launchsettings" => {
+                with(|a| {
+                    let act = dock::flat(&a.dock.items).filter(|it| it.k == dock::K::App && it.pinned)
+                        .flat_map(|it| a.item_menu(it)).map(|mi| mi.act).find(|act| matches!(act, popup::Act::EditLaunch(_)));
+                    if let Some(act) = act { a.run(act); }
+                });
+                pump(300);
+            }
             // 藏起来的 Dock 收到最小化的窗口时探出来，过一会儿再藏回去；窗口是假的
             "peekdock" => {
                 with(|a| { a.dock.mouse = None; a.cfg.autohide = true; a.cfg.hide_when = 0; if let Some(i) = a.dock.items.iter_mut().find(|i| i.k == dock::K::App) { i.wins = vec![0x7FFF1]; } a.dock.dirty = true; });

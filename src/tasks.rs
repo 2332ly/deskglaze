@@ -1011,9 +1011,11 @@ fn ask_name(target: &str) -> Option<String> {
 }
 
 /// 快捷方式 → (目标 exe, AUMID)
-pub fn resolve_link(path: &str) -> Option<(String, String)> { read_link(path).map(|l| (l.0, l.1)) }
-/// 快捷方式 → (目标 exe, AUMID, 参数)
-fn read_link(path: &str) -> Option<(String, String, String)> {
+pub fn resolve_link(path: &str) -> Option<(String, String)> { read_link(path).map(|l| (l.exe, l.id)) }
+
+struct Link { shell: IShellLinkW, exe: String, id: String, args: String }
+
+fn read_link(path: &str) -> Option<Link> {
     unsafe {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         l.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
@@ -1021,10 +1023,9 @@ fn read_link(path: &str) -> Option<(String, String, String)> {
         let _ = l.GetPath(&mut b, std::ptr::null_mut(), 0);
         let n = b.iter().position(|&c| c == 0).unwrap_or(0);
         let id = l.cast::<IPropertyStore>().ok().and_then(|p| prop_string(&p, &PKEY_AppUserModel_ID)).unwrap_or_default();
-        // 参数可以很长，放不下就当没有
-        let mut a = vec![0u16; 8192];
+        let mut a = vec![0u16; 32768];
         let args = l.GetArguments(&mut a).ok().map(|_| String::from_utf16_lossy(&a[..a.iter().position(|&c| c == 0).unwrap_or(0)])).unwrap_or_default();
-        Some((String::from_utf16_lossy(&b[..n]), id, args))
+        Some(Link { shell: l, exe: String::from_utf16_lossy(&b[..n]), id, args })
     }
 }
 
@@ -1042,7 +1043,7 @@ pub fn target_key(t: &str) -> String {
         return a.to_lowercase();
     }
     if t.to_lowercase().ends_with(".lnk") {
-        if let Some((exe, id, args)) = read_link(t) {
+        if let Some(Link { exe, id, args, .. }) = read_link(t) {
             if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
                 return format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase();
             }
@@ -1052,28 +1053,26 @@ pub fn target_key(t: &str) -> String {
     steady(t).to_lowercase()
 }
 
-fn appsfolder_exe(t: &str) -> Option<String> {
+fn shell_string(it: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
-        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(t), None).ok()?;
-        let p = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let p = it.GetString(key).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
-        s.filter(|s| s.to_lowercase().ends_with(".exe"))
+        s
     }
+}
+
+fn appsfolder_exe(t: &str) -> Option<String> {
+    let it: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(t), None).ok()? };
+    shell_string(&it, &PKEY_Link_TargetParsingPath).filter(|s| s.to_lowercase().ends_with(".exe"))
 }
 
 /// 解析应用目标对应的本地文件路径，用于右键「打开文件位置」；UWP 商店应用等无本地路径时返回 None
 pub fn reveal_path(t: &str) -> Option<String> {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         if a.contains('!') { return None; }
-        let p = unsafe {
-            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(t), None).ok().and_then(|it| {
-                let raw = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
-                let s = raw.to_string().ok();
-                CoTaskMemFree(Some(raw.0 as _));
-                s
-            })
-        };
+        let p = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(t), None) }
+            .ok().and_then(|it| shell_string(&it, &PKEY_Link_TargetParsingPath));
         if let Some(path) = p.map(|s| env_path(&s)).filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
             return Some(path);
         }
@@ -1275,17 +1274,56 @@ fn launch_dir(target: &str, args: &str) -> String {
     std::path::Path::new(script.as_deref().unwrap_or(target)).parent().and_then(|d| d.to_str()).unwrap_or_default().into()
 }
 
-pub fn launch(target: &str, args: &str) {
+/// 只有显式设置过的桌面应用才解析快捷方式。保留原有参数，避免写回或修改用户的 .lnk。
+fn pin_command(target: &str, extra: &str, cwd: &str) -> Option<(String, String, String, bool)> {
+    let mut dir = env_path(cwd);
+    let mut admin = false;
+    let (exe, mut args) = if target.to_ascii_lowercase().ends_with(".lnk") {
+        let link = read_link(target)?;
+        unsafe {
+            if dir.is_empty() {
+                let mut buf = vec![0u16; 32768];
+                if link.shell.GetWorkingDirectory(&mut buf).is_ok() {
+                    dir = env_path(&String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0)?]));
+                }
+            }
+            let flags = link.shell.cast::<IShellLinkDataList>().ok()?.GetFlags().ok()?;
+            admin = flags & SLDF_RUNAS_USER.0 as u32 != 0;
+        }
+        (link.exe, link.args)
+    } else if let Some(id) = target.strip_prefix("shell:AppsFolder\\") {
+        if id.contains('!') { return None; }
+        let it: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()? };
+        (shell_string(&it, &PKEY_Link_TargetParsingPath)?, shell_string(&it, &PKEY_Link_Arguments).unwrap_or_default())
+    } else {
+        (target.into(), String::new())
+    };
+    if !exe.to_ascii_lowercase().ends_with(".exe") { return None; }
+    if !args.is_empty() && !extra.is_empty() { args.push(' '); }
+    args.push_str(extra);
+    Some((env_path(&exe), args, dir, admin))
+}
+
+pub fn launch(target: &str, args: &str) { launch_with(target, args, None); }
+
+pub fn launch_pin(target: &str, args: &str, cwd: &str) {
+    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd));
+}
+
+fn launch_with(target: &str, args: &str, cwd: Option<&str>) {
     // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     // runas: 前缀表示以管理员身份运行，由系统弹出确认
     let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
-    let (t, a) = (env_path(target), args.to_string());
+    let (t, a, cwd) = (env_path(target), args.to_string(), cwd.map(str::to_owned));
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let verb = if admin { "runas" } else { "" };
-        if let Err(e) = shell_execute(&t, &a, &launch_dir(&t, &a), verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        let (t, a, dir, elevated) = cwd.as_deref().and_then(|d| pin_command(&t, &a, d))
+            .unwrap_or((t, a, String::new(), false));
+        let verb = if admin || elevated { "runas" } else { "" };
+        let dir = if dir.is_empty() { launch_dir(&t, &a) } else { dir };
+        if let Err(e) = shell_execute(&t, &a, &dir, verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
         if com.is_ok() { CoUninitialize(); }
     });
 }
@@ -1954,6 +1992,40 @@ mod tests {
             if !pos.flags.contains(SWP_NOMOVE) { pos.x = crate::sys::test_window_x(); }
         }
         DefWindowProcW(h, m, w, l)
+    }
+
+    #[test]
+    fn pin_command_preserves_arguments_and_expands_only_paths() {
+        let args = r#"--plugin "C:\My Tools\tool.js" --format="%TEMP%|%s""#;
+        assert_eq!(pin_command(r"C:\Program Files\Editor.exe", args, "%TEMP%").unwrap(),
+            (r"C:\Program Files\Editor.exe".into(), args.into(), env_path("%TEMP%"), false));
+        assert!(pin_command(r"shell:AppsFolder\Vendor.App!Main", args, "").is_none());
+        assert!(pin_command("site.url", args, "").is_none());
+    }
+
+    #[test]
+    fn pin_command_adds_to_shortcut_without_changing_it() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("DeskGlaze 参数 {}.lnk", std::process::id()));
+        let path = file.to_str().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let base = r#"--profile "My Profile""#;
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            l.SetPath(&HSTRING::from(exe)).unwrap();
+            l.SetArguments(&HSTRING::from(base)).unwrap();
+            l.SetWorkingDirectory(w!("C:\\Windows")).unwrap();
+            l.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path), true).unwrap();
+            drop(l);
+            let first = pin_command(path, "--plugin test", "");
+            let second = pin_command(path, "", r"D:\项目");
+            let _ = std::fs::remove_file(file);
+            if com.is_ok() { CoUninitialize(); }
+            assert_eq!(first.unwrap(), (exe.into(), format!("{base} --plugin test"), r"C:\Windows".into(), false));
+            assert_eq!(second.unwrap(), (exe.into(), base.into(), r"D:\项目".into(), false));
+        }
     }
 
     #[test]

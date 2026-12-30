@@ -59,6 +59,7 @@ Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras o
 | --- | --- |
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
+| Pinned Dock app → Launch settings | Right-click a pinned desktop app to set arguments and a working directory. Extra arguments follow the shortcut’s own arguments. Changes apply on the next launch. Clicking an existing window still switches to it. Arguments are stored as plain text, so leave out passwords and tokens |
 | App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
 | Control center → Volume mixer | Expand to see the app count for the current output device, with active apps first. The list fits one to four rows. Scroll inside it to reach the rest. Mute apps individually or move a slider above zero to unmute. Sound and Volume mixer fold independently |
 | App panel → Starred | Right-click apps to star them and drag to reorder. The first two rows sit above your groups. Choose Starred as the default tab and bind Win to open Grid, List, Full screen or Compact list to return to it every time |
