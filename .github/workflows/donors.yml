@@ -1,0 +1,45 @@
+name: donors
+on:
+  push:
+    branches: [main]
+    paths: [data/donors.json, tools/release/donors.mjs, tools/release/donors.test.mjs, .github/workflows/donors.yml]
+  pull_request:
+    paths: [data/donors.json, tools/release/donors.mjs, tools/release/donors.test.mjs, .github/workflows/donors.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: node --test tools/release/donors.test.mjs tools/release/distribute.test.mjs
+      - run: node tools/release/donors.mjs
+
+  publish:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    environment: app-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: donors-cnb
+      cancel-in-progress: false
+    steps:
+      # 重跑旧任务也只发布最新的 main，避免旧名单覆盖新名单
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: node tools/release/donors.mjs --publish
+        env:
+          CNB_REPO: ${{ vars.CNB_REPO }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}

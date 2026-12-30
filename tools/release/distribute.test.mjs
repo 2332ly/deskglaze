@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, distribute, gate, notes } from './distribute.mjs';
+import { publish as publishDonors } from './donors.mjs';
 import { changed } from './sync.mjs';
 import { Cnb } from './lib/cnb.mjs';
 import { GitHub } from './lib/github.mjs';
@@ -44,6 +45,19 @@ class World {
   go(o = {}) { const x = { fetch: this.fetch, pause: 0, dry: o.dry }; return distribute({ gh: new GitHub(x), cnb: new Cnb({ ...x, repo: 'org/app', token: 't' }), branch: this.branch, keys: { 'app-01': K.hex }, key: loadKey(K.b64), now: NOW, revoked: [], log: () => {}, ...o }); }
   get live() { return open('app', { 'app-01': K.hex }, this.cnb['channel-v1'].files['app-v1.json'].toString(), NOW + 60 * 86400).doc; }
 }
+
+test('捐赠名单独立发布，重复提交跳过，错误数据不覆盖上一版', async () => {
+  const w = new World(), cnb = new Cnb({ repo: 'org/app', token: 't', fetch: w.fetch, pause: 0 });
+  const data = amount => Buffer.from(JSON.stringify({ version: 1, updated_at: '2026-12-30',
+    donations: [{ id: 1, date: '2026-12-29', amount }] }));
+  assert.equal(await publishDonors(cnb, data(100)), true);
+  assert.equal(await publishDonors(cnb, data(100)), false);
+  assert.equal(await publishDonors(cnb, data(990)), true);
+  await assert.rejects(publishDonors(cnb, data(0)), /amount/);
+  assert.deepEqual(Object.keys(w.cnb), ['donors-v1']);
+  assert.equal(w.cnb['donors-v1'].latest, 'false');
+  assert.deepEqual(await cnb.read('donors-v1', 'donors.json'), data(990));
+});
 
 test('首发、重跑、发新版', async () => {
   const w = new World(); w.publish('v0.2.4');

@@ -11,6 +11,9 @@ use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
 
 #[path = "onboarding.rs"]
 pub mod onboarding;
+#[path = "donor_view.rs"]
+mod donor_view;
+pub use donor_view::{DonorAction, DonorView};
 
 /// 边栏宽度
 const SIDE: f32 = 196.0;
@@ -801,7 +804,7 @@ impl App {
             _ => vec![],
         }
     }
-    fn page(&self, r: &mut Rows) {
+    fn page(&self, r: &mut Rows, donors: DonorView) {
         r.note(tr(onboarding::INTRO[r.tab]));
         match r.tab {
             0 => self.tab_style(r),
@@ -815,7 +818,10 @@ impl App {
             NOTES => self.tab_note(r),
             KEYS => self.tab_keys(r),
             SYS => self.tab_sys(r),
-            ABOUT => self.tab_about(r),
+            ABOUT => {
+                self.tab_about(r);
+                self.donor_board(r, donors);
+            }
             _ => self.tab_plug(r),
         }
     }
@@ -829,7 +835,7 @@ impl App {
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
                 let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, cursor: &input::Cursor::default(), cal_src: "", auth: false, draft: None, caret: &self.caret, sub: false };
-                self.page(&mut r);
+                self.page(&mut r, DonorView::default());
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
             }
@@ -855,6 +861,7 @@ impl App {
         self.cancel_menu_sub();
         self.sub = None;
         self.glide.light(r);
+        self.about_seen();
         self.draw_pop();
     }
     /// 方向键选中的结果滚进视野
@@ -1130,7 +1137,7 @@ impl App {
                 // 小节里直接从卡片开始的，与上面留一点空
                 if tabs_height > 0.0 { r.y += 6.0; }
                 r.y0 = r.y;
-                self.page(&mut r)
+                self.page(&mut r, p.donors)
             }
         }
         r.end();
@@ -2466,7 +2473,9 @@ impl App {
             g.text(t, R::new(q.x, q.y + QR + 14.0, QR, 22.0), 13.0, true, Al::C, fg);
         }
         r.y += QR + 62.0;
-        r.note(t!("about.donate.note"));
+        for text in [t!("about.donate.note"), t!("about.donate.how")] {
+            for line in crate::panel::wrap_kept(g, text, 11.0, r.w - 52.0, usize::MAX).iter() { r.note(line); }
+        }
     }
 
     fn tab_plug(&self, r: &mut Rows) {
@@ -3519,8 +3528,13 @@ impl App {
     pub fn store_seen(&mut self, gap: u64) {
         if self.prefs_mut().is_some_and(|p| !p.min && crate::store::in_store(p.page.as_deref())) { self.store_list(false, gap); }
     }
-    /// 停在关于页时，取一次最新的贡献者
-    fn people_seen(&mut self) { if self.prefs_mut().is_some_and(|p| !p.min && p.tab == ABOUT) { crate::people::refresh(self.ctl.0 as isize); } }
+    /// 关于页显示时，刷新贡献者和捐赠榜。绘制、滚动和建立搜索索引都不发起名单请求。
+    fn about_seen(&mut self) {
+        if self.prefs_mut().is_some_and(|p| !p.min && p.tab == ABOUT && !p.finding) {
+            crate::people::refresh(self.ctl.0 as isize);
+            crate::donors::refresh(self.ctl.0 as isize);
+        }
+    }
     fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     /// 装插件时计不计数，默认计
     fn store_tally(&self) -> bool { self.cfg.val(crate::store::PAGE, "count") != Some("0") }
@@ -3629,7 +3643,7 @@ impl App {
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
-        if hid { crate::store::clear_ask(None); self.store_seen(5); self.people_seen(); }
+        if hid { crate::store::clear_ask(None); self.store_seen(5); self.about_seen(); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             let ph = p.surf.hwnd.0 as isize;
@@ -3936,6 +3950,14 @@ impl App {
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
             Act::Win(k) => return self.win(k),
+            Act::Donors(action) => {
+                match action {
+                    DonorAction::Refresh => crate::donors::refresh(self.ctl.0 as isize),
+                    DonorAction::Recent(recent) => if let Some(p) = self.prefs_mut() { p.donors = DonorView { recent, all: false }; },
+                    DonorAction::Expand => if let Some(p) = self.prefs_mut() { p.donors.all = !p.donors.all; },
+                }
+                return self.draw_prefs_now();
+            }
             Act::CalSource(op, id) => {
                 match op {
                     3 | 4 => {
@@ -3995,7 +4017,7 @@ impl App {
                 crate::store::clear_ask(None);
                 self.cancel_menu_sub();
                 self.sub = None;
-                self.people_seen();
+                self.about_seen();
                 return self.draw_pop();
             }
             Act::Sec(i) => { if let Some(p) = self.prefs_mut() { (p.sec, p.scroll) = (i, 0.0); } return self.draw_pop(); }

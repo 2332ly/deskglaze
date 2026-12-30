@@ -55,6 +55,7 @@ mod news;
 mod panel;
 mod peek;
 mod people;
+mod donors;
 mod notify;
 mod osd;
 mod pinyin;
