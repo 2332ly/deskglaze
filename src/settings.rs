@@ -2260,6 +2260,7 @@ impl App {
         r.head(t!("set.hotkeys"));
         // 搜索结果里只留各自独立分类页里的那一个
         if r.log.is_none() { self.apps_key(r); }
+        r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
             r.head(t!("set.hotkey.plugins"));

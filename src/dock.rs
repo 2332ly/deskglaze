@@ -388,6 +388,7 @@ pub struct Dock {
     spots: Vec<Spot>,
     wheel: Instant,
     last_click: Option<(String, ClickKind, Instant)>,
+    number_cycle: Option<(String, Vec<isize>, usize, Instant)>,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
     /// 后面垫着窗口，不是桌面：玻璃边缘不能再折射壁纸
@@ -447,7 +448,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, slide: 0.0, dirty: true,
-            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
+            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -736,7 +737,14 @@ impl App {
         self.home(|a| a.listers = a.find_listers());
         if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
         let tray_live = tray::live_entries();
-        self.each(|a| a.sync_one(&tray_live));
+        let mut slots = vec![];
+        self.each(|a| {
+            a.sync_one(&tray_live);
+            if a.cfg.dock_numbers && a.cfg.dock_on() {
+                slots.push((a.screen, numbered(&a.dock.items).take(10).count()));
+            }
+        });
+        crate::winkey::dock_slots(slots);
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放。在别的虚拟桌面上的留着，切过去时不用重新读
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| flat(&d.items).chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || matches!(p.tab, crate::settings::PLUG | crate::settings::ABOUT)));
@@ -1702,6 +1710,21 @@ impl App {
         tasks::launch(&it.target, &it.args);
     }
 
+    pub fn dock_number(&mut self, slot: usize) {
+        let Some((i, it)) = numbered(&self.dock.items).nth(slot).map(|(i, it)| (i, it.clone())) else { return };
+        if it.k == K::Group || it.folder() { return self.dock_click(i); }
+        let far = self.far_wins(&it);
+        let wins = if far.is_empty() { &it.wins } else { &far };
+        if wins.is_empty() { return self.app_click(&it); }
+        let prev = self.dock.number_cycle.take().filter(|(key, _, _, at)| *key == it.key && at.elapsed().as_millis() < 1500);
+        let (order, k) = cycle_number(wins, self.fg, &self.mru, prev.map(|(_, v, k, _)| (v, k)));
+        let h = order[k];
+        self.dock.number_cycle = Some((it.key, order, k, Instant::now()));
+        self.step_out();
+        self.close_pop();
+        self.win_show(h);
+    }
+
     pub fn dock_click(&mut self, i: usize) {
         let it = self.dock.items[i].clone();
         match it.k {
@@ -2062,9 +2085,37 @@ pub fn apps_icon(g: &Gfx, r: R) {
     }
 }
 
+fn numbered(items: &[Item]) -> impl Iterator<Item = (usize, &Item)> {
+    items.iter().enumerate().filter(|(_, it)| matches!(it.k, K::App | K::Group))
+}
+
+// 激活后系统会重排窗口。连按期间沿用最初的顺序，避免三个窗口只能来回切两个。
+fn cycle_number(wins: &[isize], fg: isize, mru: &[isize], prev: Option<(Vec<isize>, usize)>) -> (Vec<isize>, usize) {
+    if let Some((v, k)) = prev.filter(|(v, _)| v.len() == wins.len() && v.iter().all(|h| wins.contains(h))) {
+        return (v, (k + 1) % wins.len());
+    }
+    let k = wins.iter().position(|h| *h == fg).map(|k| (k + 1) % wins.len())
+        .or_else(|| mru.iter().find_map(|h| wins.iter().position(|w| w == h))).unwrap_or(0);
+    (wins.to_vec(), k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbered_apps_keep_order_during_activation() {
+        let mut v = vec![super::groups::app("launcher", ""), super::groups::app("a", ""), super::groups::app("line", ""), super::groups::app("b", "")];
+        v[0].k = K::Apps;
+        v[2].k = K::Sep;
+        assert_eq!(numbered(&v).map(|(i, _)| i).collect::<Vec<_>>(), [1, 3]);
+        let a = cycle_number(&[1,2,3], 7, &[7,2], None);
+        assert_eq!(a.0[a.1], 2);
+        let b = cycle_number(&[2,1,3], 2, &[2,7], Some(a));
+        assert_eq!(b.0[b.1], 3);
+        let c = cycle_number(&[3,2,1], 3, &[3,2], Some(b));
+        assert_eq!(c.0[c.1], 1);
+        assert_eq!(cycle_number(&[2], 2, &[], Some(c)), (vec![2], 0));
+    }
     #[test]
     fn hosted_apps_are_not_named_after_the_runtime() {
         let it = |key: &str, exe: &str| Item { k: K::App, key: key.into(), name: "FinalShell 4.6.5".into(), target: exe.into(), args: String::new(), icon: String::new(), pinned: false, wins: vec![1], exe: exe.into(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
