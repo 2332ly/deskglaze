@@ -572,10 +572,14 @@ impl Gfx {
     }
     /// 自上而下的渐变
     pub fn wash(&self, r: R, rad: f32, c: &[C]) {
+        self.gradient(r, rad, c, (r.x, r.y + r.h));
+    }
+    /// 从左上角到指定终点的线性渐变。
+    pub fn gradient(&self, r: R, rad: f32, c: &[C], end: (f32, f32)) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         let n = (c.len() - 1).max(1) as f32;
         let s: Vec<_> = c.iter().enumerate().map(|(i, &color)| D2D1_GRADIENT_STOP { position: i as f32 / n, color }).collect();
-        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x, Y: r.y + r.h } };
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: end.0, Y: end.1 } };
         unsafe {
             if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);

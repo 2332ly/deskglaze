@@ -4,7 +4,7 @@
 
 **Add a Dock and top bar to Windows 10 or 11, with or without the Windows taskbar.**
 
-[**Download DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases) · [▶ Watch the 2-minute demo on Bilibili](https://www.bilibili.com/video/BV1Fp2gzwEek/) · [简体中文](README.md)
+[Official website](https://deskglaze.perfree.org.cn) · [**Download DeskGlaze**](https://github.com/perfree/deskglaze/releases/latest) · [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases) · [▶ Watch the 2-minute demo on Bilibili](https://www.bilibili.com/video/BV1Fp2gzwEek/) · [简体中文](README.md)
 
 [Getting started](#getting-started) · [Preview](#preview) · [Settings](#settings) · [Plugins](#plugins) · [Updates and backups](#updates-and-backups) · [Build from source](#build-from-source)
 
@@ -49,7 +49,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 ### Plugin store and desktop interactions
 
-Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Browse categories or search in **Settings → Plugin center → Plugin store**. **After installation, select Installed and switch the plugin on.**
+Want network speed in the top bar, album art in the Dock or sticky notes on your desktop? Select **Plugin center** at the top of the Settings sidebar to open the **Plugin store**. Browse the categories below the featured plugin or search at the top right. **After installation, select Installed and switch the plugin on.**
 
 Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras or toss in some fish food and see who gets there first. Click a plugin’s top bar icon to open its panel. For Falling Seasons, right-click the icon and choose **Toss everything up** to send the leaves flying off the Dock.
 
@@ -63,7 +63,7 @@ Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras o
 | App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
 | Control center → Volume mixer | Expand to see the app count for the current output device, with active apps first. The list fits one to four rows. Scroll inside it to reach the rest. Mute apps individually or move a slider above zero to unmute. Sound and Volume mixer fold independently |
 | App panel → Starred | Right-click apps to star them and drag to reorder. The first two rows sit above your groups. Choose Starred as the default tab and bind Win to open Grid, List, Full screen or Compact list to return to it every time |
-| Plugin store → macOS names for Chinese | Toggle this bundled pack to use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
+| Appearance → Colors & font → macOS names for Chinese | Use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
 | Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
@@ -107,7 +107,7 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 
 ## Plugins
 
-DeskGlaze ships without plugins. Open **Settings → Plugin center → Plugin store** and search by name, description or author. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
+Open **Settings → Plugin center** and search by name, description or author. Select **Source** to change the download source or enter a custom mirror URL. Check the source and requested permissions before installing. Plugins that run scripts have the same permissions as your user account.
 
 Select **Installed** to switch a plugin on, adjust its settings with the gear button or check for updates. You can turn individual plugins off and back on without reinstalling them.
 

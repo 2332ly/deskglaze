@@ -3,6 +3,7 @@ name = "deskglaze"
 version = "0.2.7"
 edition = "2021"
 license = "MIT"
+homepage = "https://deskglaze.perfree.org.cn"
 repository = "https://github.com/perfree/deskglaze"
 description = "可自由定制、支持插件的 Windows 10 / 11 桌面外壳（Dock + 顶栏）"
 

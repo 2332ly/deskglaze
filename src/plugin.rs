@@ -25,6 +25,8 @@ pub const MENU: usize = 30;
 pub const API: &str = "10";
 pub const MAC_NAMES: &str = "macos-zh";
 const MAC_MANIFEST: &str = include_str!("../examples/plugins/macos-zh/plugin.ini");
+/// 中文命名沿用原来的启用记录，只在外观主题中管理。
+pub fn listed(id: &str) -> bool { id != MAC_NAMES }
 mod extensions;
 mod activities;
 mod bridge;
@@ -1401,11 +1403,11 @@ impl Host {
     /// 与 id 同在一处（顶栏、Dock）的插件
     pub fn row(&self, id: &str) -> Vec<String> {
         let w = self.list.iter().find(|p| p.id == id).map(|p| p.place);
-        self.list.iter().filter(|p| Some(p.place) == w).map(|p| p.id.clone()).collect()
+        self.list.iter().filter(|p| Some(p.place) == w && listed(&p.id)).map(|p| p.id.clone()).collect()
     }
     /// 放在 w 处的插件的先后：启用的按配置里的顺序，其余按标识排在后面
     pub fn lineup(&self, order: &[String], w: Place) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].place == w).collect();
+        let mut v: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].place == w && listed(&self.list[*i].id)).collect();
         v.sort_by_key(|i| order.iter().position(|o| *o == self.list[*i].id).unwrap_or(usize::MAX));
         v
     }
@@ -2271,6 +2273,10 @@ mod tests {
         assert!(host.list[0].plain());
         assert!(host.terms(&on, "zh").contains("app.explorer=访达"));
         assert!(host.terms(&on, "en").is_empty() && host.terms(&[], "zh").is_empty());
+        let place = host.list[0].place;
+        host.list.push(Plugin { id: "other".into(), place, ..Default::default() });
+        assert_eq!(host.lineup(&on, place), [1]);
+        assert_eq!(host.row("other"), ["other"]);
     }
     #[test]
     fn icon_plugins() {

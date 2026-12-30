@@ -789,7 +789,7 @@ impl Up {
         let web = |t: &str, hot: bool| b(t, hot, Act::Launch(page(self.rel.as_ref().map(|r| r.tag.as_str())), String::new()));
         // 内容就显示在下面，按钮只用来打开网页
         let more = || web(t!("update.page"), false);
-        let src = b(t!("update.source"), false, Act::PlugPage(store::PAGE.into()));
+        let src = b(t!("update.source"), false, Act::Tab(crate::settings::STORE_SOURCE));
         let me = t!("update.mine", show(mine()));
         let mut s = vec![];
         let v = match (&self.rel, self.stage) {
@@ -921,7 +921,7 @@ impl App {
             return;
         }
         self.open_prefs();
-        if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::Tab(crate::settings::PLUG)); a.setting(Act::PlugKind(store::UP.into())); }); }
+        if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::PlugPage(String::new())); a.setting(Act::PlugKind(store::UP.into())); }); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }

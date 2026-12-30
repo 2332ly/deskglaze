@@ -473,6 +473,7 @@ fn show_raw(text: &str, first: bool) -> Option<Index> {
         let lt = LANG_TURN.load(SeqCst);
         let code = crate::lang::code();
         let mut x = parse_in(code, text)?;
+        x.list.retain(|e| crate::plugin::listed(&e.id));
         for e in &mut x.list { e.have = check(e); }
         let mut s = SHOP.lock().unwrap();
         if first && !s.list.is_empty() { return Some(x); }
@@ -494,6 +495,7 @@ fn show_signed(g: &dist::Good<StoreDoc>, first: bool) -> bool {
         let lt = LANG_TURN.load(SeqCst);
         let code = crate::lang::code();
         let (mut list, banned) = (g.doc.list(code), g.doc.banned(&root));
+        list.retain(|e| crate::plugin::listed(&e.id));
         for e in &mut list {
             e.have = apply_banned_have(check(e), &e.id, &banned);
             if !g.late { catalog::claim(&root, e); }

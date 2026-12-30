@@ -2187,7 +2187,7 @@ pub fn run() {
             "over" => with(|a| { let (k, c) = v.split_once(',').unwrap_or((v, "0")); a.bar.over = Some((k.parse().unwrap_or(1), u32::from_str_radix(c, 16).unwrap_or(0))); }),
             "point" => { with(|a| { let x: f32 = v.parse().unwrap_or(0.0); a.dock.mouse = Some((a.dock.surf.w as f32 / a.scale * x, a.dock.surf.h as f32 / a.scale - 24.0)); a.dock.dirty = true; }); pump(600); }
             // 完整走一遍设置窗口的点击、输入、最小化、还原、关闭
-            "drive" => {
+            "drive" | "marketnav" => {
                 let click = |f: &dyn Fn(&popup::Act) -> bool| {
                     let mut p = None;
                     with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(f) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
@@ -2198,7 +2198,34 @@ pub fn run() {
                 let state = || { let mut s = String::new(); with(|a| s = format!("窗口={:?} Dock图标={}", a.prefs.as_ref().map(|p| (p.min, p.zoom, p.tab, p.page.clone())), a.dock.items.iter().any(|i| i.k == dock::K::Prefs))); s };
                 with(|a| a.open_prefs());
                 say(format!("打开: {}", state()));
-                click(&|a| matches!(a, popup::Act::Tab(settings::PLUG)));
+                let naming = |act: &popup::Act| matches!(act, popup::Act::Plug(id) if id == plugin::MAC_NAMES);
+                if k == "marketnav" {
+                    // 外观主题 → 颜色与字体，未访问插件中心也能找到开关。
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(200))));
+                    pump(200);
+                    with(|a| assert!(a.prefs.as_ref().unwrap().find(&naming).is_some()));
+                }
+                assert!(click(&|a| matches!(a, popup::Act::Tab(settings::PLUG))));
+                let in_market = || with(|a| {
+                    let p = a.prefs.as_ref().unwrap();
+                    assert_eq!(p.page.as_deref(), Some(store::PAGE));
+                    assert!(p.find(&naming).is_none());
+                    assert!(p.find(&|a| matches!(a, popup::Act::PlugFocus(k) if k == "find")).is_some());
+                });
+                in_market();
+                assert!(click(&|a| matches!(a, popup::Act::PlugPage(p) if p.is_empty())));
+                if k == "marketnav" {
+                    with(|a| assert!(a.prefs.as_ref().is_some_and(|p| p.tab == settings::PLUG && p.page.is_none() && p.find(&naming).is_none())));
+                    assert!(click(&|a| matches!(a, popup::Act::PlugPage(p) if p == store::PAGE)));
+                    in_market();
+                    assert!(click(&|a| matches!(a, popup::Act::Sec(1))));
+                    with(|a| assert!(a.prefs.as_ref().unwrap().find(&|a| matches!(a, popup::Act::PlugSet(k, _) if k == "source")).is_some()));
+                    assert!(click(&|a| matches!(a, popup::Act::Sec(0))));
+                    assert!(click(&|a| matches!(a, popup::Act::PlugFocus(k) if k == "find")));
+                    with(|a| assert_eq!(a.prefs.as_ref().unwrap().focus.as_deref(), Some("find")));
+                    say("插件中心、已安装、下载源和市场搜索点击通过".into());
+                    continue;
+                }
                 say(format!("点插件页={} {}", click(&|a| matches!(a, popup::Act::PlugPage(p) if p == "links")), state()));
                 say(format!("点输入框={}", click(&|a| matches!(a, popup::Act::PlugFocus(_)))));
                 let mut h = 0;
