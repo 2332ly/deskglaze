@@ -92,7 +92,7 @@ fn destination(id: usize) -> (usize, usize) {
 
 fn sidebar_layout(h: f32) -> [(usize, R); SIDEBAR.len()] {
     let top = TOP + 36.0;
-    let step = ((h - top - 8.0 - SIDEBAR_DIVIDER) / SIDEBAR.len() as f32).min(40.0);
+    let step = ((h - top - 8.0 - SIDEBAR_DIVIDER) / SIDEBAR.len() as f32).min(36.0);
     let mut y = M + top;
     SIDEBAR.map(|id| {
         if id == ABOUT { y += SIDEBAR_DIVIDER; }
@@ -1239,23 +1239,23 @@ impl App {
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
             if on > 0.0 {
-                g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent });
+                g.fill(r, 8.0, C { a: g.accent.a * on, ..g.accent });
             }
             if !g.dry.get() {
                 let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
                 let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
-                if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
+                if k > 0.0 { g.fill(r, 8.0, C { a: g.hover().a * k, ..g.hover() }); }
             }
-            let k = (r.h - 4.0).min(24.0);
-            let q = R::new(r.x + 21.0 - k / 2.0, r.y + (r.h - k) / 2.0, k, k);
+            let k = (r.h - 4.0).min(20.0);
+            let q = R::new(r.x + 19.0 - k / 2.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, k * 0.26, rgba(c, 1.0));
             g.wash(q, k * 0.26, &[rgba(0xFFFFFF, 0.22), rgba(0xFFFFFF, 0.0)]);
             // 图标与强调色相近时也分得开
             if on > 0.0 { g.stroke(q.inset(-0.5), k * 0.26 + 0.5, rgba(0xFFFFFF, 0.55 * on), 1.0); }
-            g.glyph(ic, q, k * 0.57, rgba(0xFFFFFF, 1.0));
-            let fg = mix(g.fg(), rgba(0xFFFFFF, 1.0), on);
+            g.glyph(ic, q, k * 0.60, rgba(0xFFFFFF, 1.0));
+            let fg = mix(mix(g.fg(), g.fg2(), 0.25), rgba(0xFFFFFF, 1.0), on);
             let reserve = if i == PLUG { 36.0 } else { 2.0 };
-            g.text(t, R::new(r.x + 43.0, r.y, r.w - 43.0 - reserve, r.h), 14.0f32.min(r.h - 2.0), false, Al::L, fg);
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 38.0 - reserve, r.h), 12.5f32.min(r.h - 2.0), false, Al::L, fg);
             if i == PLUG && !g.dry.get() {
                 let updates = FRAME_SHOP.with_borrow(|shop| match shop {
                     Some(s) => s.available_updates(&self.plugins.list),
@@ -4636,7 +4636,7 @@ mod tests {
                 end = q.y + q.h;
             }
             assert_eq!(rows[0].1.h, rows[1].1.h);
-            if h >= SIZE.1 { assert_eq!(rows[0].1.h, 38.0); }
+            if h >= SIZE.1 { assert_eq!(rows[0].1.h, 34.0); }
         }
     }
 
