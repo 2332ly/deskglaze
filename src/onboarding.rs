@@ -6,7 +6,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_LEF
 
 pub(super) const INTRO: [&str; TABS.len()] = [
     "intro.style", "intro.dock", "intro.bar", "intro.apps", "intro.switch", "intro.panels", "intro.icons",
-    "intro.control", "intro.notes", "intro.keys", "intro.system", "intro.plugins", "intro.about",
+    "intro.control", "intro.notes", "intro.keys", "intro.system", "intro.plugins", "intro.about", "intro.support",
 ];
 
 const STEPS: [&str; 7] = ["guide.welcome", "tab.layout", "tab.style", "guide.tour", "guide.options", "tab.plugins", "guide.finish"];

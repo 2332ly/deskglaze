@@ -30,7 +30,7 @@ const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
 use crate::lang::tr;
-const TABS: [(&str, u32, u32); 13] = [
+const TABS: [(&str, u32, u32); 14] = [
     ("tab.style", 0xE790, 0xBF5AF2),
     ("Dock", 0xE90E, 0x0A84FF),
     ("tab.bar", 0xE7F4, 0x5E5CE6),
@@ -44,6 +44,7 @@ const TABS: [(&str, u32, u32); 13] = [
     ("tab.system", 0xE713, 0x8E8E93),
     ("tab.plugins", 0xEA86, 0x30B94D),
     ("tab.about", 0xE946, 0x3A7BD5),
+    ("tab.support", 0xEB52, 0xF47535),
 ];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
 pub const APPS: usize = 3;
@@ -59,13 +60,19 @@ const BUG: usize = 300 + SYS;
 pub const TRAY: usize = 402;
 pub const PLUG: usize = 11;
 pub const ABOUT: usize = 12;
+pub const SUPPORT: usize = 13;
 const HOME: &str = "https://github.com/perfree/deskglaze";
 use crate::people::AUTHOR;
-/// 收款码，从 assets 里的原图裁出来的，只留二维码和一圈白边
-const PAY_WECHAT: &[u8] = include_bytes!("../assets/pay-wechat.png");
-const PAY_ALIPAY: &[u8] = include_bytes!("../assets/pay-alipay.png");
-/// 收款码显示多大
-const QR: f32 = 200.0;
+
+/// 矮窗口优先收窄分隔间距，确保最后一项也在可点击区域内。
+fn sidebar_tab(i: usize, h: f32) -> R {
+    let top = TOP + 36.0;
+    let gap = ((h - 400.0) * 0.1).clamp(6.0, 18.0);
+    let step = ((h - top - 8.0 - gap) / TABS.len() as f32).min(34.0);
+    let y = M + top + i as f32 * step + if i == SUPPORT { gap } else { 0.0 };
+    R::new(M + 10.0, y, SIDE - 20.0, step - 2.0)
+}
+
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const APP_KEYS: [(&str, &str); 5] = [("set.off", ""), ("set.hotkey.win", "win"), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
 pub const PLUG_KEYS: [(&str, &str); 9] = [("set.off", ""), ("set.hotkey.dctrl", "double+ctrl"), ("set.hotkey.dalt", "double+alt"), ("set.hotkey.dshift", "double+shift"), ("set.hotkey.alt", "alt+space"), ("set.hotkey.ctrlalt", "ctrl+alt+space"), ("Ctrl+Shift+Space", "ctrl+shift+space"), ("Ctrl+Alt+K", "ctrl+alt+k"), ("Ctrl+Shift+K", "ctrl+shift+k")];
@@ -805,7 +812,9 @@ impl App {
         }
     }
     fn page(&self, r: &mut Rows, donors: DonorView) {
-        r.note(tr(onboarding::INTRO[r.tab]));
+        let intro = tr(onboarding::INTRO[r.tab]);
+        if r.tab == SUPPORT { return self.tab_support(r, intro, donors); }
+        r.note(intro);
         match r.tab {
             0 => self.tab_style(r),
             1 => self.tab_dock(r),
@@ -818,10 +827,7 @@ impl App {
             NOTES => self.tab_note(r),
             KEYS => self.tab_keys(r),
             SYS => self.tab_sys(r),
-            ABOUT => {
-                self.tab_about(r);
-                self.donor_board(r, donors);
-            }
+            ABOUT => self.tab_about(r),
             _ => self.tab_plug(r),
         }
     }
@@ -861,7 +867,7 @@ impl App {
         self.cancel_menu_sub();
         self.sub = None;
         self.glide.light(r);
-        self.about_seen();
+        self.refresh_lists();
         self.draw_pop();
     }
     /// 方向键选中的结果滚进视野
@@ -994,12 +1000,15 @@ impl App {
             g.glyph(0xE711, x, 8.0, g.fg2());
             hits.push((x, Act::FindClear));
         }
-        // 窗口矮时每项收窄一点
-        let ty = M + TOP + 36.0;
-        let step = ((h - (ty - M) - 8.0) / TABS.len() as f32).min(34.0);
         for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
             let t = tr(t);
-            let r = R::new(M + 10.0, ty + i as f32 * step, SIDE - 20.0, step - 2.0);
+            let r = sidebar_tab(i, h);
+            if i == SUPPORT {
+                let prev = sidebar_tab(ABOUT, h);
+                let line = (prev.y + prev.h + r.y) / 2.0;
+                g.fill(R::new(r.x + 6.0, line, r.w - 12.0, 0.8), 0.0, g.line());
+                g.fill(r, 9.0, rgba(c, if g.dark { 0.15 } else { 0.10 }));
+            }
             // 选中的底色在原地亮起来，上一项同时暗下去
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
@@ -1016,7 +1025,8 @@ impl App {
             // 图标与强调色相近时也分得开
             if on > 0.0 { g.stroke(q.inset(-0.5), 6.0, rgba(0xFFFFFF, 0.55 * on), 1.0); }
             g.glyph(ic, q, k * 0.57, rgba(0xFFFFFF, 1.0));
-            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, r.h), 13.0, false, Al::L, mix(g.fg(), rgba(0xFFFFFF, 1.0), on));
+            let ink = if i == SUPPORT { rgba(if g.dark { 0xFFB581 } else { 0xA64413 }, 1.0) } else { g.fg() };
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, r.h), 13.0, i == SUPPORT, Al::L, mix(ink, rgba(0xFFFFFF, 1.0), on));
             hits.push((r, Act::Tab(i)));
         }
 
@@ -2399,8 +2409,17 @@ impl App {
         g.fill(b, 14.0, rgba(0xFFFFFF, 0.16));
         g.stroke(b.inset(0.4), 13.6, rgba(0xFFFFFF, 0.34), 0.8);
         crate::bar::logo(g, self.cfg.logo, b.x + 26.0, b.y + 26.0, white, 1.8);
-        g.text(t!("about.name"), R::new(b.x + 68.0, b.y + 2.0, q.w - 110.0, 28.0), 20.0, true, Al::L, white);
-        g.text(&t!("about.version", env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE")), R::new(b.x + 68.0, b.y + 30.0, q.w - 110.0, 18.0), 12.0, false, Al::L, rgba(0xFFFFFF, 0.78));
+        let label = t!("tab.support");
+        let bw = g.width(label, 13.0, true).ceil() + 56.0;
+        let button = R::new(q.x + q.w - bw - 22.0, b.y + 8.0, bw, 36.0);
+        let text_w = button.x - b.x - 78.0;
+        g.text(t!("about.name"), R::new(b.x + 68.0, b.y + 2.0, text_w, 28.0), 20.0, true, Al::L, white);
+        g.text(&t!("about.version", env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE")), R::new(b.x + 68.0, b.y + 30.0, text_w, 18.0), 12.0, false, Al::L, rgba(0xFFFFFF, 0.78));
+        g.fill(button, 18.0, rgba(0xFFFFFF, if r.over(button) { 0.32 } else { 0.18 }));
+        g.stroke(button.inset(0.5), 17.5, rgba(0xFFFFFF, 0.48), 1.0);
+        g.glyph(TABS[SUPPORT].1, R::new(button.x + 14.0, button.y, 18.0, button.h), 15.0, rgba(0xFFD1AC, 1.0));
+        g.text(label, R::new(button.x + 38.0, button.y, bw - 42.0, button.h), 13.0, true, Al::L, white);
+        r.hit(button, Act::Tab(SUPPORT));
         for (i, l) in about.iter().enumerate() { g.text(l, R::new(q.x + 22.0, q.y + 88.0 + i as f32 * 20.0, q.w - 40.0, 20.0), 12.5, false, Al::L, rgba(0xFFFFFF, 0.92)); }
         r.y += q.h;
         r.shut();
@@ -2457,25 +2476,6 @@ impl App {
         }
         r.y += 46.0;
         r.note(if loading { t!("about.people.loading") } else if failed { t!("about.people.failed") } else { t!("about.people.note") });
-
-        r.head(t!("about.donate"));
-        r.row();
-        r.seen(t!("about.donate"), t!("about.donate.more"));
-        let half = (r.e() - r.x()) / 2.0;
-        // 二维码始终白底黑码，深色外观下也扫得出来
-        for (i, (t, c, key, png)) in [(t!("about.wechat"), 0x07C160, "wechat", PAY_WECHAT), (t!("about.alipay"), 0x1677FF, "alipay", PAY_ALIPAY)].into_iter().enumerate() {
-            let q = R::new((r.x() + half * (i as f32 + 0.5) - QR / 2.0).round(), r.y + 18.0, QR, QR);
-            if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
-                g.fill(q.inset(-8.0), 12.0, white);
-                g.stroke(q.inset(-8.0), 12.0, rgba(c, 1.0), 2.0);
-                if let Some(b) = self.icons.art(g, key, png, (QR * self.scale).round() as i32) { g.image(&b, q, 1.0); }
-            }
-            g.text(t, R::new(q.x, q.y + QR + 14.0, QR, 22.0), 13.0, true, Al::C, fg);
-        }
-        r.y += QR + 62.0;
-        for text in [t!("about.donate.note"), t!("about.donate.how")] {
-            for line in crate::panel::wrap_kept(g, text, 11.0, r.w - 52.0, usize::MAX).iter() { r.note(line); }
-        }
     }
 
     fn tab_plug(&self, r: &mut Rows) {
@@ -3528,12 +3528,11 @@ impl App {
     pub fn store_seen(&mut self, gap: u64) {
         if self.prefs_mut().is_some_and(|p| !p.min && crate::store::in_store(p.page.as_deref())) { self.store_list(false, gap); }
     }
-    /// 关于页显示时，刷新贡献者和捐赠榜。绘制、滚动和建立搜索索引都不发起名单请求。
-    fn about_seen(&mut self) {
-        if self.prefs_mut().is_some_and(|p| !p.min && p.tab == ABOUT && !p.finding) {
-            crate::people::refresh(self.ctl.0 as isize);
-            crate::donors::refresh(self.ctl.0 as isize);
-        }
+    /// 关于页预取捐赠榜，直接进入支持页也取最新数据。绘制和建立搜索索引不联网。
+    fn refresh_lists(&mut self) {
+        let Some(tab) = self.prefs_mut().filter(|p| !p.min && !p.finding).map(|p| p.tab) else { return };
+        if tab == ABOUT { crate::people::refresh(self.ctl.0 as isize); }
+        if matches!(tab, ABOUT | SUPPORT) { crate::donors::refresh(self.ctl.0 as isize); }
     }
     fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     /// 装插件时计不计数，默认计
@@ -3643,7 +3642,7 @@ impl App {
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
-        if hid { crate::store::clear_ask(None); self.store_seen(5); self.about_seen(); }
+        if hid { crate::store::clear_ask(None); self.store_seen(5); self.refresh_lists(); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             let ph = p.surf.hwnd.0 as isize;
@@ -3953,8 +3952,7 @@ impl App {
             Act::Donors(action) => {
                 match action {
                     DonorAction::Refresh => crate::donors::refresh(self.ctl.0 as isize),
-                    DonorAction::Recent(recent) => if let Some(p) = self.prefs_mut() { p.donors = DonorView { recent, all: false }; },
-                    DonorAction::Expand => if let Some(p) = self.prefs_mut() { p.donors.all = !p.donors.all; },
+                    DonorAction::Show(view) => if let Some(p) = self.prefs_mut() { p.donors = view; },
                 }
                 return self.draw_prefs_now();
             }
@@ -4017,7 +4015,7 @@ impl App {
                 crate::store::clear_ask(None);
                 self.cancel_menu_sub();
                 self.sub = None;
-                self.about_seen();
+                self.refresh_lists();
                 return self.draw_pop();
             }
             Act::Sec(i) => { if let Some(p) = self.prefs_mut() { (p.sec, p.scroll) = (i, 0.0); } return self.draw_pop(); }
@@ -4270,6 +4268,18 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn support_follows_about_and_fits_small_windows() {
+        assert_eq!(TABS[SUPPORT].0, "tab.support");
+        assert_eq!(SUPPORT, TABS.len() - 1);
+        for h in [320.0, LEAST.1, SIZE.1, 1080.0] {
+            let about = sidebar_tab(ABOUT, h);
+            let support = sidebar_tab(SUPPORT, h);
+            assert!(support.y >= about.y + about.h + 8.0);
+            assert!(support.h >= 13.0 && support.y + support.h <= M + h - 8.0);
+        }
+    }
+
     #[test]
     fn finding() {
         crate::lang::set(1);

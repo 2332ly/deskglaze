@@ -1,6 +1,6 @@
 # 更新与商店的分发
 
-「关于」页的捐赠名单单独同步到 CNB，日常只需修改一个 JSON。见[维护捐赠感谢榜](donors.md)。
+「支持作者」页的捐赠名单单独同步到 CNB，日常只需修改一个 JSON。见[维护捐赠感谢榜](donors.md)。
 
 主程序的更新清单、插件商店的目录都有官方签名，GitHub 和 CNB 各放一份。程序先验签再使用，从哪里下载不影响安全。协议见插件仓库的 [docs/protocol.md](https://github.com/perfree/deskglaze-plugins/blob/main/docs/protocol.md)，商店一侧见那边的 docs/maintain.md。
 

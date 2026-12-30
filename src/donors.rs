@@ -1,4 +1,4 @@
-//! 只读的捐赠榜。每次进入关于页都取新数据，联网前或失败时用最近一份完整名单。
+//! 只读的捐赠榜。进入支持作者或关于页时取新数据，联网前或失败时用最近一份完整名单。
 use crate::{dist, people, store};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};

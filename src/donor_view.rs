@@ -1,23 +1,74 @@
-//! 关于页底部的捐赠感谢榜。只在可见行绘制头像和留言。
+//! 支持作者页。收款码随程序提供，公开的捐赠记录单独更新。
 use super::*;
 use crate::donors::{self, Gift};
 
 const PREVIEW: usize = 10;
+const PAY_WECHAT: &[u8] = include_bytes!("../assets/pay-wechat.png");
+const PAY_ALIPAY: &[u8] = include_bytes!("../assets/pay-alipay.png");
+const QR: f32 = 200.0;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct DonorView { pub recent: bool, pub all: bool }
 
 #[derive(Clone, Debug)]
-pub enum DonorAction { Recent(bool), Expand, Refresh }
+pub enum DonorAction { Show(DonorView), Refresh }
 
 fn name(d: &Gift) -> &str { d.name.as_deref().unwrap_or_else(|| t!("donors.anonymous")) }
 
 impl App {
-    pub(super) fn donor_board(&self, r: &mut Rows, view: DonorView) {
+    pub(super) fn tab_support(&self, r: &mut Rows, intro: &str, view: DonorView) {
+        let g = r.g;
+        let width = r.w - 36.0;
+        let intro = crate::panel::wrap_kept(g, intro, 12.5, width - 36.0, usize::MAX);
+        let note = crate::panel::wrap_kept(g, t!("about.donate.how"), 11.5, width - 36.0, usize::MAX);
+        let y = r.y + 8.0;
+        let qr_y = y + 68.0 + intro.len() as f32 * 19.0;
+        let note_y = qr_y + QR + 46.0;
+        let card = R::new(r.cx + 18.0, y, width, note_y - y + note.len() as f32 * 17.0 + 15.0);
+        r.seen_in(card, t!("about.donate"), t!("about.donate.more"));
+        if !g.dry.get() && card.y + card.h > r.top && card.y < r.bot {
+            let mid = card.x + width / 2.0;
+            let orange = TABS[SUPPORT].2;
+            plate(g, card, 15.0);
+            g.wash(card, 15.0, &[rgba(orange, 0.15), rgba(0xFFB452, 0.05), rgba(orange, 0.025)]);
+            g.stroke(card.inset(0.5), 14.5, rgba(orange, 0.24), 1.0);
+            let title = t!("support.thanks");
+            let tw = g.width(title, 21.0, true).ceil();
+            let x = mid - (tw + 32.0) / 2.0;
+            g.glyph(TABS[SUPPORT].1, R::new(x, y + 14.0, 24.0, 30.0), 21.0, rgba(orange, 1.0));
+            g.text(title, R::new(x + 32.0, y + 14.0, tw + 4.0, 30.0), 21.0, true, Al::L, g.fg());
+            for (i, text) in intro.iter().enumerate() {
+                g.text(text, R::new(card.x, y + 47.0 + i as f32 * 19.0, width, 19.0), 12.5, false, Al::C, g.fg2());
+            }
+            // 保持原图大小和白色静区，宽窗口上限制两个码之间的距离。
+            let offset = (width / 4.0).min(148.0);
+            for (cx, label, color, key, png) in [
+                (mid - offset, t!("about.wechat"), 0x07C160, "wechat", PAY_WECHAT),
+                (mid + offset, t!("about.alipay"), 0x1677FF, "alipay", PAY_ALIPAY),
+            ] {
+                let q = R::new((cx - QR / 2.0).round(), qr_y, QR, QR);
+                g.fill(q.inset(-8.0), 14.0, rgba(0xFFFFFF, 1.0));
+                g.stroke(q.inset(-8.0), 14.0, rgba(color, 0.8), 1.5);
+                if q.y < r.bot && q.y + q.h > r.top {
+                    if let Some(b) = self.icons.art(g, key, png, (QR * self.scale).round() as i32) { g.image(&b, q, 1.0); }
+                }
+                let w = g.width(label, 13.0, true).ceil();
+                g.circle(cx - w / 2.0 - 4.0, qr_y + QR + 26.0, 3.5, rgba(color, 1.0));
+                g.text(label, R::new(cx - w / 2.0 + 6.0, qr_y + QR + 15.0, w + 4.0, 22.0), 13.0, true, Al::L, g.fg());
+            }
+            for (i, text) in note.iter().enumerate() {
+                g.text(text, R::new(card.x, note_y + i as f32 * 17.0, width, 17.0), 11.5, false, Al::C, g.fg2());
+            }
+        }
+        r.y = card.y + card.h + 10.0;
+        self.donor_board(r, view);
+    }
+
+    fn donor_board(&self, r: &mut Rows, view: DonorView) {
         let g = r.g;
         if r.log.is_some() {
             r.head(t!("donors.title"));
-            r.seen(t!("donors.title"), t!("about.donate.more"));
+            r.seen(t!("donors.title"), t!("donors.history"));
             r.more(t!("donors.ranked"));
             r.more(t!("donors.recent"));
             r.y += 38.0;
@@ -38,7 +89,7 @@ impl App {
 
         r.seen(t!("donors.title"), "");
         r.seg(t!("donors.by"), r.l(), &[t!("donors.ranked"), t!("donors.recent")],
-            Some(usize::from(view.recent)), |i| Act::Donors(DonorAction::Recent(i == 1)));
+            Some(usize::from(view.recent)), |i| Act::Donors(DonorAction::Show(DonorView { recent: i == 1, all: false })));
         r.end();
         let rows = if view.recent { &board.recent } else { &board.ranked };
         let top = if view.recent { 0 } else { rows.len().min(3) };
@@ -66,7 +117,16 @@ impl App {
         r.end();
         if rows.len() > PREVIEW {
             let label = if view.all { t!("donors.less").into() } else { t!("donors.all", rows.len()) };
-            r.btns(vec![(&label, g.accent, Act::Donors(DonorAction::Expand))]);
+            r.btns(vec![(&label, g.accent, Act::Donors(DonorAction::Show(DonorView { all: !view.all, ..view })))]);
+        } else if !view.recent {
+            let label = t!("donors.history");
+            let w = g.width(label, 12.5, false).ceil() + 48.0;
+            let q = R::new(r.cx + (r.w - w) / 2.0, r.y, w, 28.0);
+            if r.over(q) { g.fill(q, 14.0, g.hover()); }
+            g.text(label, R::new(q.x, q.y, w - 16.0, q.h), 12.5, false, Al::C, g.accent);
+            g.glyph(0xE76C, R::new(q.x + w - 28.0, q.y, 12.0, q.h), 10.0, g.accent);
+            r.hit(q, Act::Donors(DonorAction::Show(DonorView { recent: true, all: true })));
+            r.y += q.h;
         }
     }
 
