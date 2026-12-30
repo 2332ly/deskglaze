@@ -42,13 +42,24 @@ fn table(at: usize, own: String) -> &'static Table {
 fn put(at: usize, own: String) { CUR.store(table(at, own) as *const Table as *mut Table, Release); }
 fn cur() -> Option<&'static Table> { unsafe { CUR.load(Acquire).as_ref() } }
 
+// 当前语言的本地翻译始终优先，关掉插件后恢复原表，不改写用户文件。
+static LOCAL: Mutex<String> = Mutex::new(String::new());
+pub fn terms(mut text: String) {
+    let local = LOCAL.lock().unwrap();
+    if !text.is_empty() { text.push('\n'); }
+    text.push_str(&local);
+    put(at(), text);
+}
+
 /// 选语言：0 跟随系统，之后依次是 LANGS
 pub fn set(pick: u8) {
     let at = match pick as usize {
         0 => if unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF == 4 { 0 } else { 1 },
         n => (n - 1).min(LANGS.len() - 1),
     };
-    put(at, std::fs::read_to_string(crate::config::dir().join("lang").join(format!("{}.ini", LANGS[at].0))).unwrap_or_default());
+    let local = std::fs::read_to_string(crate::config::dir().join("lang").join(format!("{}.ini", LANGS[at].0))).unwrap_or_default();
+    *LOCAL.lock().unwrap() = local.clone();
+    put(at, local);
 }
 
 fn at() -> usize { cur().map_or(0, |t| t.at) }

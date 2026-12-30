@@ -99,7 +99,7 @@ fn watch_key(ui: HWND, key: PCWSTR) {
 
 // ---------- 声音 ----------
 
-fn enumerator() -> Option<IMMDeviceEnumerator> { unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() } }
+pub(crate) fn enumerator() -> Option<IMMDeviceEnumerator> { unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() } }
 
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolCb(isize);

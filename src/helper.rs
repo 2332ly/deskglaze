@@ -193,10 +193,10 @@ fn recycle(slot: &Slot) -> bool {
     unsafe { GetProcessMemoryInfo(HANDLE(c.as_raw_handle()), &mut m as *mut _ as _, size_of_val(&m) as u32).is_ok() && m.PrivateUsage >= 16 << 20 }
 }
 
-fn launch(slot: &Slot, tile: bool, list: bool) -> std::io::Result<(PipeWriter, BufReader<PipeReader>)> {
+fn launch(slot: &Slot, tile: bool, list: bool, size: i32) -> std::io::Result<(PipeWriter, BufReader<PipeReader>)> {
     if slot.lock().unwrap().0 { return Err(std::io::ErrorKind::Interrupted.into()); }
     let mode = if list { "--apps" } else { "--app-icons" };
-    let (c, input, output) = quiet::spawn(&format!("{mode} {}", tile as u8))?;
+    let (c, input, output) = quiet::spawn(&format!("{mode} {} {size}", tile as u8))?;
     let mut s = slot.lock().unwrap();
     if s.0 { drop(s); end(c); return Err(std::io::ErrorKind::Interrupted.into()); }
     s.1 = Some(c);
@@ -214,7 +214,7 @@ fn first_request(rx: &Receiver<String>, delay: Duration) -> Result<Option<String
 
 impl Helper {
     /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
-    pub fn start(tile: bool, warm: bool, cached: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, warm: bool, cached: bool, size: i32, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
@@ -226,7 +226,7 @@ impl Helper {
                 let Ok(first) = first_request(&rx, Duration::from_millis(190)) else { return on_end() };
                 first
             } else { None };
-            let (mut i, mut o) = match launch(&s, tile, true) {
+            let (mut i, mut o) = match launch(&s, tile, true, size) {
                 Ok(p) => p,
                 Err(e) => { if !s.lock().unwrap().0 { crate::config::log(&format!("应用列表进程启动失败: {e}")); } return on_end(); }
             };
@@ -249,7 +249,7 @@ impl Helper {
                         if n % 16 == 0 && recycle(&s) {
                             let old = s.lock().unwrap().1.take();
                             if let Some(c) = old { end(c); }
-                            (i, o) = launch(&s, tile, false)?;
+                            (i, o) = launch(&s, tile, false, size)?;
                         }
                         writeln!(i, "{t}")?;
                         let (k, p) = get_icon(&mut o)?;

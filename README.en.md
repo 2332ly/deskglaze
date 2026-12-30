@@ -59,6 +59,10 @@ Try the **Fun** category to invite Youtuan onto the Dock, stack five capybaras o
 | --- | --- |
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
+| App context menu → New window placement | Right-click an app in the Dock or App panel to remember its size and position, center it on open, or follow the app (default). Restoring a minimized window keeps its position |
+| Control center → Volume mixer | Expand to see the app count for the current output device, with active apps first. The list fits one to four rows. Scroll inside it to reach the rest. Mute apps individually or move a slider above zero to unmute. Sound and Volume mixer fold independently |
+| App panel → Starred | Right-click apps to star them and drag to reorder. The first two rows sit above your groups. Choose Starred as the default tab and bind Win to open Grid, List, Full screen or Compact list to return to it every time |
+| Plugin store → macOS names for Chinese | Toggle this bundled pack to use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
 | Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |

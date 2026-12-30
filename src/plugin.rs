@@ -23,6 +23,8 @@ pub const MENU: usize = 30;
 /// 9 起图层能单独设置材质、底色浓度和模糊度，画布支持 #RRGGBBAA。
 /// 10 起提供公共灵动岛、命令、独立进程、跨插件服务和原生能力。
 pub const API: &str = "10";
+pub const MAC_NAMES: &str = "macos-zh";
+const MAC_MANIFEST: &str = include_str!("../examples/plugins/macos-zh/plugin.ini");
 mod extensions;
 mod activities;
 mod bridge;
@@ -392,6 +394,8 @@ pub struct Plugin {
     pub looks: Vec<(String, String)>,
     /// 要换的应用图标，见 iconset.rs
     pub art: crate::iconset::Decl,
+    /// 仅静态命名条目，不展开用户输入或脚本变量。
+    terms: Vec<(String, String)>,
     /// 往应用面板的搜索里加结果（见 seek.rs），以及只管哪个前缀
     pub search: bool,
     pub search_key: String,
@@ -493,6 +497,14 @@ impl Plugin {
             p.ext.island = Some(Box::default());
         } else if id == LEGACY_ISLE && lines().any(|l| l == ("place", "island")) {
             p.ext.island = Some(IslandProvider::legacy());
+        }
+        for (code, entry) in lines().filter_map(|(key, entry)| Some((key.strip_prefix("term.")?, entry))) {
+            // 限于内置命名包涉及的词条，插件不能重写权限、更新或确认对话框。
+            let Some((label, _)) = entry.split_once('=') else { continue };
+            if p.terms.len() < 64 && entry.len() <= 512 && MAC_MANIFEST.lines().filter_map(|l| l.strip_prefix("term.zh="))
+                .any(|l| l.split_once('=').is_some_and(|(k, _)| k == label)) {
+                p.terms.push((code.into(), entry.into()));
+            }
         }
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
@@ -798,7 +810,7 @@ impl Plugin {
     /// 只是一套主题：没有程序、文字和面板，不占地方
     fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }
     /// 会改外观或图标
-    pub fn dresses(&self) -> bool { !self.looks.is_empty() || !self.art.none() }
+    pub fn dresses(&self) -> bool { !self.looks.is_empty() || !self.art.none() || !self.terms.is_empty() }
     /// 会上灵动岛的插件（不管现在有没有内容）；提供者是岛本身，不算
     pub fn joins(&self) -> bool { !self.is_provider() && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
@@ -1290,6 +1302,10 @@ impl Host {
             }
             self.list.push(p);
         }
+        // 随程序提供可关闭的中文命名包，商店安装的同名版本优先。
+        if !self.list.iter().any(|p| p.id == MAC_NAMES) {
+            self.list.push(Plugin::parse(MAC_NAMES, PathBuf::new(), MAC_MANIFEST.into(), &[]));
+        }
         for mut p in old {
             p.invalidate_tasks();
             self.live.forget_sets(&p.id);
@@ -1366,6 +1382,11 @@ impl Host {
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
         on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new())).flat_map(|p| p.looks.iter().map(|(k, v)| (p.id.clone(), k.clone(), v.clone()))).collect()
+    }
+    pub fn terms(&self, on: &[String], code: &str) -> String {
+        on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new()))
+            .flat_map(|p| &p.terms).filter(|(lang, _)| lang == code)
+            .map(|(_, entry)| entry.as_str()).collect::<Vec<_>>().join("\n")
     }
     /// 启用的图标插件，照启用的先后
     pub fn arts(&self, on: &[String]) -> Vec<crate::iconset::Spec> {
@@ -2242,6 +2263,15 @@ mod tests {
         assert!(p.may_open(":settings:other"));
     }
 
+    #[test]
+    fn naming_pack() {
+        let mut host = Host::default();
+        host.list.push(Plugin::parse_in("zh", MAC_NAMES, PathBuf::new(), MAC_MANIFEST.into(), &[]));
+        let on = [MAC_NAMES.into()];
+        assert!(host.list[0].plain());
+        assert!(host.terms(&on, "zh").contains("app.explorer=访达"));
+        assert!(host.terms(&on, "en").is_empty() && host.terms(&[], "zh").is_empty());
+    }
     #[test]
     fn icon_plugins() {
         let src = "name=图标\napi=6\nset=z | 样式 | text a.zip\nicons={@z}\nicon_app=chrome.exe | c.png\nicon_sys=bell | b.png\n";

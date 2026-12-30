@@ -43,6 +43,7 @@ pub const T_STATUS: usize = 15;
 pub const T_WARM: usize = 16;
 /// 刚关掉的应用面板留着的缓存到期
 pub const T_SPARE: usize = 97;
+pub const T_PLACEMENT: usize = 98;
 pub const T_BEAT: usize = 17;
 pub const T_FIT: usize = 18;
 pub const T_CORNER: usize = 19;
@@ -111,8 +112,19 @@ static LOADED: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new
 #[derive(Clone, Default)]
 pub struct Info { pub wifi: Option<bool>, pub ssid: Option<String>, pub bt: Option<bool>, pub media: Option<sys::Media>, pub bright: Option<f32>, /** 蓝牙外设的电量 */ pub gear: Vec<crate::gear::Gear> }
 pub static INFO: Mutex<Option<Info>> = Mutex::new(None);
-/// 应用面板图标的像素尺寸，够高分屏和大图标用
-pub const APP_ICON: i32 = 97;
+/// 缓存按 16px 分档，覆盖悬浮动画的最大尺寸；小屏沿用原先的内存预算。
+pub fn app_pixels(icon: f32, scale: f32, fx: u8) -> i32 {
+    let zoom = match fx { 1 => 1.04, 2 => 1.10, 3 => 1.0, _ => 1.17 };
+    ((icon * scale * zoom / 16.0).ceil() as i32).clamp(6, 16) * 16
+}
+
+#[test]
+fn high_dpi_icons() {
+    assert_eq!(app_pixels(60.0, 2.5, 0), 176);
+    assert_eq!(app_pixels(60.0, 2.5, 3), 160);
+    assert_eq!(app_pixels(52.0, 1.0, 0), 96);
+    assert_eq!(app_pixels(80.0, 4.0, 0), 256);
+}
 /// 应用列表的打开序号：丢弃上一次子进程迟到的结果
 static APPS_GEN: AtomicUsize = AtomicUsize::new(0);
 /// 已通知界面但尚未处理：图标成批到达时只发一条消息
@@ -204,13 +216,15 @@ pub struct Icons {
     warm_seen: std::cell::Cell<usize>,
     filled: std::cell::Cell<bool>,
     /// 刚关掉的面板用的 (底板开关, 缓存)，和磁盘上的一样，到期释放
-    spare: RefCell<Option<(bool, Cache)>>,
+    spare: RefCell<Option<(u8, Cache)>>,
     /// 图片（PIC）上次画的时间
     drawn: RefCell<HashMap<String, Instant>>,
     /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
     stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
-    /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
-    apps_tile: std::cell::Cell<bool>,
+    /// 低位是底板开关，高位是图标尺寸档位。
+    apps_style: std::cell::Cell<u8>,
+    /// 记录请求过的尺寸，原图本身偏小时也不重复读取。
+    sizes: RefCell<HashMap<String, i32>>,
     app_frames: RefCell<AppFrames>,
 }
 impl Icons {
@@ -241,11 +255,14 @@ impl Icons {
                 icon_ready(ui);
             }
         });
-        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default(), app_frames: Default::default() }
+        Icons { ctl, warm_seen: Default::default(), filled: Default::default(), spare: Default::default(), drawn: Default::default(), map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_style: Default::default(), sizes: Default::default(), app_frames: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
-    pub fn apps_open(&self, ctl: HWND, warm: bool) {
+    pub fn apps_open(&self, ctl: HWND, warm: bool, size: i32) {
+        let tile = crate::tile::ON.load(SeqCst);
+        let style = (size / 16 * 2) as u8 | tile as u8;
+        if self.helper.borrow().is_some() && self.apps_style.get() != style { self.apps_close(); }
         // 后台准备到一半时打开面板：接着用同一个子进程
         if self.helper.borrow().is_some() {
             if !self.apps_dead() {
@@ -258,15 +275,14 @@ impl Icons {
             // 那个已经断了：收好取到的，重新来
             self.warm_fail();
         }
-        let tile = crate::tile::ON.load(SeqCst);
-        if warm && Cache::fresh(tile) { return; }
+        if warm && Cache::fresh(style) { return; }
         APPS_GEN.fetch_add(1, SeqCst);
         FRESH.lock().unwrap().clear();
-        let spare = self.spare.borrow_mut().take().filter(|s| s.0 == tile && s.1.same()).map(|s| s.1);
+        let spare = self.spare.borrow_mut().take().filter(|s| s.0 == style && s.1.same()).map(|s| s.1);
         unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); }
         // 留着的那份和 APPS 里的列表是一起的
-        let cached = match spare { Some(c) => Some((None, c)), None => Cache::load(tile).map(|(v, c)| (Some(v), c)) };
-        self.apps_tile.set(tile);
+        let cached = match spare { Some(c) => Some((None, c)), None => Cache::load(style).map(|(v, c)| (Some(v), c)) };
+        self.apps_style.set(style);
         let defer_scan = !warm && cached.as_ref().is_some_and(|(_, c)| !c.old);
         APPS_NEW.store(cached.is_none(), SeqCst);
         if let Some((v, c)) = cached { if let Some(v) = v { *APPS.lock().unwrap() = v; } *self.cache.borrow_mut() = Some(c); }
@@ -276,7 +292,7 @@ impl Icons {
         let gen = APPS_GEN.load(SeqCst);
         let ui = ctl.0 as isize;
         let h = crate::helper::Helper::start(
-            tile, warm, defer_scan,
+            tile, warm, defer_scan, size,
             move |v| {
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let mut a = APPS.lock().unwrap();
@@ -303,7 +319,10 @@ impl Icons {
     }
     /// 列表到齐：把还没有的图标都要来（过旧的缓存全部重取）
     fn apps_fill(&self) {
-        for i in APPS.lock().unwrap().iter().filter(|i| i.tier < 2) {
+        // 仅预取磁盘预算内的图标，其余滚动到可见区域时再请求。
+        let size = (self.apps_style.get() as usize / 2 * 16).max(96);
+        let limit = crate::launcher::CACHE_MAX / (4 * size * size + 256);
+        for i in APPS.lock().unwrap().iter().filter(|i| i.tier < 2).take(limit) {
             let have = self.cache.borrow().as_ref().is_some_and(|c| !c.old && c.get(&i.target).is_some());
             if !have { self.ask(&i.target); }
         }
@@ -345,10 +364,10 @@ impl Icons {
         // 只有「没取到图标」的结果时缓存内容不会变，不必把几 MB 的缓存整个重写一遍；过旧的缓存仍要重写以更新日期
         // 分组里文件的图标不进缓存，每次现取
         let gain = fresh.iter().any(|f| f.1.is_some() && items.iter().any(|i| i.target == f.0)) || !fresh.is_empty() && old.as_ref().is_some_and(|c| c.old);
-        if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
+        if !items.is_empty() && (new || gain) { Cache::save(self.apps_style.get(), items, old, fresh); }
         // 内容没变：留一会儿，马上又打开时接着用。要写盘的上面拿走了，下次读新的
         else if let Some(c) = old.filter(|c| !new && !gain && !c.old && !self.warming.get()) {
-            *self.spare.borrow_mut() = Some((self.apps_tile.get(), c));
+            *self.spare.borrow_mut() = Some((self.apps_style.get(), c));
             unsafe { SetTimer(Some(self.ctl), T_SPARE, SPARE_MS, None); }
         }
         if self.warming.get() { unsafe { let _ = KillTimer(Some(self.ctl), T_WARM); } }
@@ -448,19 +467,27 @@ impl Icons {
         b
     }
     /// 自定义图标（应用面板、内置图标用）
-    pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, APP_ICON) }
+    pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.custom_px(file, 96) }
+    pub fn custom_px(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, size) }
     /// 取图标；没有则排队加载并返回 None
     pub fn get(&self, key: &str, target: &str, win: isize, size: i32) -> Option<ID2D1Bitmap> {
-        if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
-        self.map.borrow_mut().insert(key.into(), None);
+        let mut map = self.map.borrow_mut();
+        let old = map.get(key);
+        if old.is_some() && self.sizes.borrow().get(key).is_none_or(|&n| n >= size) { return old.cloned().flatten(); }
+        if !key.starts_with(PIC) && !key.starts_with(CARD) && !key.starts_with(TIP) && !key.starts_with(SHELF) {
+            self.sizes.borrow_mut().insert(key.into(), size);
+        }
         let _ = self.tx.send((key.into(), target.into(), win, size, false));
-        None
+        map.entry(key.into()).or_insert(None).clone()
     }
     /// 读过了，确实没有；还在读的不算
     pub fn missing(&self, key: &str) -> bool { self.none.borrow().contains(key) }
     /// 重新读取，读到之前仍显示原来的
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
-        if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
+        if self.map.borrow().contains_key(key) {
+            let size = self.sizes.borrow().get(key).copied().unwrap_or(size).max(size);
+            let _ = self.tx.send((key.into(), target.into(), win, size, true));
+        }
     }
     /// 返回 (有应用列表的图标, 有其他图标, 有商店的图片, 还有没传完的)
     fn drain(&self, g: &Gfx) -> (bool, bool, bool, bool) {
@@ -504,7 +531,7 @@ impl Icons {
         };
         Some((take("wall", &w.mini)?, take("fog", &w.fog)?))
     }
-    pub fn clear(&self) { self.map.borrow_mut().clear(); self.app_frames.take(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
+    pub fn clear(&self) { self.map.borrow_mut().clear(); self.sizes.borrow_mut().clear(); self.app_frames.take(); self.drawn.borrow_mut().clear(); self.spare_drop(); }
     fn spare_drop(&self) { self.spare.borrow_mut().take(); unsafe { let _ = KillTimer(Some(self.ctl), T_SPARE); } }
     /// 同一路径换了内容时重新读取
     pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
@@ -512,6 +539,7 @@ impl Icons {
     pub fn retain(&self, f: impl Fn(&str) -> bool) {
         let mut map = self.map.borrow_mut();
         map.retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k));
+        self.sizes.borrow_mut().retain(|k, _| map.contains_key(k));
         self.drawn.borrow_mut().retain(|k, _| map.contains_key(k));
     }
 }
@@ -589,6 +617,7 @@ pub struct App {
     /// 从溢出面板右键托盘图标后，盯着它的右键菜单何时关闭
     pub tray_menu: Option<crate::popup::TrayMenu>,
     /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
+    pub placement: crate::placement::Tracker,
     pub pending_launch: Option<(String, isize, Instant)>,
     pub pending_wake: Option<crate::dock::TrayWake>,
     /// 最近刚通过点击通知打开的程序：(谁, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
@@ -613,7 +642,7 @@ pub struct App {
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
     /// 这次打开的应用面板用哪种样式，None 是设置里选的；快捷键「:apps:样式」用。next 是即将打开的那次
-    pub apps_as: Option<u8>, pub apps_next: Option<u8>,
+    pub apps_as: Option<u8>, pub apps_next: Option<u8>, pub category_next: Option<u8>,
     icons_due: bool, status_due: bool,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
@@ -1014,6 +1043,7 @@ impl App {
         // 先读插件：主题要在建窗口之前换好
         let mut plugins = crate::plugin::Host::default();
         if !cfg.plugins.is_empty() { plugins.load(&cfg, false); }
+        crate::lang::terms(plugins.terms(&cfg.plugins, crate::lang::code()));
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new(cfg.render)?;
@@ -1025,8 +1055,8 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
@@ -1409,6 +1439,7 @@ impl App {
         // 主题插件的设置、启用状态先更新，外观才是新的
         self.plugins.set(&self.cfg.sets);
         if self.cfg.plugins != old.plugins { self.plugins.sync(&self.cfg.plugins, false); }
+        crate::lang::terms(self.plugins.terms(&self.cfg.plugins, crate::lang::code()));
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
         let glass = self.g.has_glass();
@@ -1461,6 +1492,7 @@ impl App {
         self.save_cfg();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
+        if n.placement != old.placement { self.track_placement(false); }
         self.prepare_layout(old);
         self.arts_sync();
         self.sync_dock();
@@ -1719,6 +1751,7 @@ impl App {
             island::player_visible(&n.app, n.playing, &self.wins) != island::player_visible(&n.app, n.playing, &w)
         }).unwrap_or(false);
         self.wins = w;
+        self.track_placement(true);
         if player_changed { self.island_update(); self.anim(); }
         if self.pending_wake.as_ref().is_some_and(|a| self.wins.iter().any(|w| w.key == a.key)) {
             self.pending_wake = None;
@@ -1768,12 +1801,13 @@ impl App {
 
     /// 窗口报告图标变了，或应用换了排在最前的窗口：看看 Dock 上的图标要不要跟着换
     fn check_icons(&mut self) {
+        let size = self.dock_pixels();
         let redo = std::mem::take(&mut self.redo_icon);
         let mut now = vec![];
         for i in self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| crate::dock::flat(&d.items).chain(&d.others)).filter(|i| i.follows()) {
             let f = (i.key.clone(), i.wins[0]);
             if now.contains(&f) { continue; }
-            if redo.contains(&f.1) || !self.fronts.contains(&f) { self.icons.again(&i.icon_key(), &i.target, f.1, 96); }
+            if redo.contains(&f.1) || !self.fronts.contains(&f) { self.icons.again(&i.icon_key(), &i.target, f.1, size); }
             now.push(f);
         }
         self.fronts = now;
@@ -2417,7 +2451,9 @@ impl App {
             }
             Ev::Dirty => self.dirty(),
             // 有的程序分几步才变到位，合在一起看。只是拖动时，用得到窗口位置才看，也不用那么勤
+            Ev::Timer(T_PLACEMENT) => self.place_windows(),
             Ev::Shape(new) => {
+                if self.placement.watching(self.fg) { self.timer(T_PLACEMENT, 250); }
                 if new && self.shape != 1 { self.shape = 1; self.timer(T_SHAPE, 25); }
                 else if self.shape == 0 && self.fit_on { self.shape = 2; self.timer(T_SHAPE, 100); }
             }
@@ -2612,7 +2648,7 @@ impl App {
                 self.plugins.tell("desktop",None,"{}");
             }
             // 提前备好应用面板的缓存，第一次打开也不用等
-            Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true); } }
+            Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true, self.launcher_pixels()); } }
             Ev::Timer(T_SPARE) => self.icons.spare_drop(),
             Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_SEEK) => self.seek_tick(),
@@ -3070,7 +3106,13 @@ impl App {
                 if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
             }
+            NOTE_MIXER => self.on_pop(|a| if a.pop.as_ref().is_some_and(|p| p.mixer.is_some() && p.drag.is_none()) { a.pop_soon(); }),
             NOTE_AUDIODEV => {
+                self.on_pop(|a| {
+                    if let Some(p) = a.pop.as_mut().filter(|p| p.mixer.is_some()) {
+                        p.mixer = Some(crate::mixer::Mixer::open(a.ctl));
+                    }
+                });
                 self.plugins.tell("outputs",Some("audio"),"{}");
                 if let Some(a) = &mut self.audio { a.rebind(); }
                 self.note(NOTE_VOLUME);
@@ -3104,7 +3146,7 @@ impl App {
                 // 图标陆续到达，攒一批再重绘整个面板
                 if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
-                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher, .. })) { a.pop_soon(); }); }
+                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher | Kind::Control, .. })) { a.pop_soon(); }); }
             }
             NOTE_USAGE => {
                 // 首次预读还没赶上面板时补画一次。后续刷新留到下次打开，避免改动鼠标下的排序。
