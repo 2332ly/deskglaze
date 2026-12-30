@@ -84,6 +84,7 @@ pub fn mi(t: &str, a: Act) -> Mi { Mi { text: t.into(), hint: String::new(), act
 pub fn sep() -> Mi { Mi { kind: 1, ..mi("", Act::None) } }
 fn head(t: &str) -> Mi { Mi { kind: 2, on: false, ..mi(t, Act::None) } }
 impl Mi {
+    fn height(&self) -> f32 { if self.kind == 1 { 10.0 } else { 25.0 } }
     pub fn hint(mut self, h: &str) -> Mi { self.hint = h.into(); self }
     pub fn check(mut self, c: bool) -> Mi { self.check = c; self }
 }
@@ -103,6 +104,25 @@ pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */
 
 /// 子菜单展开后，鼠标在别的行上停留多久（毫秒）才收起或切换
 const MENU_STAY: u32 = 320;
+
+// 菜单两端各留 5 像素内边距，窗口上下还要容纳阴影。sel 从 1 开始，0 表示鼠标操作。
+fn menu_view(items: &[Mi], screen_h: f32, scroll: f32, sel: usize) -> (f32, f32, f32) {
+    let total = items.iter().map(Mi::height).sum::<f32>() + 10.0;
+    let h = total.min((screen_h - 2.0 * M).max(35.0));
+    let max = total - h;
+    let mut at = scroll.clamp(0.0, max);
+    if let Some(i) = sel.checked_sub(1).filter(|&i| i < items.len()) {
+        let y = items[..i].iter().map(Mi::height).sum::<f32>();
+        at = at.min(y).max(y + items[i].height() - (h - 10.0));
+    }
+    (h, max, at)
+}
+
+fn menu_hit(r: R, bottom: f32) -> Option<R> {
+    let y = r.y.max(M + 5.0);
+    let h = (r.y + r.h).min(bottom) - y;
+    (h > 0.0).then_some(R { y, h, ..r })
+}
 
 /// 计算级联二级菜单在屏幕逻辑坐标中的左上角（含阴影边距 M）：优先展开在右侧，空间不足自动翻到左侧，底边不越屏
 pub fn cascade_pos(pl: f32, pr: f32, py: f32, w: f32, h: f32, sw: f32, sh: f32) -> (f32, f32) {
@@ -541,6 +561,12 @@ impl Popup {
         p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h + 12
     }
     pub(crate) fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
+    fn menu_rail(&self) -> Option<crate::launcher::Rail> {
+        if self.max <= 0.0 || !matches!(self.kind, Kind::Menu(_)) { return None; }
+        let s = &self.surf;
+        Some(crate::launcher::Rail { x: s.w as f32 / s.scale - M - 8.0, top: M + 8.0,
+            bot: s.h as f32 / s.scale - M - 5.0, at: self.scroll, max: self.max })
+    }
     pub fn unfind(&mut self) { self.find.clear(); self.found.clear(); self.finding = false; self.sel = 0; }
     pub fn hit_act(&self) -> Option<Act> { self.hit().map(|i| self.hits[i].1.clone()) }
     /// 鼠标下面的东西能点，光标要变成小手
@@ -1416,17 +1442,24 @@ impl App {
         let (w, h, max) = self.content(&self.g, p, &mut hits, &mut thumbs);
         #[cfg(feature = "shot")] crate::shot::lap(0, lap);
         self.g.dry.set(false);
-        if self.apps_folder_active(p) {
+        let s = self.scale;
+        let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
+        let top = self.ceiling(false);
+        // 设置窗口可以拖到别的屏，它的菜单也跟着去：位置和边界都按那块屏算，算完再换回来
+        let on = |x: f32, y: f32| self.other(crate::view::mon_at(self.screen.left + (x * s) as i32, self.screen.top + (y * s) as i32));
+        let there = match p.at { At::Free(..) => self.other(self.prefs_on), At::Point(x, y) => on(x, y), At::Side(l, r, y) => on((l + r) / 2.0, y), _ => None };
+        let (ox, oy, sw, sh, top) = there.map_or((0.0, 0.0, sw, sh, top), |(b, k)| (b.x, b.y, b.w, b.h, k.y - b.y));
+        let mut target = h;
+        if let Kind::Menu(items) = &p.kind {
+            (target, p.max, p.scroll) = menu_view(items, sh, p.scroll, p.sel);
+        } else if self.apps_folder_active(p) {
             p.folder_max = max;
             p.folder_scroll = p.folder_scroll.clamp(0.0, max);
         } else {
             p.max = max;
             p.scroll = p.scroll.clamp(0.0, max);
         }
-        let s = self.scale;
-        let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         // 只改变可见轮廓。布局、键盘导航和输入框立即使用新内容。
-        let target = h;
         let flexible = matches!(p.kind, Kind::Control | Kind::Wifi | Kind::Panel(_))
             || matches!(p.kind, Kind::Apps) && self.view() == 6;
         let h = if flexible && !p.surf.heavy() && p.drag.is_none() {
@@ -1436,11 +1469,6 @@ impl App {
             target
         };
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
-        let top = self.ceiling(false);
-        // 设置窗口可以拖到别的屏，它的菜单也跟着去：位置和边界都按那块屏算，算完再换回来
-        let on = |x: f32, y: f32| self.other(crate::view::mon_at(self.screen.left + (x * s) as i32, self.screen.top + (y * s) as i32));
-        let there = match p.at { At::Free(..) => self.other(self.prefs_on), At::Point(x, y) => on(x, y), At::Side(l, r, y) => on((l + r) / 2.0, y), _ => None };
-        let (ox, oy, sw, sh, top) = there.map_or((0.0, 0.0, sw, sh, top), |(b, k)| (b.x, b.y, b.w, b.h, k.y - b.y));
         let at = match p.at { At::Free(x, y) => At::Free(x - ox, y - oy), At::Point(x, y) => At::Point(x - ox, y - oy), At::Side(l, r, y) => At::Side(l - ox, r - ox, y - oy), a => a };
         // 顶栏在底部时向上弹出
         let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
@@ -1482,6 +1510,7 @@ impl App {
         } else {
             (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
         };
+        let y = if matches!(p.kind, Kind::Menu(_)) { y.min((sh - fh).max(0.0)) } else { y };
         let (x, y) = (x + ox, y + oy);
         let was = (p.surf.w, p.surf.h);
         let sw_dirty = if matches!(p.kind, Kind::Switcher) { self.switcher.dirty_rects.borrow_mut().take() } else { None };
@@ -1683,29 +1712,40 @@ impl App {
         match &p.kind {
             Kind::Menu(v) => {
                 let w = v.iter().map(|i| g.width(&i.text, 13.0, false) + if i.hint.is_empty() { 0.0 } else { g.width(&i.hint, 12.0, false) + 28.0 }).fold(150.0f32, f32::max).min(420.0) + 48.0;
-                let mut y = M + 5.0;
+                if g.dry.get() { return (w, 0.0, 0.0); } // 高度由目标屏幕上的 menu_view 决定
+                let h = v.iter().map(Mi::height).sum::<f32>() + 10.0 - p.max;
+                let bottom = M + h - 5.0;
+                let rail = p.menu_rail();
+                if rail.is_some() { g.clip(Some(R::new(M, M + 5.0, w, h - 10.0))); }
+                let mut y = M + 5.0 - p.scroll;
                 for (k, i) in v.iter().enumerate() {
+                    if y >= bottom { break; }
+                    let r = R::new(M + 5.0, y, w - if rail.is_some() { 18.0 } else { 10.0 }, i.height());
+                    let Some(hit) = menu_hit(r, bottom) else { y += i.height(); continue };
                     if i.kind == 1 {
                         g.fill(R::new(M + 12.0, y + 4.5, w - 24.0, 1.0), 0.0, g.line());
-                        y += 10.0;
+                        y += i.height();
                         continue;
                     }
-                    let r = R::new(M + 5.0, y, w - 10.0, 25.0);
                     if i.kind == 2 {
                         g.text(&i.text, R::new(r.x + 9.0, y, r.w - 18.0, 25.0), 11.5, true, Al::L, fg2);
                     } else {
-                        let on = i.on && (r.has(mx, my) || p.sel == k + 1 || (p.child.is_some() && p.child_at == Some(r)));
+                        let on = i.on && (hit.has(mx, my) || p.sel == k + 1 || (p.child.is_some() && p.child_at == Some(hit)));
                         let a = if p.sel > 0 { on as u8 as f32 } else { p.hover_amount(g, r, on) };
                         if a > 0.0 { g.fill(r, g.soft(6.0), crate::gfx::opacity(g.accent, a)); }
                         let c = if i.on || i.kind == 3 { crate::gfx::blend(fg, white, a) } else { rgba(if g.dark { 0xFFFFFF } else { 0 }, 0.30) };
                         if i.check { g.glyph(0xE73E, R::new(r.x + 3.0, y, 16.0, 25.0), 11.0, c); }
                         g.text(&i.text, R::new(r.x + 21.0, y, r.w - 28.0, 25.0), 13.0, false, Al::L, c);
                         g.text(&i.hint, R::new(r.x + 21.0, y, r.w - 32.0, 25.0), 12.0, false, Al::R, crate::gfx::blend(fg2, white, a));
-                        if i.on { hits.push((r, i.act.clone())); }
+                        if i.on { hits.push((hit, i.act.clone())); }
                     }
-                    y += 25.0;
+                    y += i.height();
                 }
-                (w, y + 5.0 - M, 0.0)
+                if let Some(rail) = rail {
+                    g.clip(None);
+                    rail.draw(g, p, hits, g.fg2());
+                }
+                (w, h, p.max)
             }
             Kind::Control => self.control(g, p, hits),
             Kind::Clock => self.clock(g, p, hits),
@@ -2203,7 +2243,7 @@ impl App {
                 p.mouse = (r.x, m.1);
                 return self.glide.wheel.set(Some(r.to(m.1, k)));
             }
-            let rail = self.apps_geo.borrow().rail;
+            let rail = if matches!(p.kind, Kind::Menu(_)) { p.menu_rail() } else { self.apps_geo.borrow().rail };
             // 鼠标偏到旁边也当作还在滚动条上，免得经过的应用亮起来
             p.mouse = (rail.map_or(m.0, |r| r.x), m.1);
             let to = rail.map(|r| r.to(m.1, k));
@@ -2370,6 +2410,16 @@ impl App {
                 return;
             }
             if b == 0 { p.apps_drag_cancel = false; }
+            if let Some(r) = p.menu_rail().filter(|r| b == 0 && r.zone().has(p.mouse.0, p.mouse.1)) {
+                p.go.cancel_wheel();
+                p.grip = Some(r.grab(p.mouse.1));
+                p.sel = 0;
+                p.child = None;
+                p.child_at = None;
+                unsafe { SetCapture(p.surf.hwnd); }
+                self.cancel_menu_sub();
+                return self.on_move(h, x, y);
+            }
             if b == 0 && matches!(p.kind, Kind::Settings) {
                 p.prefs_pressed = true;
                 // 与窗口边缘重叠的那一点留给拉边调大小
@@ -2707,6 +2757,12 @@ impl App {
             if p.grip.is_some() { return; }
             let now = if folder_active { p.folder_scroll } else { p.scroll };
             let to = p.go.wheel.get().unwrap_or(now) - d as f32 / 120.0 * step;
+            if matches!(p.kind, Kind::Menu(_)) && p.max > 0.0 {
+                p.sel = 0;
+                p.child = None;
+                p.child_at = None;
+                self.cancel_menu_sub();
+            }
             if clear_tip { self.untimer(T_APPS_TIP); }
             return self.pop_roll(to);
         }
@@ -2904,6 +2960,7 @@ impl App {
                 if let Some(a) = act { self.run(a); }
             }
             (VK_DOWN | VK_UP, Kind::Menu(v)) => {
+                p.go.cancel_wheel();
                 let ok: Vec<usize> = v.iter().enumerate().filter(|i| i.1.kind == 0 && i.1.on).map(|i| i.0 + 1).collect();
                 if ok.is_empty() { return; }
                 let i = ok.iter().position(|x| *x == p.sel);
@@ -3734,15 +3791,10 @@ impl App {
         if let Some(i) = p.hit() { return Some(p.hits[i].0); }
         if p.sel > 0 {
             if let Kind::Menu(v) = &p.kind {
-                let mut y = M + 5.0;
-                for (k, item) in v.iter().enumerate() {
-                    if item.kind == 1 { y += 10.0; continue; }
-                    if k + 1 == p.sel {
-                        let w = p.hits.first().map(|h| h.0.w).unwrap_or(160.0);
-                        return Some(R::new(M + 5.0, y, w, 25.0));
-                    }
-                    y += 25.0;
-                }
+                let item = v.get(p.sel - 1)?;
+                let y = M + 5.0 - p.scroll + v[..p.sel - 1].iter().map(Mi::height).sum::<f32>();
+                let w = p.hits.first().map(|h| h.0.w).unwrap_or(160.0);
+                return Some(R::new(M + 5.0, y, w, item.height()));
             }
         }
         p.hits.first().map(|h| h.0)
@@ -4348,6 +4400,30 @@ mod tests {
         assert!(!media_win_matches("cloudmusic.exe", r"C:\Apps\msedge.exe", ""));
         assert!(!media_win_matches("Music.exe", r"C:\Apps\cloudmusic.exe", ""));
         assert!(!media_win_matches("", r"C:\Apps\cloudmusic.exe", ""));
+    }
+    #[test]
+    fn menu_scroll_keeps_keyboard_selection_visible() {
+        let mut items = vec![mi("选项", Act::None); 30];
+        assert_eq!(menu_view(&items, 1080.0, 80.0, 0), (760.0, 0.0, 0.0));
+        // 1080p 150% 缩放，末项、首项来回跳转，鼠标滚动不能被旧选中项拉回。
+        assert_eq!(menu_view(&items, 720.0, 0.0, 30), (696.0, 64.0, 64.0));
+        assert_eq!(menu_view(&items, 720.0, 64.0, 1).2, 0.0);
+        assert_eq!(menu_view(&items, 720.0, 32.0, 0).2, 32.0);
+        items[0] = head("标题");
+        items[1] = sep();
+        let (h, max, at) = menu_view(&items, 540.0, 999.0, 3);
+        assert_eq!((h, max, at), (516.0, 229.0, 35.0));
+        assert_eq!(menu_view(&items, 540.0, 0.0, 30).2, max);
+    }
+    #[test]
+    fn menu_hits_stop_at_viewport_edges() {
+        let top = M + 5.0;
+        let bottom = top + 150.0;
+        let row = |y| R::new(0.0, y, 160.0, 25.0);
+        assert_eq!(menu_hit(row(top - 25.0), bottom), None);
+        assert_eq!(menu_hit(row(top - 10.0), bottom), Some(R { h: 15.0, ..row(top) }));
+        assert_eq!(menu_hit(row(bottom - 10.0), bottom), Some(R { h: 10.0, ..row(bottom - 10.0) }));
+        assert_eq!(menu_hit(row(bottom), bottom), None);
     }
     #[test]
     fn menu_cascade_side_and_flip() {

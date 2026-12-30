@@ -3285,7 +3285,7 @@ impl App {
 
         // 顶部头图与操作摘要卡
         let cw = r.w - 36.0;
-        let ph = (cw * 0.44).round().clamp(176.0, 236.0);
+        let ph = (cw * 0.36).round().clamp(144.0, 192.0);
         let head_h = 74.0;
         let c = R::new(r.cx + 18.0, r.y + 4.0, cw, ph + head_h);
         let hero_vis = c.y <= r.bot && c.y + c.h >= r.top;
