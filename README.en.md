@@ -9,6 +9,7 @@
 </div>
 
 - **Lightweight.** Built with Rust and Win32, DeskGlaze uses about **15–50 MB** of memory in everyday use. Repeated window previews and animations can raise usage.
+- **Runs alongside Explorer.** DeskGlaze runs independently without replacing, stopping or injecting code into `explorer.exe`. If you hide the Windows taskbar, DeskGlaze restores its previous state when you quit.
 - **Customize your desktop.** Show or hide the Dock and top bar on each display. Preview [14 layouts](docs/guide.en.md#layout) and [23 themes](docs/guide.en.md#themes).
 - **Launch apps.** Pin apps and folders by dragging them onto the Dock. Search by name, Pinyin or initials.
 - **Manage windows.** Hover to preview a window, then drag its thumbnail to another display or snap it to an edge.
@@ -32,6 +33,7 @@ If the taskbar stays hidden, double-click `恢复系统任务栏.cmd` in the pro
 No account is required. The Dock, app search and window switching work offline.
 
 - **Local data.** DeskGlaze stores settings, logs and app launch statistics in `%APPDATA%\DeskGlaze\`. App search remembers your choices without saving the original search text.
+- **Windows registry.** DeskGlaze leaves the default Windows shell setting (`Winlogon\Shell`) unchanged. Installation, updates, login startup, notification banners and switching between light and dark modes may write to the current user’s registry.
 - **Windows and notifications.** DeskGlaze may cache window thumbnails in the local temp folder on exit. Turn off **Dock → Behavior → Show window previews on hover** to clear them. Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only.
 - **Online features.** Automatic update checks are on by default. Disable them under **System → Updates**. The plugin store, weather and online lyrics contact their respective services. WebDAV backups require a manual upload. Install plugins only from trusted sources.
 
