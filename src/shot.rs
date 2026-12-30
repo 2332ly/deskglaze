@@ -2092,6 +2092,52 @@ pub fn run() {
             }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
+            // 模拟系统静音通知，不触碰真实设备。把独立音柱合入离屏截图。
+            "islemusic" => {
+                media::fake(true);
+                pump(800);
+                let mut old = None;
+                with(|a| {
+                    old = a.st.vol;
+                    let i = a.island.as_mut().unwrap();
+                    assert!(i.hits.iter().any(|h| h.1 == island::Do::Player));
+                    i.open = true;
+                    a.isle.keep = true;
+                    a.island_update();
+                });
+                pump(900);
+                for muted in [true, false] {
+                    with(|a| {
+                        a.st.vol = Some((0.6, muted));
+                        a.island_flash(island::Flash::Volume(0.6, muted));
+                    });
+                    pump(250);
+                    with(|a| {
+                        let f = a.plugins.island_frame().unwrap();
+                        let code = if muted { 0xE74F } else { 0xE767 };
+                        assert!(f.body.iter().any(|o| matches!(o, canvas::Op::Icon(_, c, _) if *c == code)));
+                        assert!(f.layers.iter().any(|l| l.source == plugin::Resource::MediaSource));
+                        a.island.as_mut().unwrap().live = false;
+                        a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1., 0.45][i % 5]);
+                        a.island_draw();
+                        let i = a.island.as_ref().unwrap();
+                        assert!(i.eq.is_some());
+                        i.surf.save(&out.join(if muted { "mute-island.bmp" } else { "unmute-island.bmp" }));
+                    });
+                }
+                with(|a| { a.st.vol = old; a.island_update(); });
+                say("islemusic ok".into());
+            }
+            "isleaudio" => {
+                with(|a| {
+                    island::stage_for(a, "pods-page");
+                    a.isle.keep = true;
+                    a.island_update();
+                });
+                pump(900);
+                with(island::volume_drag);
+                say("isleaudio ok".into());
+            }
             "islealerts" => {
                 with(|a| island::stage_for(a,"stack"));
                 pump(750);

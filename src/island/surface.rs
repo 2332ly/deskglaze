@@ -59,6 +59,8 @@ impl App {
                 let rows=self.isle_opt("lines").min(5) as usize;
                 let start=i.unwrap_or_default().saturating_sub(rows/2);
                 json!({"title":short(&n.title),"artist":short(&n.artist),"playing":n.playing,"seek":n.seek,"transport":n.controls,
+                    "muted":self.st.vol.filter(|_|p.may("audio")).map(|v|v.1),
+                    "sourceIcon":!n.app.is_empty(),"meter":p.anim,
                     "duration":n.dur,"position":n.position().floor(),"line":i.map(|j|j-start),
                     "wordLine":rows>0 && n.word_progress().is_some(),
                     "lyricsPending":if rows>0 && !n.video { Some(n.lyrics_pending) } else { None },
@@ -74,7 +76,7 @@ impl App {
                 }).collect::<Vec<_>>();
                 json!({"items":items,"at":at,"total":total})
             }
-            A::Sound if p.may("audio")=>json!({"volume":self.st.vol.map(|v|v.0),"muted":self.st.vol.map(|v|v.1),
+            A::Sound if p.may("audio")=>json!({"liveVolume":true,"volume":self.st.vol.map(|v|v.0),"muted":self.st.vol.map(|v|v.1),
                 "headset":s.headset.as_ref().filter(|_|p.may("devices")).map(|h|json!({"name":short(&h.name),"battery":h.battery})),
                 "items":s.outs.iter().take(6).map(|o|json!({"name":short(&o.1),"on":o.2})).collect::<Vec<_>>()}),
             A::Privacy if p.may("devices")=>json!({"mic":s.mic,"camera":s.cam,"muted":s.hush}),

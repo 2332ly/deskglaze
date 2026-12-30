@@ -7,6 +7,10 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | `opt_context` | 设为 1 时接收 `surface.context`。包含预览状态、最大化、遮挡、穿透和应用文件名，文件名需要 `window` 权限。 |
 | `opt_press` | 0 悬停展开，1 点击展开，2 悬停细线预览、点击展开。旧提供者的点击模式仍可悬停细线展开。 |
 | `opt_avoid` | 0 保持原样，1 在灵动岛所在屏幕全屏或前台窗口与岛重叠时收为细线，2 同时让鼠标穿透，按住 Shift 一秒可恢复交互。普通最大化本身不触发避让。全屏时两种模式的细线均不拦截输入。 |
+| `opt_line_width`、`opt_line_height` | 细线的笔画长度和粗细，分别限制在 32–480 和 1–12 个逻辑像素。宿主另留感应区，全屏时仍然穿透。 |
+| `opt_line_style`、`opt_line_alpha` | `auto` 保留插件的细线绘制，全屏时使用宿主的默认线条。`black`、`glass`、`accent`、`cover` 分别用纯黑、半透明、强调色和封面色，统一由宿主绘制。没有媒体权限或封面色时回退到强调色。不透明度为 0–100，留空沿用样式默认值。 |
+| `opt_music` | 传入音乐显示选项。`{lyric}` 按歌名和歌手分行测量，为歌词预留稳定宽度。`{title}` 只按歌名测量。 |
+| `opt_cover_player` | 设为 1 时，收起的音乐活动中点击 `media.art` 区域可切回播放器。需要 `media` 权限。 |
 | `opt_avoid_apps` | 逗号分隔的可执行文件名，匹配时也收为细线。需要 `window` 权限。 |
 | `opt_slots` | 空闲信息数量，1 至 4，默认 2。按顺序读取 `opt_left`、`opt_right`、`opt_third`、`opt_fourth`。0 留空，1 时钟，2 日期，3 天气，4 CPU，5 内存，6 电量。 |
 | `opt_min_width` | 空闲胶囊最小宽度，0 自适应，上限 600。 |
@@ -17,6 +21,13 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 首页可以用 `surface.pages` 配合 `activities` 和 `surface.overview` 组织摘要。后者提供 CPU、内存百分比、计时秒数，以及权限允许的任务数、媒体标题、音量比例、文件和剪贴板条数。没有相应权限的字段会省略。首页的 `controls` 支持绑定 `page.N`，其中 N 取当前快照的 `page.index`。切换页面后由宿主重新按权限提供详情。
 
 展开音乐页时，如果有 `media` 权限且 `surface.motion === 1`、`surface.data.wordLine` 为真，可在 `frame.layers` 中为当前行放置 `source:'media.words'` 图层。宿主按原始时间高亮这一行，其他行仍由插件绘制。没有逐字时间时，使用 `data.lyrics` 和 `data.line` 绘制普通歌词。
+
+### 细线、音乐和音量
+
+- 自动细线使用 `surface.sensor.w` 和 `h` 布局。两侧各预留 10 个逻辑像素，按 `stroke` 指定的粗细居中绘制。`opacity` 是 0–1 的不透明度，空值表示使用默认样式。
+- 收起时音乐槽位提供 `title`、`artist` 和 `lyric`。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
+- 音乐页的 `data.muted` 需要 `audio` 权限。音量页的 `data.liveVolume` 为真时可用 `audio.volume` 和 `audio.percent` 原生图层显示实时进度和百分比。图层坐标相对整个岛，`volume` 点击区相对内容区。旧宿主继续使用 `data.volume` 绘制。
+- 使用独立配置启用新版插件后，设为 `avoid=0`，打开封面和跳动动画，运行 `deskglaze --shot islemusic isleaudio` 可检查封面点击区、静音图标、音柱和音量拖动。自检模拟音乐和静音通知，拖动时临时断开真实音频端点，不更改系统音量。
 
 ## API 11 的耳机电量与通知
 
