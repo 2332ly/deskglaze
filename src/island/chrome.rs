@@ -48,6 +48,7 @@ impl App {
         if matches!(a, A::Music(_)) && owner.may("media") {
             media::get(|n| {
                 v["title"] = json!(n.title.chars().take(120).collect::<String>());
+                v["artist"] = json!(n.artist.chars().take(120).collect::<String>());
                 v["lyric"] = json!(n
                     .lyric()
                     .0
@@ -62,7 +63,9 @@ impl App {
 
     pub(super) fn project_shell(&self, v: &mut Value, owner: &plugin::Plugin, a: A, open: bool) {
         if !open && self.isle_line() {
-            v["sensor"] = json!({"w":LINE_BOX.0,"h":LINE_BOX.1});
+            let bar = self.indicator();
+            let (w, h) = bar.size();
+            v["sensor"] = json!({"w":w,"h":h,"stroke":bar.stroke,"opacity":bar.opacity});
         }
         v["chrome"] = json!(1);
         v["kept"] = json!(self.isle.keep);

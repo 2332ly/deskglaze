@@ -235,7 +235,7 @@ impl App {
 
     pub(super) fn present_notice(&mut self) {
         let Some(i) = self.island.as_mut() else { return };
-        if i.over.is_some() || self.full || (!i.busy() && (i.drag.is_some() || i.slide)) {
+        if i.over.is_some() || self.full || (!i.busy() && (i.drag.is_some() || i.slide.is_some())) {
             return;
         }
         let now = Instant::now();

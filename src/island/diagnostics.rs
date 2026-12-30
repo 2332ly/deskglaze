@@ -67,6 +67,40 @@ pub fn click_alert(a: &mut App, action: Do) {
     }
 }
 
+/// 拿掉真实音频端点，模拟插件换帧和鼠标移出轨道，检查拖动不会中断。
+pub fn volume_drag(a: &mut App) {
+    let i = a.island.as_ref().unwrap();
+    let q = i.hits.iter().find(|h| h.1 == Do::Vol).expect("音量条").0;
+    let frame = a.plugins.island_frame().unwrap();
+    for source in [plugin::Resource::Volume, plugin::Resource::VolumePercent] {
+        assert!(frame.layers.iter().any(|l| l.source == source));
+    }
+    let rev = frame.rev;
+    let scale = a.scale;
+    let x = |k: f32| ((q.x + q.w*k)*scale).round() as i32;
+    let y = ((q.y + q.h/2.)*scale).round() as i32;
+    let audio = a.audio.take();
+    let old = a.st.vol.replace((0.8, false));
+    a.island_down(0, x(0.8), y);
+    a.island_leave();
+    a.island_settle();
+    for (name, value) in [("low", 0.2), ("high", 0.9), ("zero", 0.)] {
+        a.island.as_mut().unwrap().hits.clear();
+        a.st.vol = Some((value, false));
+        a.island_move(x(value), y + 60);
+        let i = a.island.as_ref().unwrap();
+        assert!(i.open && i.slide == Some(q));
+        assert!((seek_at(q, i.mouse.unwrap().0) - value).abs() < 0.01);
+        assert_eq!(a.plugins.island_rev, rev);
+        i.surf.save(&config::dir().join(format!("volume-{name}-island.bmp")));
+    }
+    a.island_up(0, x(0.), y);
+    assert!(a.island.as_ref().unwrap().slide.is_none());
+    a.st.vol = old;
+    a.audio = audio;
+    a.island_update();
+}
+
 /// 自检：后台查哪些文件不在了。第一次调用去查，之后返回查到几个
 pub fn gone_for(a: &mut App, ask: bool) -> usize {
     if ask { a.isle.shelf = vec![std::env::current_exe().unwrap().to_string_lossy().into_owned(), "C:\\没有这个\\文件.txt".into()]; a.isle_probe(); }

@@ -58,8 +58,11 @@ impl Transition {
 pub enum Resource {
     Canvas,
     Artwork,
+    MediaSource,
     Meter,
     Words,
+    Volume,
+    VolumePercent,
     Notification(usize),
 }
 
@@ -67,6 +70,7 @@ pub enum Resource {
 pub struct Visual {
     pub id: String,
     pub source: Resource,
+    pub color: Option<u32>,
     pub rect: [f32; 4],
     pub radius: f32,
     pub follow: bool,
@@ -78,6 +82,7 @@ impl Visual {
     pub fn native(source: Resource, rect: [f32; 4]) -> Self {
         Self {
             source,
+            color: None,
             rect,
             id: String::new(),
             radius: 0.,
@@ -90,8 +95,11 @@ impl Visual {
         let source = match v.get("source").map(Value::as_str) {
             None | Some(Some("canvas")) => Resource::Canvas,
             Some(Some("media.art")) => Resource::Artwork,
+            Some(Some("media.source")) => Resource::MediaSource,
             Some(Some("media.meter")) => Resource::Meter,
             Some(Some("media.words")) => Resource::Words,
+            Some(Some("audio.volume")) => Resource::Volume,
+            Some(Some("audio.percent")) => Resource::VolumePercent,
             Some(Some(s)) => Resource::Notification(
                 s.strip_prefix("notification.")?
                     .parse::<usize>()
@@ -105,6 +113,7 @@ impl Visual {
             let id = id.as_str().filter(|s| key(s))?;
             layer.id = id.into();
         }
+        layer.color = v["color"].as_str().and_then(crate::plugin::hex);
         layer.radius = number(&v["radius"], 0., 0., 512.);
         layer.follow = v["follow"] == true;
         layer.unit = number(&v["unit"], 24., 1., 1024.);
