@@ -596,6 +596,20 @@ impl Gfx {
     /// 在裁剪区外，画了也看不见；pad 是笔画、字形可能超出 r 的部分
     /// 显卡上的画布出了问题（驱动更新、显卡被拔掉）
     fn lost(&self, e: &windows::core::Error) { if !self.lost.replace(true) { crate::config::log(&format!("显卡绘制失败，重新建立画布: {e}")); } }
+    #[cfg(all(test, not(feature = "shot")))]
+    pub(crate) fn test_gpu_bytes(&self) -> Option<(u64, u64)> {
+        use windows::Win32::Graphics::Dxgi::*;
+        let gpu = self.gpu.as_ref()?;
+        unsafe {
+            let a: IDXGIAdapter3 = gpu.dev.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.cast().ok()?;
+            let usage = |k| {
+                let mut v = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                a.QueryVideoMemoryInfo(0, k, &mut v).ok()?;
+                Some(v.CurrentUsage)
+            };
+            Some((usage(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, usage(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?))
+        }
+    }
     /// 画布刚建过、换大过：过一阵该看看还用不用得着这么大。问过就清掉
     pub fn grew(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.grew.take()) }
     /// 近来用不着的大画布放掉；返回过会儿还要不要再看
@@ -1812,6 +1826,15 @@ impl Surface {
         }
         if reveal && !self.shown.get() { self.show(true); }
         true
+    }
+
+    #[cfg(all(test, not(feature = "shot")))]
+    pub(crate) fn test_pixels(&self) -> Vec<u8> {
+        if let Some(s) = self.swap.borrow().as_ref() {
+            let mut b = vec![0; (self.w * self.h * 4) as usize];
+            s.read(&mut b);
+            b
+        } else { self.pixels().unwrap() }
     }
 
     /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图，或者换大小时新的没建成、手里还是旧的，返回假

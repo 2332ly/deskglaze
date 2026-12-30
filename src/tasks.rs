@@ -1758,6 +1758,10 @@ pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32
     let px = scale_shot_pitch(src, row_pitch, crop, dw, dh, force_opaque);
     !near_black(&px) && put_shot(h, gen, (dw, dh, px))
 }
+#[cfg(test)]
+pub(crate) fn seed_preview(h: isize, w: u32, height: u32, pixels: Vec<u8>) {
+    SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, (w, height, pixels));
+}
 pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
 pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
 pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }

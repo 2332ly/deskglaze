@@ -947,6 +947,7 @@ impl App {
             let made = match kind {
                 Kind::Apps | Kind::Notes => Surface::panel(&self.g, SURF_CLASS, self.scale, matches!(kind, Kind::Apps)),
                 Kind::Control => Surface::swift(&self.g, SURF_CLASS, !quiet, self.scale),
+                Kind::Switcher => self.switcher_surface(),
                 _ => Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale),
             };
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
@@ -998,6 +999,10 @@ impl App {
         if !quiet && !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
         self.apps_focus();
         self.dock.dirty = true;
+    }
+
+    pub(crate) fn switcher_surface(&self) -> windows::core::Result<Surface> {
+        Surface::new(&self.g, SURF_CLASS, true, self.scale)
     }
 
     pub(crate) fn stash_switcher(&mut self, mut p: Popup) {

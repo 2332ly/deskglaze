@@ -1,0 +1,419 @@
+//! Offline, no keyboard hook, desktop takeover or activation of real applications.
+//! cargo test --release switcher_profile -- --ignored --nocapture --test-threads=1
+use super::*;
+use std::time::Duration;
+use windows::Win32::System::{ProcessStatus::*, Threading::*};
+
+fn cpu() -> u64 {
+    unsafe {
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, k, u] = &mut t;
+        GetProcessTimes(GetCurrentProcess(), a, b, k, u).unwrap();
+        let v = |t: &FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        v(k) + v(u)
+    }
+}
+
+fn io() -> IO_COUNTERS {
+    let mut io = IO_COUNTERS::default();
+    unsafe {
+        GetProcessIoCounters(GetCurrentProcess(), &mut io).unwrap();
+    }
+    io
+}
+
+fn sample(a: &App, stage: &str) {
+    std::thread::sleep(Duration::from_millis(150));
+    unsafe {
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        let mut handles = 0;
+        let p = GetCurrentProcess();
+        GetProcessMemoryInfo(p, &mut m as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).unwrap();
+        GetProcessHandleCount(p, &mut handles).unwrap();
+        let gpu = a.g.test_gpu_bytes().map(|(l, n)| (l / 1024, n / 1024));
+        println!(
+            "RES {stage} private_KiB={} ws_KiB={} handles={handles} gdi={} user={} gpu_KiB={gpu:?} shots={}",
+            m.PrivateUsage / 1024,
+            m.WorkingSetSize / 1024,
+            GetGuiResources(p, GR_GDIOBJECTS),
+            GetGuiResources(p, GR_USEROBJECTS),
+            a.switcher.cache.shot_bmps.borrow().len()
+        );
+    }
+}
+
+fn measure(name: &str, n: usize, runs: usize, mut f: impl FnMut(usize)) {
+    for i in 0..10 {
+        f(i);
+    }
+    let mut t = Vec::with_capacity(runs);
+    let before = io();
+    let start = cpu();
+    for i in 0..runs {
+        let now = Instant::now();
+        f(i);
+        t.push(now.elapsed().as_secs_f64() * 1e6);
+    }
+    let cost = (cpu() - start) as f64 / 10.0 / runs as f64;
+    let after = io();
+    t.sort_by(f64::total_cmp);
+    println!(
+        "TIME {name} {n} {runs} p50_us={:.2} p95_us={:.2} cpu_us={cost:.2} read={} write={}",
+        t[runs / 2],
+        t[runs * 95 / 100],
+        after.ReadTransferCount - before.ReadTransferCount,
+        after.WriteTransferCount - before.WriteTransferCount
+    );
+}
+
+fn window(minimized: bool) -> HWND {
+    let style = if minimized { WS_POPUP | WS_MINIMIZE } else { WS_POPUP };
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            crate::SURF_CLASS,
+            w!("Test"),
+            style,
+            0,
+            0,
+            640,
+            400,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn open(a: &mut App) {
+    a.switcher.items = a.collect_win_cards(false, 0, 0, &[]).0;
+    a.switcher.sel = 1;
+    a.switcher.want_hits.set(true);
+    let mut p = a
+        .switcher_cache
+        .take()
+        .unwrap_or_else(|| Popup::new(Kind::Switcher, a.switcher_surface().unwrap(), At::Center));
+    p.scroll = 0.;
+    p.min = false;
+    p.fade.snap();
+    // Exercise the real draw path, but never call ShowWindow or change focus.
+    p.surf.shown.set(true);
+    a.pop = Some(p);
+    a.switcher_ensure_visible();
+    a.draw_pop();
+    assert!(a.pop.is_some());
+}
+
+fn close(a: &mut App) {
+    a.switcher_clear_state();
+    let p = a.pop.take().unwrap();
+    a.stash_switcher(p);
+}
+
+fn frame(a: &App, name: &str) {
+    let p = a.pop.as_ref().unwrap();
+    let (w, h) = (p.surf.w, p.surf.h);
+    let px = p.surf.test_pixels();
+    assert!(px.iter().any(|v| *v != 0));
+    let mut hash = std::hash::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    px.hash(&mut hash);
+    println!("FRAME {name} {w}x{h} {:016x} hits={}", hash.finish(), p.hits.len());
+    if let Some(dir) = std::env::var_os("SWITCHER_FRAMES") {
+        std::fs::write(std::path::PathBuf::from(dir).join(format!("{name}-{w}x{h}.bgra")), px).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "uses a Windows desktop and Direct2D, run in a separate test process"]
+fn switcher_profile() {
+    unsafe extern "system" fn plain(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        DefWindowProcW(h, msg, wp, lp)
+    }
+    unsafe {
+        windows::Win32::System::Ole::OleInitialize(None).unwrap();
+        for name in [crate::SURF_CLASS, crate::GLASS_CLASS, crate::CTL_CLASS] {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                hInstance: GetModuleHandleW(None).unwrap().into(),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+        }
+    }
+    crate::lang::set(0);
+    let (ctl, top, bot) = (window(false), window(false), window(false));
+    let mut cfg = Config::default();
+    cfg.alt_tab = true;
+    cfg.panel_style = 2;
+    let mut a = App::build_views(ctl, top, bot, cfg, Default::default()).unwrap();
+    // Keep the timed workload on a single fixed display, then exercise secondary views separately.
+    a.rest.clear();
+    a.mask();
+    a.screen = RECT {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1600,
+    };
+    a.scale = 1.25;
+    println!("backend={} scale={} glass={}", a.g.kind, a.scale, a.g.has_glass());
+    let mut sid = 10_000;
+    let mut windows = vec![];
+    let icon = a.g.bitmap(64, &[255; 64 * 64 * 4]).unwrap();
+    for n in [5, 15, 30, 50, 100] {
+        while a.wins.len() < n {
+            let i = a.wins.len();
+            let h = window(i % 2 == 1);
+            windows.push(h);
+            let hwnd = h.0 as isize;
+            let key = format!("C:\\Program Files\\Test {i}\\example{i}.exe");
+            a.wins.push(Win {
+                hwnd,
+                title: format!("Example {i} — 窗口切换与性能测试"),
+                mon: a.mon,
+                key: key.clone(),
+                exe: key.clone(),
+                ..Default::default()
+            });
+            let mut d = crate::dock::Item::pack(vec![]);
+            d.k = crate::dock::K::App;
+            d.name = format!("Application {i}");
+            d.key = key.clone();
+            d.target = key.clone();
+            a.icons.map.borrow_mut().insert(key, Some(icon.clone()));
+            a.dock.items.push(d);
+            if i % 2 == 1 {
+                let mut px = vec![255; 448 * 252 * 4];
+                for (j, p) in px.chunks_exact_mut(4).enumerate() {
+                    p[0] = (j / 448) as u8;
+                    p[1] = (i * 2) as u8;
+                    p[2] = (j % 448) as u8;
+                }
+                tasks::seed_preview(hwnd, 448, 252, px);
+            }
+        }
+        a.tasks.z_order = a.wins.iter().map(|w| w.hwnd).rev().collect();
+        a.mru = (0..n.min(64)).map(|i| a.wins[(i * 17) % n].hwnd).collect();
+        a.fg = a.mru[0];
+        measure("quick", n, 2000, |_| {
+            sid += 1;
+            a.switcher_step_session(1, sid, true);
+            assert!(a.switcher.pending_show);
+            a.switcher_clear_state();
+        });
+        open(&mut a);
+        measure("sync", n, 500, |_| a.switcher_sync_live());
+        close(&mut a);
+    }
+    sample(&a, "warm");
+    measure("open_close", 100, 80, |_| {
+        open(&mut a);
+        close(&mut a);
+    });
+    open(&mut a);
+    assert_eq!(a.switcher.items.iter().filter(|c| c.iconic).count(), 50);
+    frame(&a, "open");
+    a.switcher_key(0x27);
+    frame(&a, "right");
+    a.switcher_mouse_move((1., 1.));
+    a.switcher_mouse_move((80., 80.));
+    frame(&a, "hover");
+    a.switcher_mouse_leave();
+    measure("tab", 100, 240, |i| {
+        a.switcher_step_session(if i % 2 == 0 { 1 } else { -1 }, 0, false)
+    });
+    let step = 166.;
+    measure("scroll_frame", 100, 144, |i| {
+        a.pop.as_mut().unwrap().scroll = step * ((i % 48) as f32 / 24.0 - 1.).abs();
+        a.draw_pop();
+    });
+    for i in 0..18 {
+        a.pop.as_mut().unwrap().scroll = step * i as f32;
+        a.draw_pop();
+    }
+    frame(&a, "minimized");
+    sample(&a, "page18");
+    close(&mut a);
+    sample(&a, "closed");
+    if std::env::var_os("SWITCHER_STRESS").is_some() {
+        measure("repeat", 100, 1000, |_| {
+            open(&mut a);
+            close(&mut a);
+        });
+        sample(&a, "repeat");
+    }
+    a.switcher_cache = None;
+    a.g.slim();
+    a.g.slim();
+    a.g.relax();
+    sample(&a, "released");
+    let displays = view::displays();
+    a.rebuild_rest(&displays);
+    assert_eq!(a.rest.len() + 1, displays.len());
+    for i in 0..a.rest.len() {
+        a.at_view(Some(i), |a| {
+            a.switcher_cache = None;
+            open(a);
+            a.switcher_key(0x27);
+            assert_eq!(a.switcher.sel, 2);
+            let p = a.pop.as_ref().unwrap();
+            assert_eq!(p.surf.scale, a.scale);
+            assert!(!p.hits.is_empty());
+            println!("secondary {i} scale={} w={} h={}", a.scale, p.surf.w, p.surf.h);
+            close(a);
+        });
+    }
+    drop(a);
+    tasks::clear_shots();
+    unsafe {
+        for h in windows.into_iter().chain([ctl, top, bot]) {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+/// Real compositor check, only samples the center of the two test tiles.
+#[test]
+#[ignore = "briefly shows two small non-activating test tiles"]
+fn switcher_dwm_output() {
+    use windows::Win32::Graphics::{Dwm::*, Gdi::*};
+    unsafe {
+        windows::Win32::System::Ole::OleInitialize(None).unwrap();
+        unsafe extern "system" fn plain(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        use windows::Win32::UI::HiDpi::*;
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let class = w!("DeskGlazeTestWindow");
+        let hi = GetModuleHandleW(None).unwrap().into();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(plain),
+            hInstance: hi,
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let g = Gfx::new(0).unwrap();
+        let (x, y) = (GetSystemMetrics(SM_CXSCREEN) / 3, GetSystemMetrics(SM_CYSCREEN) / 3);
+        let src = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class,
+            w!("Test"),
+            WS_POPUP,
+            x,
+            y,
+            80,
+            64,
+            None,
+            None,
+            Some(hi),
+            None,
+        )
+        .unwrap();
+        let _ = ShowWindow(src, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(src);
+        let mut verified = 0;
+
+        let bounds = R::new(0., 0., 80., 64.);
+
+        for direct in [false, true] {
+            let mut dst = if direct {
+                Surface::swift(&g, class, false, 1.)
+            } else {
+                Surface::new(&g, class, false, 1.)
+            }
+            .unwrap();
+            assert_eq!(dst.direct(), direct);
+            dst.place(x + 88, y, 80, 64);
+            dst.draw(&g, |g| g.fill(bounds, 0., rgba(0x0000ff, 0.8)));
+            let handle = DwmRegisterThumbnail(dst.hwnd, src).unwrap();
+            let mut t = crate::fade::Thumb::new(handle, src, Default::default());
+            let size = t.query_size().unwrap();
+            assert!(size.cx > 0 && size.cy > 0);
+            assert!(t.update(DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                rcDestination: RECT {
+                    left: 8,
+                    top: 8,
+                    right: 72,
+                    bottom: 56
+                },
+                opacity: 255,
+                fVisible: true.into(),
+                ..Default::default()
+            }));
+            for expected in [0xff00, 0xff] {
+                let dc = GetDC(Some(src));
+                let brush = CreateSolidBrush(COLORREF(expected));
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: 80,
+                        bottom: 64,
+                    },
+                    brush,
+                );
+                ReleaseDC(Some(src), dc);
+                let _ = DeleteObject(brush.into());
+                let _ = SetWindowPos(
+                    dst.hwnd,
+                    Some(HWND_TOPMOST),
+                    x + 88,
+                    y,
+                    80,
+                    64,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let mut r1 = RECT::default();
+                let mut r2 = RECT::default();
+                GetWindowRect(src, &mut r1).unwrap();
+                GetWindowRect(dst.hwnd, &mut r2).unwrap();
+                let start = Instant::now();
+                let (mut from, mut to);
+                loop {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    DwmFlush().unwrap();
+                    std::thread::sleep(Duration::from_millis(8));
+                    if WindowFromPoint(POINT { x: x + 40, y: y + 32 }) != src
+                        || WindowFromPoint(POINT { x: x + 128, y: y + 32 }) != dst.hwnd
+                    {
+                        if start.elapsed() > Duration::from_millis(600) {
+                            println!(
+                                "occluded direct={direct}, source {r1:?} dst {r2:?} visible {:?} {:?} covered {:?} {:?}",
+                                IsWindowVisible(src),
+                                IsWindowVisible(dst.hwnd),
+                                WindowFromPoint(POINT { x: x + 40, y: y + 32 }) == src,
+                                WindowFromPoint(POINT { x: x + 128, y: y + 32 }) == dst.hwnd
+                            );
+                            from = 0;
+                            to = 0;
+                            break;
+                        }
+                        continue;
+                    }
+                    let dc = GetDC(None);
+                    from = GetPixel(dc, x + 40, y + 32).0;
+                    to = GetPixel(dc, x + 128, y + 32).0;
+                    ReleaseDC(None, dc);
+                    if (from == expected && to == from) || start.elapsed() > Duration::from_millis(500) {
+                        break;
+                    }
+                }
+                println!("direct={direct} source={from:06x} thumbnail={to:06x}");
+                if from == to && from == expected {
+                    verified += 1;
+                }
+            }
+        }
+        let _ = DestroyWindow(src);
+        assert_eq!(verified, 4, "test requires a visible, unlocked desktop");
+    }
+}
