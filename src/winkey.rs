@@ -620,7 +620,12 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let mut alt_down = false;
             let mut other_alt_down = false;
             let mut alt_seen_down = false;
-            if alt_on || TAB_KEY.get() != TabKey::Idle || ALT_SEEN_GEN.get() != gen {
+            // 普通按键在没有 Alt 会话或遗留 Tab 时不必查询其他按键状态。
+            let track_alt = TAB_KEY.get() != TabKey::Idle || alt_on && (
+                matches!(vk, VK_TAB | VK_ESCAPE | VK_LMENU | VK_RMENU)
+                    || ALT_SEEN_DOWN.get() || ALT_MODE.get() != AltMode::Idle
+            );
+            if track_alt || ALT_SEEN_GEN.get() != gen {
                 tab_down_now = on(VK_TAB);
                 if ALT_SEEN_GEN.get() != gen {
                     ALT_SEEN_GEN.set(gen);
@@ -630,7 +635,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     CUR_SESSION.set(0);
                     ALT_SEEN_DOWN.set(false);
                 }
-                if alt_on || TAB_KEY.get() != TabKey::Idle {
+                if track_alt || TAB_KEY.get() != TabKey::Idle {
                     alt_down = on(VK_LMENU) || on(VK_RMENU);
                     other_alt_down = if vk == VK_LMENU { on(VK_RMENU) } else if vk == VK_RMENU { on(VK_LMENU) } else { false };
                     alt_seen_down = step_alt_seen(ALT_SEEN_DOWN.get(), vk, down, alt_down, other_alt_down);
@@ -682,7 +687,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // 没能补发时放行原来的松开，绝不让 Win 键卡在按下状态
                 if tap && release(vk) { return LRESULT(1); }
             }
-            if alt_on || TAB_KEY.get() != TabKey::Idle {
+            if track_alt || TAB_KEY.get() != TabKey::Idle {
                 // 新一轮物理 Alt 从松开变为按下时同步复位遗留模式并清理残留周期，避免丢 Alt Up 后跨轮串号或误退让
                 if (vk == VK_LMENU || vk == VK_RMENU) && down && !alt_down {
                     ALT_MODE.set(AltMode::Idle);
@@ -691,7 +696,7 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         ENDED_SESSION.set(old);
                     }
                 }
-                let ctrl_or_win = [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN].into_iter().any(on);
+                let ctrl_or_win = vk == VK_TAB && down && [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN].into_iter().any(on);
                 let cur_local = CUR_SESSION.get();
                 let (rm, rc, re) = reset_finished_custom(
                     ALT_MODE.get(),

@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindow, IsIconic, 
 pub const HEAD: f32 = 28.0;
 pub const PAD: f32 = 8.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Entry {
     Win(isize),
     Prefs,
@@ -37,7 +37,6 @@ pub struct PrefsWin {
     pub hwnd: isize,
     pub mon: isize,
     pub iconic: bool,
-    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,10 +101,10 @@ pub fn card_close_rect(r: R) -> R {
 }
 
 /// 沿前台窗口及其 owner 链查找第一个候选窗口身份（设置窗口或候选列表项）
-pub fn resolve_fg_candidate(chain: &[isize], prefs_hwnd: Option<isize>, candidates: &[isize]) -> isize {
+pub fn resolve_fg_candidate(chain: &[isize], prefs_hwnd: Option<isize>, candidates: &[Candidate]) -> isize {
     for &h in chain {
         if h == 0 { continue; }
-        if prefs_hwnd == Some(h) || candidates.contains(&h) {
+        if prefs_hwnd == Some(h) || candidates.iter().any(|x| x.1 == h) {
             return h;
         }
     }
@@ -150,14 +149,25 @@ pub fn fg_owner_chain(live_raw: HWND) -> Vec<isize> {
 }
 
 /// 排序条目：非最小化在前，最小化在后；组内按 (mru_rank, z_rank) 排；实际前台强置第 0 项。
-pub fn order_entries(items: &mut Vec<(Entry, isize, bool)>, fg_id: Option<isize>, mru: &[isize], z_order: &[isize]) {
-    let rank = |list: &[isize], h: isize| list.iter().position(|x| *x == h).unwrap_or(usize::MAX);
-    items.sort_by_key(|x| (x.2, rank(mru, x.1), rank(z_order, x.1)));
-    if let Some(fid) = fg_id {
-        if let Some(pos) = items.iter().position(|x| x.1 == fid) {
-            let it = items.remove(pos);
-            items.insert(0, it);
-        }
+fn order_entries(items: &mut [Candidate], fg_id: Option<isize>, mru: &[isize], z_order: &[isize]) {
+    // 小列表线性查找更便宜。大列表先做索引，每个窗口只取一次排名。
+    let ranks = |v: &[isize]| {
+        let mut map = HashMap::with_capacity(v.len());
+        for (i, h) in v.iter().enumerate() { map.entry(*h).or_insert(i); }
+        map
+    };
+    if items.len() <= 12 {
+        let rank = |v: &[isize], h| v.iter().position(|x| *x == h).unwrap_or(usize::MAX);
+        items.sort_by_key(|x| {
+            let (_, h, iconic) = *x;
+            (Some(h) != fg_id, iconic, rank(mru,h), rank(z_order,h))
+        });
+    } else {
+        let (recent, z) = (ranks(mru), ranks(z_order));
+        items.sort_by_cached_key(|x| {
+            let (_, h, iconic) = *x;
+            (Some(h) != fg_id, iconic, recent.get(&h).copied().unwrap_or(usize::MAX), z.get(&h).copied().unwrap_or(usize::MAX))
+        });
     }
 }
 
@@ -167,10 +177,10 @@ pub fn prune_mru(mru: &mut Vec<isize>, wins: &[tasks::Win], prefs_hwnd: Option<i
 }
 
 /// 按范围筛选并按 MRU/Z 序收集窗口卡片（返回卡片列表、首项是否为当前可见前台、以及呼出前的前台句柄）
-#[allow(clippy::too_many_arguments)]
+pub type Candidate = (Entry, isize, bool);
+
 pub fn collect_cards(
     wins: &[tasks::Win],
-    app_name: impl Fn(&tasks::Win) -> String,
     prefs: Option<PrefsWin>,
     scope: Scope<'_>,
     mru: &[isize],
@@ -178,44 +188,21 @@ pub fn collect_cards(
     live_raw: HWND,
     fallback_fg: isize,
     ignore_fg: isize,
-) -> (Vec<Card>, bool, isize) {
-    let mut raw = Vec::new();
-    let mut keys = Vec::new();
+) -> (Vec<Candidate>, bool, isize) {
+    let mut keys = Vec::with_capacity(wins.len() + usize::from(prefs.is_some()));
     for w in wins {
         if !lists_win(w.away, w.mon, scope.view_mon, scope.only_this_mon) { continue; }
         if scope.exclude.contains(&w.hwnd) { continue; }
         let iconic = unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool();
         keys.push((Entry::Win(w.hwnd), w.hwnd, iconic));
-        raw.push(Card {
-            entry: Entry::Win(w.hwnd),
-            hwnd: w.hwnd,
-            title: w.title.clone(),
-            app: app_name(w),
-            key: w.key.clone(),
-            exe: w.exe.clone(),
-            aumid: w.aumid.clone(),
-            iconic,
-        });
     }
     let prefs_hwnd = prefs.as_ref().map(|p| p.hwnd);
-    if let Some(p) = prefs {
+    if let Some(p) = &prefs {
         if lists_prefs(p.mon, scope.view_mon, scope.only_this_mon) && !scope.exclude.contains(&p.hwnd) {
             keys.push((Entry::Prefs, p.hwnd, p.iconic));
-            raw.push(Card {
-                entry: Entry::Prefs,
-                hwnd: p.hwnd,
-                title: p.title,
-                app: "DeskGlaze".to_string(),
-                key: "deskglaze:settings".to_string(),
-                exe: String::new(),
-                aumid: String::new(),
-                iconic: p.iconic,
-            });
         }
     }
-    let chain = fg_owner_chain(live_raw);
-    let raw_hwnds: Vec<isize> = raw.iter().map(|it| it.hwnd).collect();
-    let live_fg = resolve_fg_candidate(&chain, prefs_hwnd, &raw_hwnds);
+    let live_fg = resolve_fg_candidate(&fg_owner_chain(live_raw), prefs_hwnd, &keys);
     let fg_id = if live_fg != 0 {
         Some(live_fg)
     } else if fallback_fg != 0 {
@@ -229,12 +216,8 @@ pub fn collect_cards(
         fallback_fg
     };
     order_entries(&mut keys, fg_id, mru, z_order);
-    let items: Vec<Card> = keys
-        .into_iter()
-        .filter_map(|(entry, _, _)| raw.iter().find(|it| it.entry == entry).cloned())
-        .collect();
-    let first_is_fg = items.first().is_some_and(|it| !it.iconic && live_fg != 0 && it.hwnd == live_fg);
-    (items, first_is_fg, prev_fg)
+    let first_is_fg = keys.first().is_some_and(|&(_, h, iconic)| !iconic && live_fg != 0 && h == live_fg);
+    (keys, first_is_fg, prev_fg)
 }
 
 /// 格式化卡片底部说明文字：「标题 · 应用名 · 已最小化」
@@ -432,8 +415,33 @@ pub fn close(app: &mut App, entry: Entry) -> bool {
 }
 
 impl App {
-    /// 按给定显示器范围收集并排序当前所有候选窗口卡片
+    /// 快切只保留有序句柄，真正需要展示时才解析应用名和复制字符串。
+    pub fn materialize_cards(&self, keys: &[Candidate]) -> Vec<Card> {
+        let wins: HashMap<_,_> = self.wins.iter().map(|w| (w.hwnd,w)).collect();
+        let mut names = HashMap::new();
+        for d in flat(&self.dock.items).chain(&self.dock.others).filter(|i| !i.name.is_empty()) {
+            names.entry(d.key.as_str()).or_insert(d.name.as_str());
+        }
+        keys.iter().filter_map(|&(entry,hwnd,iconic)| Some(match entry {
+            Entry::Prefs => Card {
+                entry, hwnd, iconic, title: t!("dock.settings").into(), app: "DeskGlaze".into(),
+                key: "deskglaze:settings".into(), exe: String::new(), aumid: String::new(),
+            },
+            Entry::Win(_) => {
+                let w = wins.get(&hwnd)?;
+                let app = names.get(w.key.as_str()).map_or_else(|| exe_stem(&w.exe), |s| (*s).to_owned());
+                Card { entry, hwnd, iconic, app, title: w.title.clone(), key: w.key.clone(), exe: w.exe.clone(), aumid: w.aumid.clone() }
+            }
+        })).collect()
+    }
+
     pub fn collect_win_cards(&self, only_this_mon: bool, ignore_fg: isize, preferred_fg: isize, exclude: &[isize]) -> (Vec<Card>, bool, isize) {
+        let (keys,first,prev) = self.collect_candidates(only_this_mon,ignore_fg,preferred_fg,exclude);
+        (self.materialize_cards(&keys),first,prev)
+    }
+
+    /// 按给定显示器范围收集并排序当前所有候选窗口卡片
+    pub fn collect_candidates(&self, only_this_mon: bool, ignore_fg: isize, preferred_fg: isize, exclude: &[isize]) -> (Vec<Candidate>, bool, isize) {
         let prefs = self.prefs.as_ref().map(|p| {
             let mon = if p.surf.shown.get() && !p.min {
                 unsafe { MonitorFromWindow(p.surf.hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
@@ -448,7 +456,6 @@ impl App {
                 hwnd: p.surf.hwnd.0 as isize,
                 mon,
                 iconic: p.min || !p.surf.shown.get(),
-                title: t!("dock.settings").to_string(),
             }
         });
         let live_raw = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
@@ -457,13 +464,6 @@ impl App {
         let fallback_fg = choose_fallback_fg(preferred_fg, &self.mru, live_prefs_hwnd, self.fg);
         collect_cards(
             &self.wins,
-            |w| {
-                flat(&self.dock.items)
-                    .chain(&self.dock.others)
-                    .find(|i| i.key == w.key && !i.name.is_empty())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| exe_stem(&w.exe))
-            },
             prefs,
             scope,
             &self.mru,
@@ -481,6 +481,19 @@ mod tests {
 
     fn mk_win(hwnd: isize) -> tasks::Win {
         tasks::Win { hwnd, ..Default::default() }
+    }
+
+    #[test]
+    fn indexed_order_matches_stable_linear_order() {
+        let (mru, z) = ([77, 6, 6, 4, 20], [70, 21, 4, 5, 21]);
+        let mut actual: Vec<_> = (1..=100).rev().map(|h| (Entry::Win(h), h, h % 3 == 0)).collect();
+        let mut expected = actual.clone();
+        let rank = |v: &[isize], h| v.iter().position(|&x| x == h).unwrap_or(usize::MAX);
+        expected.sort_by_key(|&(_, h, iconic)| (iconic, rank(&mru, h), rank(&z, h)));
+        let fg = expected.remove(expected.iter().position(|x| x.1 == 9).unwrap());
+        expected.insert(0, fg);
+        order_entries(&mut actual, Some(9), &mru, &z);
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -512,12 +525,13 @@ mod tests {
 
     #[test]
     fn fg_owner_chain_matches_prefs_or_candidate() {
+        let candidates = [100, 200, 300].map(|h| (Entry::Win(h), h, false));
         // 模态对话框 500 由主窗口 200 拥有，candidates 中仅含 [100, 200, 300]
-        assert_eq!(resolve_fg_candidate(&[500, 200, 100], Some(999), &[100, 200, 300]), 200);
+        assert_eq!(resolve_fg_candidate(&[500, 200, 100], Some(999), &candidates), 200);
         // 前台为设置窗口的子弹窗，owner 链命中 prefs_hwnd
-        assert_eq!(resolve_fg_candidate(&[700, 999], Some(999), &[100, 200]), 999);
+        assert_eq!(resolve_fg_candidate(&[700, 999], Some(999), &candidates[..2]), 999);
         // 无 owner 的桌面/外壳窗口不匹配任何候选
-        assert_eq!(resolve_fg_candidate(&[800, 801], Some(999), &[100, 200]), 0);
+        assert_eq!(resolve_fg_candidate(&[800, 801], Some(999), &candidates[..2]), 0);
     }
 
     #[test]
@@ -552,14 +566,13 @@ mod tests {
         let w1 = 10isize;
         let switcher_hwnd = 0x9999isize;
         let wins = vec![tasks::Win { hwnd: w1, mon: 1, title: "W1".into(), ..Default::default() }];
-        let prefs = PrefsWin { hwnd: prefs_hwnd, mon: 1, iconic: false, title: "Settings".into() };
+        let prefs = PrefsWin { hwnd: prefs_hwnd, mon: 1, iconic: false };
         let mru = [prefs_hwnd, w1];
         let z_order = [w1, prefs_hwnd];
         let scope = Scope { view_mon: 1, only_this_mon: false, exclude: &[] };
 
         let (cards_session, _, _) = collect_cards(
             &wins,
-            |_| "App".into(),
             Some(prefs.clone()),
             scope,
             &mru,
@@ -568,11 +581,10 @@ mod tests {
             choose_fallback_fg(prefs_hwnd, &mru, Some(prefs_hwnd), w1),
             switcher_hwnd,
         );
-        assert_eq!(cards_session.first().map(|c| c.entry), Some(Entry::Prefs));
+        assert_eq!(cards_session.first().map(|c| c.0), Some(Entry::Prefs));
 
         let (cards_mru, _, _) = collect_cards(
             &wins,
-            |_| "App".into(),
             Some(prefs),
             scope,
             &mru,
@@ -581,6 +593,6 @@ mod tests {
             choose_fallback_fg(0, &mru, Some(prefs_hwnd), w1),
             switcher_hwnd,
         );
-        assert_eq!(cards_mru.first().map(|c| c.entry), Some(Entry::Prefs));
+        assert_eq!(cards_mru.first().map(|c| c.0), Some(Entry::Prefs));
     }
 }

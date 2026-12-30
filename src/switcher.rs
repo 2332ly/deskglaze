@@ -5,7 +5,7 @@ use crate::gfx::*;
 use crate::popup::{Act, At, Kind, Popup, M};
 use crate::tasks;
 pub use crate::wincard::{Card as Item, Entry};
-use crate::wincard::{self, CardCache, CardVisual, HEAD, PAD};
+use crate::wincard::{self, Candidate, CardCache, CardVisual, HEAD, PAD};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -134,19 +134,10 @@ pub fn diff_card_titles(old: &[Item], new: &[Item]) -> Option<Vec<usize>> {
 }
 
 /// 会话进行中合并刷新后的候选列表：保留既有存活卡片的相对顺序并原地同步最新属性，新窗口追加到末尾
-pub fn merge_live_cards(old: &[Item], fresh: &[Item]) -> Vec<Item> {
-    let mut out = Vec::with_capacity(fresh.len());
-    for prev in old {
-        if let Some(cur) = fresh.iter().find(|it| it.entry == prev.entry) {
-            out.push(cur.clone());
-        }
-    }
-    for cur in fresh {
-        if !out.iter().any(|it| it.entry == cur.entry) {
-            out.push(cur.clone());
-        }
-    }
-    out
+fn preserve_order<T>(old: &[T], fresh: &mut [T], key: impl Fn(&T) -> Entry) {
+    if old.iter().map(&key).eq(fresh.iter().map(&key)) { return; }
+    let ranks: std::collections::HashMap<_,_> = old.iter().enumerate().map(|(i,x)| (key(x),i)).collect();
+    fresh.sort_by_cached_key(|x| ranks.get(&key(x)).copied().unwrap_or(usize::MAX));
 }
 
 /// 同步刷新时在保留当前选中项的前提下剔除已消失条目
@@ -209,6 +200,8 @@ impl Layout {
 #[derive(Debug, Default)]
 pub struct State {
     pub items: Vec<Item>,
+    /// 还没显示时只存候选身份；绘制中转回隐藏提交时也走同一条路径。
+    pending: Vec<Candidate>,
     pub sel: usize,
     pub cols: usize,
     pub mouse_origin: Option<(f32, f32)>,
@@ -234,6 +227,13 @@ pub struct State {
 }
 
 impl State {
+    fn buffer_commit(&mut self) {
+        self.pending = self.items.drain(..).map(|c| (c.entry,c.hwnd,c.iconic)).collect();
+        self.clear_bitmaps();
+        self.pending_show = true;
+        self.hidden_commit = true;
+    }
+
     pub fn clear_bitmaps(&self) {
         self.cache.clear();
     }
@@ -490,25 +490,25 @@ impl App {
     fn switcher_step_in_open(&mut self, delta: isize) {
         let n = self.switcher.items.len();
         if n > 0 {
-            let old_sel = self.switcher.sel;
-            let old_hc = self.switcher.hover_card;
-            let old_hx = self.switcher.hover_close;
-            self.switcher.sel = (self.switcher.sel as isize + delta).rem_euclid(n as isize) as usize;
-            let new_sel = self.switcher.sel;
-            self.switcher.mouse_active = false;
-            self.switcher.hover_card = None;
-            self.switcher.hover_close = None;
-            let scrolled = self.switcher_ensure_visible();
-            if !scrolled && (new_sel != old_sel || old_hc.is_some() || old_hx.is_some()) {
-                let mut changed = vec![old_sel, new_sel];
-                if let Some(i) = old_hc { changed.push(i); }
-                if let Some(i) = old_hx { changed.push(i); }
-                self.switcher_queue_dirty(&changed, new_sel != old_sel);
-            } else {
-                *self.switcher.dirty_rects.borrow_mut() = None;
-            }
-            self.draw_pop();
+            let sel = (self.switcher.sel as isize + delta).rem_euclid(n as isize) as usize;
+            self.switcher_select(sel);
         }
+    }
+
+    fn switcher_select(&mut self, sel: usize) {
+        let old = std::mem::replace(&mut self.switcher.sel, sel);
+        let hc = self.switcher.hover_card.take();
+        let hx = self.switcher.hover_close.take();
+        self.switcher.mouse_active = false;
+        if self.switcher_ensure_visible() {
+            *self.switcher.dirty_rects.borrow_mut() = None;
+        } else if sel != old || hc.is_some() || hx.is_some() {
+            let changed = [old, sel, hc.unwrap_or(old), hx.unwrap_or(old)];
+            self.switcher_queue_dirty(&changed, sel != old);
+        } else if !self.pop.as_ref().is_some_and(|p| p.stale) {
+            return;
+        }
+        self.draw_pop();
     }
 
     pub fn switcher_step_session(&mut self, delta: isize, sid: u64, is_new: bool) {
@@ -543,7 +543,7 @@ impl App {
                     self.switcher_clear_state();
                     return;
                 }
-                let n = self.switcher.items.len();
+                let n = self.switcher.pending.len();
                 if n > 0 {
                     self.switcher.sel = (self.switcher.sel as isize + delta).rem_euclid(n as isize) as usize;
                 }
@@ -558,6 +558,7 @@ impl App {
                 return;
             }
         }
+        crate::fx::cancel_alt_preview();
         let fg = unsafe { GetForegroundWindow() };
         let to = if !fg.0.is_null() {
             let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }.0 as isize;
@@ -566,82 +567,38 @@ impl App {
             self.mouse_view()
         };
         self.at_view(to, |a| {
-            let (items, first_is_fg, prev_fg) = a.switcher_collect(0);
-            let len = items.len();
-            let (sw, sh) = (
-                (a.screen.right - a.screen.left) as f32 / a.scale,
-                (a.screen.bottom - a.screen.top) as f32 / a.scale,
-            );
-            let lay = Layout::from_opts(&a.cfg.o, sw, sh);
-            let cols = grid_metrics(len, sw, sh, &lay).cols;
+            let (pending, first_is_fg, prev_fg) = a.collect_candidates(a.cfg.switcher_here, 0, 0, &[]);
+            let len = pending.len();
             let sel = initial_sel(len, first_is_fg, delta);
             let alt_held = crate::winkey::alt_still_down();
-            match first_step_action(cfg!(feature = "shot"), a.cfg.switcher_delay_on, alt_held) {
-                FirstStepAction::CommitNow => {
-                    if sid == 0 {
-                        if !a.switcher_session_cancelled(sid) {
-                            if let Some(entry) = items.get(sel).map(|it| it.entry) {
-                                wincard::activate(a, entry);
-                            }
-                        }
-                    } else if !a.switcher_session_cancelled(sid) {
-                        // 无界面快切缓冲态：先保留同轮候选与进度，等后续同轮 Step/Up 统一单次提交
-                        let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
-                        let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                        a.switcher = State {
-                            items,
-                            sel,
-                            cols,
-                            pending_show: true,
-                            hidden_commit: true,
-                            pending_view: to,
-                            session_id: sid,
-                            cancelled_sessions,
-                            completed_sessions,
-                            prev_fg,
-                            want_hits: Cell::new(true),
-                            ..Default::default()
-                        };
-                        a.timer(T_SWITCH, PENDING_POLL_MS);
-                    }
+            let action = first_step_action(cfg!(feature = "shot"), a.cfg.switcher_delay_on, alt_held);
+            if action == FirstStepAction::CommitNow {
+                if a.switcher_session_cancelled(sid) { return; }
+                if sid == 0 {
+                    if let Some(&(entry, ..)) = pending.get(sel) { wincard::activate(a, entry); }
+                    return;
                 }
-                FirstStepAction::Delay => {
-                    let delay_ms = (a.cfg.switcher_delay.round() as u32).clamp(50, 500);
-                    let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
-                    let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                    a.switcher = State {
-                        items,
-                        sel,
-                        cols,
-                        pending_show: true,
-                        hidden_commit: false,
-                        pending_view: to,
-                        session_id: sid,
-                        cancelled_sessions,
-                        completed_sessions,
-                        prev_fg,
-                        want_hits: Cell::new(true),
-                        ..Default::default()
-                    };
-                    a.timer(T_SWITCH, PENDING_POLL_MS);
-                    a.timer(T_SWITCH_SHOW, delay_ms);
-                }
-                FirstStepAction::ShowNow => {
-                    let cancelled_sessions = std::mem::take(&mut a.switcher.cancelled_sessions);
-                    let completed_sessions = std::mem::take(&mut a.switcher.completed_sessions);
-                    a.switcher = State {
-                        items,
-                        sel,
-                        cols,
-                        session_id: sid,
-                        cancelled_sessions,
-                        completed_sessions,
-                        prev_fg,
-                        want_hits: Cell::new(true),
-                        ..Default::default()
-                    };
-                    a.open(Kind::Switcher, At::Center);
-                    a.switcher_cleanup_if_aborted();
+            }
+            let show = action == FirstStepAction::ShowNow;
+            a.switcher = State {
+                sel, prev_fg, session_id: sid, pending_show: !show,
+                hidden_commit: action == FirstStepAction::CommitNow,
+                pending_view: if show { None } else { to },
+                cancelled_sessions: std::mem::take(&mut a.switcher.cancelled_sessions),
+                completed_sessions: std::mem::take(&mut a.switcher.completed_sessions),
+                want_hits: Cell::new(true),
+                ..Default::default()
+            };
+            if show {
+                a.switcher.items = a.materialize_cards(&pending);
+                a.open(Kind::Switcher, At::Center);
+                a.switcher_cleanup_if_aborted();
+            } else {
+                // 即使 Alt 已松开，也要先消化同一轮已经排队的步进，再由 Up 一次提交。
+                a.switcher.pending = pending;
+                a.timer(T_SWITCH, PENDING_POLL_MS);
+                if action == FirstStepAction::Delay {
+                    a.timer(T_SWITCH_SHOW, (a.cfg.switcher_delay.round() as u32).clamp(50, 500));
                 }
             }
         });
@@ -668,54 +625,24 @@ impl App {
         }
         HWND_NOW.store(0, SeqCst);
         self.untimer(T_SWITCH_SHOW);
-        self.switcher.pending_show = true;
-        self.switcher.hidden_commit = true;
+        self.switcher.buffer_commit();
         self.switcher.pending_view = self.at;
         self.switcher.open_outcome.set(OpenOutcome::Shown);
         self.timer(T_SWITCH, PENDING_POLL_MS);
-    }
-
-    fn switcher_prune_dead(&mut self) -> bool {
-        let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let prefs_alive = self.prefs.is_some();
-        self.switcher.items.retain(|it| match it.entry {
-            Entry::Win(h) => tasks::is_window(h),
-            Entry::Prefs => prefs_alive,
-        });
-        if self.switcher.items.is_empty() {
-            self.switcher.sel = 0;
-            return false;
-        }
-        let entries: Vec<Entry> = self.switcher.items.iter().map(|it| it.entry).collect();
-        self.switcher.sel = sync_selection(&entries, prev_sel);
-        true
     }
 
     pub fn switcher_sync_pending(&mut self) {
         if !self.switcher.pending_show { return; }
         let rest_len = self.home(|a| a.rest.len());
         let to = self.switcher.pending_view.filter(|&i| i < rest_len);
-        let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let prev_fg = self.switcher.prev_fg;
-        let (fresh, cols) = self.at_view(to, |a| {
-            let (items, _, _) = a.switcher_collect(prev_fg);
-            let (sw, sh) = (
-                (a.screen.right - a.screen.left) as f32 / a.scale,
-                (a.screen.bottom - a.screen.top) as f32 / a.scale,
-            );
-            let lay = Layout::from_opts(&a.cfg.o, sw, sh);
-            let cols = grid_metrics(items.len(), sw, sh, &lay).cols;
-            (items, cols)
+        let prev = self.switcher.pending.get(self.switcher.sel).map(|it| it.0);
+        let mut fresh = self.at_view(to, |a| {
+            a.collect_candidates(a.cfg.switcher_here, 0, a.switcher.prev_fg, &a.switcher.dismissed).0
         });
-        let items = merge_live_cards(&self.switcher.items, &fresh);
-        if items.is_empty() {
-            self.switcher_clear_state();
-            return;
-        }
-        let entries: Vec<Entry> = items.iter().map(|it| it.entry).collect();
-        self.switcher.sel = sync_selection(&entries, prev_sel);
-        self.switcher.items = items;
-        self.switcher.cols = cols;
+        if fresh.is_empty() { self.switcher_clear_state(); return; }
+        preserve_order(&self.switcher.pending, &mut fresh, |it| it.0);
+        self.switcher.sel = fresh.iter().position(|it| Some(it.0) == prev).unwrap_or(0);
+        self.switcher.pending = fresh;
     }
 
     fn switcher_cleanup_if_aborted(&mut self) {
@@ -736,15 +663,20 @@ impl App {
             self.switcher_clear_state();
             return;
         }
-        if !self.switcher_prune_dead() {
-            self.switcher_clear_state();
-            return;
-        }
         self.switcher.pending_show = false;
         let rest_len = self.home(|a| a.rest.len());
         let to = self.switcher.pending_view.filter(|&i| i < rest_len);
         self.switcher.pending_view = to;
         self.at_view(to, |a| {
+            let mut keys = std::mem::take(&mut a.switcher.pending);
+            let prev = keys.get(a.switcher.sel).map(|it| it.0);
+            keys.retain(|it| match it.0 {
+                Entry::Win(h) => tasks::is_window(h),
+                Entry::Prefs => a.prefs.is_some(),
+            });
+            a.switcher.items = a.materialize_cards(&keys);
+            if a.switcher.items.is_empty() { a.switcher_clear_state(); return; }
+            a.switcher.sel = a.switcher.items.iter().position(|it| Some(it.entry) == prev).unwrap_or(0);
             a.open(Kind::Switcher, At::Center);
         });
         self.switcher_cleanup_if_aborted();
@@ -760,8 +692,8 @@ impl App {
         }
         self.record_completed_session(sid);
         let prefs_alive = self.prefs.is_some();
-        let picked = self.switcher.items.get(self.switcher.sel)
-            .map(|it| it.entry)
+        let picked = self.switcher.pending.get(self.switcher.sel)
+            .map(|it| it.0)
             .filter(|&e| match e {
                 Entry::Win(h) => tasks::is_window(h),
                 Entry::Prefs => prefs_alive,
@@ -788,8 +720,7 @@ impl App {
         }
         if self.switcher.session_id != 0 || crate::winkey::alt_still_down() {
             // 销毁不可信绘制资源后转入无界面累计提交路径，由统一终止逻辑记录完成状态并单次激活
-            self.switcher.pending_show = true;
-            self.switcher.hidden_commit = true;
+            self.switcher.buffer_commit();
             self.switcher.pending_view = self.switcher.pending_view.or(self.at);
             self.switcher.draw_failed.set(false);
             self.switcher.open_outcome.set(OpenOutcome::Shown);
@@ -820,6 +751,7 @@ impl App {
         self.untimer(T_SWITCH);
         self.untimer(T_SWITCH_SHOW);
         self.switcher.items.clear();
+        self.switcher.pending.clear();
         self.switcher.sel = 0;
         self.switcher.mouse_origin = None;
         self.switcher.mouse_active = false;
@@ -933,24 +865,7 @@ impl App {
                     VK_HOME => NavDir::Home,
                     _ => NavDir::End,
                 };
-                let old_sel = self.switcher.sel;
-                let old_hc = self.switcher.hover_card;
-                let old_hx = self.switcher.hover_close;
-                self.switcher.sel = nav_index(self.switcher.sel, len, cols, dir);
-                let new_sel = self.switcher.sel;
-                self.switcher.mouse_active = false;
-                self.switcher.hover_card = None;
-                self.switcher.hover_close = None;
-                let scrolled = self.switcher_ensure_visible();
-                if !scrolled && (new_sel != old_sel || old_hc.is_some() || old_hx.is_some()) {
-                    let mut changed = vec![old_sel, new_sel];
-                    if let Some(i) = old_hc { changed.push(i); }
-                    if let Some(i) = old_hx { changed.push(i); }
-                    self.switcher_queue_dirty(&changed, new_sel != old_sel);
-                } else {
-                    *self.switcher.dirty_rects.borrow_mut() = None;
-                }
-                self.draw_pop();
+                self.switcher_select(nav_index(self.switcher.sel, len, cols, dir));
             }
             _ => {}
         }
@@ -1061,13 +976,13 @@ impl App {
     pub fn switcher_sync_live(&mut self) {
         if !matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) { return; }
         let prev_sel = self.switcher.items.get(self.switcher.sel).map(|it| it.entry);
-        let (fresh, _, prev_fg) = self.switcher_collect(self.switcher.prev_fg);
-        let items = merge_live_cards(&self.switcher.items, &fresh);
+        let (mut items, _, prev_fg) = self.switcher_collect(self.switcher.prev_fg);
+        preserve_order(&self.switcher.items, &mut items, |it| it.entry);
         if let Some(title_changed) = diff_card_titles(&self.switcher.items, &items) {
             if title_changed.is_empty() { return; }
             for &i in &title_changed {
-                self.switcher.items[i].title = items[i].title.clone();
-                self.switcher.items[i].app = items[i].app.clone();
+                self.switcher.items[i].title = std::mem::take(&mut items[i].title);
+                self.switcher.items[i].app = std::mem::take(&mut items[i].app);
             }
             let footer_dirty = title_changed.contains(&self.switcher.sel);
             self.switcher_queue_dirty(&title_changed, footer_dirty);
@@ -1134,8 +1049,19 @@ impl App {
         let want_hits = self.switcher.want_hits.get();
         let liquid = self.pop_look(&p.kind).0 == crate::config::LIQUID;
         let clip_r = R::new(M + OUT, M + OUT, grid.w - 2.0 * OUT, grid.view_h);
+        // 只遍历可能完全露出的行。前后各保留一行的位图，反向滚动无需重新上传。
+        let row = (p.scroll / (lay.card_h + lay.gap)).floor() as usize;
+        let start = (row * grid.cols).min(items.len());
+        let end = (start + (grid.vis_rows + 1) * grid.cols).min(items.len());
+        if paint_clip.is_none() {
+            let nearby = &items[start.saturating_sub(grid.cols)..end];
+            let mut shots = self.switcher.cache.shot_bmps.borrow_mut();
+            if !shots.is_empty() { shots.retain(|h,_| nearby.iter().any(|it| it.hwnd == *h && it.iconic)); }
+            let mut icons = self.switcher.cache.icon_bmps.borrow_mut();
+            if icons.len() > nearby.len() { icons.retain(|h,_| nearby.iter().any(|it| it.hwnd == *h)); }
+        }
         g.clip(Some(clip_r));
-        for (i, it) in items.iter().enumerate() {
+        for (i, it) in items.iter().enumerate().take(end).skip(start) {
             let row = i / grid.cols;
             let col = i % grid.cols;
             let cx = M + OUT + col as f32 * (lay.card_w + lay.gap);
@@ -1403,7 +1329,7 @@ mod tests {
 
     #[test]
     fn fg_candidate_lives_in_wincard() {
-        assert_eq!(wincard::resolve_fg_candidate(&[500, 200, 100], Some(999), &[100, 200, 300]), 200);
+        assert_eq!(wincard::resolve_fg_candidate(&[500, 200, 100], Some(999), &[100, 200, 300].map(|h| (Entry::Win(h), h, false))), 200);
     }
 
     #[test]
@@ -1450,6 +1376,19 @@ mod tests {
         assert_eq!(aligned.x, 232.0);
         assert!(!rects_overlap(r0_paint, d1));
         assert!(rects_overlap(r0_paint, aligned));
+    }
+
+    #[test]
+    fn failed_draw_keeps_hidden_session_and_selection_without_cards() {
+        let mut state = State { session_id: 7, sel: 1, ..Default::default() };
+        for (entry, hwnd, iconic) in [(Entry::Prefs, 90, false), (Entry::Win(2), 2, true)] {
+            state.items.push(Item { entry, hwnd, iconic, title: "title".into(), app: "app".into(),
+                key: String::new(), exe: String::new(), aumid: String::new() });
+        }
+        state.buffer_commit();
+        assert!(state.pending_show && state.hidden_commit && state.items.is_empty());
+        assert_eq!(state.session_id, 7);
+        assert_eq!(state.pending[state.sel], (Entry::Win(2), 2, true));
     }
 
     #[test]
@@ -1501,7 +1440,8 @@ mod tests {
             mk(Entry::Prefs, "Settings", "DeskGlaze", false),
             mk(Entry::Win(3), "new3", "app3", false),
         ];
-        let merged = merge_live_cards(&old, &fresh_reordered);
+        let mut merged = fresh_reordered;
+        preserve_order(&old, &mut merged, |it| it.entry);
         assert_eq!(merged.iter().map(|it| it.entry).collect::<Vec<_>>(), vec![Entry::Prefs, Entry::Win(1), Entry::Win(3)]);
         assert_eq!(merged[1].title, "new1");
 
@@ -1510,7 +1450,8 @@ mod tests {
             mk(Entry::Prefs, "Settings", "DeskGlaze", false),
             mk(Entry::Win(2), "old2", "app2", false),
         ];
-        let merged_title = merge_live_cards(&old, &fresh_title_only);
+        let mut merged_title = fresh_title_only;
+        preserve_order(&old, &mut merged_title, |it| it.entry);
         assert_eq!(diff_card_titles(&old, &merged_title), Some(vec![1]));
     }
 

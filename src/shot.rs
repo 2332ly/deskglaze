@@ -2321,7 +2321,7 @@ pub fn run() {
                     "flip" => { show(SW_SHOWMINNOACTIVE); pump(260); show(SW_SHOWNOACTIVATE); }
                     "min" => { let _ = crate::fx::send(crate::fx::Cmd::Min(id, s)); }
                     "restore" => { let _ = crate::fx::send(crate::fx::Cmd::Restore(id, s)); }
-                    _ => { let _ = crate::fx::send(crate::fx::Cmd::Warm(id)); pump(150); let _ = crate::fx::send(crate::fx::Cmd::Press(id, s)); pump(15); unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
+                    _ => { let _ = crate::fx::send(crate::fx::Cmd::Warm(id, None)); pump(150); let _ = crate::fx::send(crate::fx::Cmd::Press(id, s)); pump(15); unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
                 }
                 pump(1500);
                 at.store(false, std::sync::atomic::Ordering::Relaxed);

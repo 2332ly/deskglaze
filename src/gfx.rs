@@ -1249,6 +1249,9 @@ impl Departures {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DrawMode { Reveal, Hidden, Parts }
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -1726,18 +1729,41 @@ impl Surface {
     /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
     pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
     /// 与 draw_in 相同，但返回是否成功完成绘制与屏幕提交
-    pub fn try_draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, part, true, f, |_, _, _| {}) }
+    pub fn try_draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, part, DrawMode::Reveal, f, |_, _, _| {}) }
     /// 绘制离屏内容并更新位图，但不主动显示窗口（供亮屏前二次确认使用）；返回是否全部成功提交
-    pub fn draw_hidden(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, None, false, f, |_, _, _| {}) }
+    pub fn draw_hidden(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) -> bool { self.draw_then_ex(g, alpha, None, DrawMode::Hidden, f, |_, _, _| {}) }
     /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
-        let _ = self.draw_then_ex(g, alpha, part, true, f, then);
+        let _ = self.draw_then_ex(g, alpha, part, DrawMode::Reveal, f, then);
     }
     /// 返回给定脏矩形经过像素网格对齐后的实际清除范围（逻辑坐标）
     pub fn aligned_part(&self, part: R) -> Option<R> {
         align_dirty_rect(part, self.w, self.h, self.scale)
     }
-    fn draw_then_ex<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, reveal: bool, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) -> bool {
+    /// 一次选择可能同时更新两张卡片和标题。交换链只补一次上一帧、提交一次，
+    /// 其余后端保留原有小区域读回，避免为相隔很远的区域读回整个面板。
+    pub fn draw_parts(&self, g: &Gfx, parts: &[R], mut draw: impl FnMut(&Gfx, usize, R)) -> bool {
+        if !self.direct() {
+            return parts.iter().enumerate().all(|(i, &r)| {
+                let Some(clip) = self.aligned_part(r) else { return false };
+                self.try_draw_in(g, 255, Some(r), |g| draw(g, i, clip))
+            });
+        }
+        let full = R::new(0., 0., self.w as f32 / self.scale, self.h as f32 / self.scale);
+        self.draw_then_ex(g, 255, Some(full), DrawMode::Parts, |g| {
+            for (i, &r) in parts.iter().enumerate() {
+                let Some(clip) = self.aligned_part(r) else { continue };
+                g.clip(Some(clip));
+                unsafe { g.rt.Clear(Some(&rgba(0, 0.))); }
+                draw(g, i, clip);
+                g.clip(None);
+            }
+        }, |_, _, _| {})
+    }
+
+    fn draw_then_ex<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, mode: DrawMode, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) -> bool {
+        let reveal = mode != DrawMode::Hidden;
+        let clear = mode != DrawMode::Parts;
         if self.w <= 0 || self.h <= 0 { return false; }
         unsafe {
             // 对齐到整像素，边上才不会留下半透明的缝
@@ -1746,6 +1772,7 @@ impl Surface {
             // 直接上屏的窗口手里没有上一帧（刚建好、换了大小或显卡）：整个画
             let part = part.filter(|_| self.swap.borrow().as_ref().is_none_or(|s| g.gpu.as_ref().is_some_and(|u| s.ready(&u.dev, self.w, self.h))));
             // 局部重画对齐到像素边界，直接上屏时原地裁剪，其他窗口只读回这一块。
+            if !clear && part.is_none() { return false; }
             let (px, part) = match part {
                 Some(r) => {
                     let Some((px, aligned)) = align_part_rect(r, self.w, self.h, s) else { return false };
@@ -1781,7 +1808,7 @@ impl Surface {
             // 显卡上的画布比窗口大，整窗重画时也要圈住
             let ring = part.or(g.gpu.is_some().then(|| R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s)));
             if ring.is_some() { g.clip(ring); }
-            g.rt.Clear(Some(&rgba(0, 0.0)));
+            if clear { g.rt.Clear(Some(&rgba(0, 0.0))); }
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(7, lap) };
             g.flat.set(self.lifted());
             let t = f(g);
@@ -2223,7 +2250,7 @@ mod tests {
                 assert!(s.draw_hidden(&g, 255, |g| g.fill(full, 0.0, rgba(0xff0000, 1.0))));
                 if i == 1 { sample("present"); }
                 let patch = R::new(40.0, 80.0, 20.0, 40.0);
-                assert!(s.draw_then_ex(&g, 255, Some(patch), false, |g| g.fill(full, 0.0, rgba(0x00ff00, 1.0)), |_, _, _| {}));
+                assert!(s.draw_then_ex(&g, 255, Some(patch), DrawMode::Hidden, |g| g.fill(full, 0.0, rgba(0x00ff00, 1.0)), |_, _, _| {}));
                 if i == 10 {
                     let mut pixels = vec![0; (w*h*4) as usize];
                     s.swap.borrow().as_ref().unwrap().read(&mut pixels);
@@ -2233,7 +2260,7 @@ mod tests {
                     assert_eq!(at(74,150), [0,0,255,255]);
                     // 改大小后的第一帧即使只请求了局部重画，也必须把新纹理填满。
                     s.place(0, 0, 800, 550);
-                    assert!(s.draw_then_ex(&g, 255, Some(patch), false, |g| g.fill(full, 0.0, rgba(0x0000ff, 1.0)), |_, _, _| {}));
+                    assert!(s.draw_then_ex(&g, 255, Some(patch), DrawMode::Hidden, |g| g.fill(full, 0.0, rgba(0x0000ff, 1.0)), |_, _, _| {}));
                     let mut resized = vec![0; 800*550*4];
                     s.swap.borrow().as_ref().unwrap().read(&mut resized);
                     assert_eq!(resized[resized.len()-4..], [255,0,0,255]);

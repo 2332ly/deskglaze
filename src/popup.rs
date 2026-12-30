@@ -538,7 +538,7 @@ impl Popup {
         self.surf.screen_rect((M * self.surf.scale) as i32, if self.visible_h > 0 { self.visible_h } else { self.surf.h })
     }
     fn sync_core(&self, register: Option<bool>) {
-        if !self.surf.direct() || !matches!(self.kind, Kind::Control | Kind::Notes | Kind::Apps) { return; }
+        if !self.surf.direct() || !matches!(self.kind, Kind::Control | Kind::Notes | Kind::Apps | Kind::Switcher) { return; }
         let hwnd = self.surf.hwnd.0 as isize;
         let mut cores = CORES.lock().unwrap();
         if register == Some(false) { cores.retain(|c| c.0 != hwnd); }
@@ -1002,18 +1002,20 @@ impl App {
     }
 
     pub(crate) fn switcher_surface(&self) -> windows::core::Result<Surface> {
-        Surface::new(&self.g, SURF_CLASS, true, self.scale)
+        Surface::swift(&self.g, SURF_CLASS, true, self.scale)
     }
 
     pub(crate) fn stash_switcher(&mut self, mut p: Popup) {
-        p.thumbs.clear();
+        crate::preview::Live::cards(&mut p.thumbs, p.surf.hwnd, &[], self.scale, 0);
         p.hits.clear();
         if self.cfg.alt_tab && !cfg!(feature = "shot") && p.surf.is_alive() {
             p.surf.show(false);
             p.min = true;
+            p.sync_core(Some(false));
+            // 短时间复用同一窗口。高 DPI 或超大网格的双缓冲更早归还。
+            let ms = if p.surf.w as i64 * p.surf.h as i64 > 2_000_000 { 3_000 } else { 10_000 };
             self.switcher_cache = Some(p);
-            // 一分钟没再用就放掉，下次用时重新建
-            self.timer(T_SWITCH_OLD, 60_000);
+            self.timer(T_SWITCH_OLD, ms);
         }
     }
 
@@ -1640,20 +1642,12 @@ impl App {
             let plate = R::new(M, M, w, h);
             let look = self.pop_look(&p.kind);
             hits.clear();
-            let mut all_ok = true;
-            for (idx, dr) in parts.iter().enumerate() {
-                let clip = p.surf.aligned_part(*dr).unwrap_or(*dr);
+            let all_ok = p.surf.draw_parts(&self.g, &parts, |g, idx, clip| {
                 self.switcher.paint_clip.set(Some(clip));
                 self.switcher.want_hits.set(idx == 0);
-                let ok = p.surf.try_draw_in(&self.g, 255, Some(*dr), |g| {
-                    g.plate(plate, rad, look);
-                    self.content(g, p, &mut hits, &mut thumbs);
-                });
-                if !ok {
-                    all_ok = false;
-                    break;
-                }
-            }
+                g.plate(plate, rad, look);
+                self.content(g, p, &mut hits, &mut thumbs);
+            });
             self.switcher.paint_clip.set(None);
             self.switcher.want_hits.set(true);
             if all_ok {
@@ -1696,6 +1690,11 @@ impl App {
                 self.content(g, p, &mut hits, &mut thumbs);
             });
             if !ok {
+                if p.surf.direct() {
+                    p.sync_core(Some(false));
+                    p.surf.layered();
+                    return self.render(p);
+                }
                 self.switcher.open_outcome.set(crate::switcher::OpenOutcome::Failed);
                 self.g.look.set(255);
                 return;
@@ -1722,6 +1721,11 @@ impl App {
                 self.content(g, p, &mut hits, &mut thumbs);
             });
             if !ok {
+                if p.surf.direct() {
+                    p.sync_core(Some(false));
+                    p.surf.layered();
+                    return self.render(p);
+                }
                 self.switcher.draw_failed.set(true);
                 self.g.look.set(255);
                 return;
@@ -1764,19 +1768,8 @@ impl App {
         self.g.look.set(255);
         p.hits = hits;
         if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
-        let mut prev = std::mem::take(&mut p.thumbs);
         let opacity = (p.surf.fx.get().0 * 255.0) as u8;
-        for (src, r, iconic) in thumbs {
-            let slot = crate::preview::Slot::Card { r, scale: s, iconic };
-            let t = if let Some(pos) = prev.iter().position(|t| t.matches(p.surf.hwnd, src)) {
-                let mut t = prev.swap_remove(pos);
-                t.layout(slot, opacity);
-                t
-            } else {
-                crate::preview::Live::new(p.surf.hwnd, src, slot, opacity)
-            };
-            p.thumbs.push(t);
-        }
+        crate::preview::Live::cards(&mut p.thumbs, p.surf.hwnd, &thumbs, s, opacity);
     }
 
     // ---------- 内容 ----------
