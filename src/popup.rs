@@ -14,6 +14,7 @@ use crate::*;
 use std::time::{Duration, Instant};
 
 pub const M: f32 = 12.0;
+pub const RADIO_WIDTH: f32 = 330.0;
 thread_local! { static SPACE_ATE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) }; }
 pub(crate) fn clear_space_ate() { SPACE_ATE.with(|b| b.set(None)); }
 
@@ -64,7 +65,7 @@ pub enum Act {
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Divider(String), Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, SoundFold, Mixer, AppVol(String), AppMute(String, bool), Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String, u32), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, SoundFold, Mixer, AppVol(String), AppMute(String, bool), Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Bluetooth(crate::bluetooth::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String, u32), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
@@ -91,12 +92,12 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** Alt+Tab 窗口切换器 */ Switcher }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, Bluetooth(crate::bluetooth::Panel), /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan), /** Alt+Tab 窗口切换器 */ Switcher }
 impl Kind {
     /// 不用打字的面板不抢焦点，见 quiet.rs
     pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::Switcher => 13, Kind::Bluetooth(_) => 14 }
     }
 }
 
@@ -485,6 +486,16 @@ fn text_focus(a: &Act) -> bool {
 }
 
 impl Popup {
+    pub fn radio_link(&self, g: &Gfx, y: &mut f32, hits: &mut Vec<(R, Act)>, t: &str, u: &str) {
+        let (x0, cw) = (M + 12.0, RADIO_WIDTH - 24.0);
+        let r = R::new(x0, *y, cw, 32.0);
+        self.hover(g, r, g.soft(9.0), r.has(self.mouse.0, self.mouse.1));
+        g.text(t, R::new(r.x + 8.0, r.y, r.w - 30.0, r.h), 12.5, false, Al::L, g.fg());
+        g.glyph(0xE76C, R::new(r.x + r.w - 22.0, r.y, 14.0, r.h), 9.0, g.fg2());
+        hits.push((r, Act::Launch(u.into(), String::new())));
+        *y += 32.0;
+    }
+
     fn clear_query(&mut self) {
         self.query.clear();
         self.sel_all = false;
@@ -668,7 +679,7 @@ pub fn ime_unavailable_menu() -> Vec<Mi> {
 pub fn ime_menu() -> Vec<Mi> {
     vec![mi(t!("ime.languages"), l("ms-settings:regionlanguage")), mi(t!("ime.keyboard"), l("ms-settings:typing"))]
 }
-fn wifi_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
+pub fn radio_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
     let mut s = name.to_owned();
     if fits(&s) { return s; }
     while s.pop().is_some() {
@@ -702,6 +713,34 @@ fn winx_menu(can_hibernate: bool) -> Vec<Mi> {
 fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.into() } }
 
 impl App {
+    /// 控制中心的无线局域网、蓝牙共用标题栏和开关动画。
+    pub fn radio_header(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, title: &str, spinning: bool, back: Act, power: (Option<bool>, Act)) {
+        let (x0, cw) = (M + 12.0, RADIO_WIDTH - 24.0);
+        let (fg, fg2) = (g.fg(), g.fg2());
+        let over = |r: R| r.has(p.mouse.0, p.mouse.1);
+        // 标题：返回、名称、总开关
+        let b = R::new(x0 - 4.0, M + 10.0, 28.0, 28.0);
+        p.hover(g, b, 14.0, over(b));
+        g.glyph(0xE76B, b, 11.0, fg);
+        hits.push((b, back));
+        g.text(title, R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
+        let (live, t) = (self.fx_ok(), self.born.elapsed().as_secs_f32());
+        if spinning && live {
+            self.loading.set(true);
+            let (cx, cy) = (x0 + 30.0 + g.width(title, 14.0, true) + 16.0, b.y + 14.0);
+            let v: Vec<_> = (0..=24).map(|i| { let a = (t / 0.9).fract() * std::f32::consts::TAU + i as f32 / 24.0 * 4.4; (cx + 5.5 * a.sin(), cy - 5.5 * a.cos()) }).collect();
+            g.poly(&v, fg2, 1.6);
+        }
+        if let Some(on) = power.0 {
+            let s = R::new(x0 + cw - 42.0, b.y + 3.5, 40.0, 21.0);
+            let k = if g.dry.get() { 1.0 } else { p.go.at("#on", on as u8 as f32).clamp(0.0, 1.0) };
+            if k < 1.0 { g.fill(s, 10.5, g.track()); }
+            if k > 0.0 { let a = g.accent; g.fill(s, 10.5, C { a: a.a * k, ..a }); }
+            g.knob(R::new(s.x + 2.0 + 13.0 * k, s.y + 2.0, 23.0, 17.0));
+            hits.push((s.inset(-4.0), power.1));
+        }
+    }
+
     pub fn system_menu(&self) -> Vec<Mi> {
         with_hibernate(vec![
             mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
@@ -1551,7 +1590,7 @@ impl App {
             p.scroll = p.scroll.clamp(0.0, max);
         }
         // 只改变可见轮廓。布局、键盘导航和输入框立即使用新内容。
-        let flexible = matches!(p.kind, Kind::Control | Kind::Wifi | Kind::Panel(_))
+        let flexible = matches!(p.kind, Kind::Control | Kind::Wifi | Kind::Bluetooth(_) | Kind::Panel(_))
             || matches!(p.kind, Kind::Apps) && self.view() == 6;
         let h = if flexible && !p.surf.heavy() && p.drag.is_none() {
             p.go.panel_height(target)
@@ -1836,6 +1875,7 @@ impl App {
             Kind::Clock => self.clock(g, p, hits),
             Kind::Monitor => self.monitor(g, p, hits),
             Kind::Wifi => self.wifi(g, p, hits),
+            Kind::Bluetooth(panel) => self.bluetooth(g, p, hits, panel),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Fan(f) => self.fan(g, p, f, hits),
             Kind::Notes => self.notes(g, p, hits),
@@ -2100,7 +2140,7 @@ impl App {
                         "wifi" => {
                             let on = inf.wifi == Some(true);
                             let label = inf.ssid.as_deref().unwrap_or_else(|| if on { net } else { st(inf.wifi) });
-                            let text = wifi_label(label, |v| g.width(v, 11.0, false) <= label_w);
+                            let text = radio_label(label, |v| g.width(v, 11.0, false) <= label_w);
                             (text, if inf.wifi.is_some() { ic } else { wifi_glyph(self.st.net) }, on, Act::Wifi)
                         }
                         "bt" => (st(inf.bt).into(), ic, inf.bt == Some(true), Act::Bt),
@@ -2111,7 +2151,7 @@ impl App {
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     } };
                     // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者
-                    let more = match id { _ if own.is_some() => own.as_ref().filter(|o| o.0.panel == "custom" && matches!(o.2, Act::PlugCtl(_))).map(|o| Act::Launch(format!(":plugin:{}", o.0.id), String::new())), "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(l("ms-settings:bluetooth")), _ => None };
+                    let more = match id { _ if own.is_some() => own.as_ref().filter(|o| o.0.panel == "custom" && matches!(o.2, Act::PlugCtl(_))).map(|o| Act::Launch(format!(":plugin:{}", o.0.id), String::new())), "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(Act::Bluetooth(crate::bluetooth::Do::Open)), _ => None };
                     let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
                     let at = more.is_some() && dot.has(mx, my);
                     g.fill(r, g.soft(14.0), g.card());
@@ -3347,6 +3387,7 @@ impl App {
                 return;
             }
             Act::Wlan(d) => { let d = d.clone(); return self.wifi_do(&d); }
+            Act::Bluetooth(d) => return self.bluetooth_do(d.clone()),
             Act::Dark => { sys::set_dark(!sys::dark()); return; }
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }
@@ -4500,10 +4541,10 @@ mod tests {
         assert_eq!(v.iter().filter(|m| matches!(m.act, super::Act::Confirm(..))).count(), 3);
     }
     #[test]
-    fn wifi_label_fits() {
+    fn radio_label_fits() {
         let fits = |s: &str| s.chars().count() <= 4;
-        assert_eq!(super::wifi_label("Home", fits), "Home");
-        assert_eq!(super::wifi_label("中文📶-5G", fits), "中文📶…");
+        assert_eq!(super::radio_label("Home", fits), "Home");
+        assert_eq!(super::radio_label("中文📶-5G", fits), "中文📶…");
     }
 
     use super::*;

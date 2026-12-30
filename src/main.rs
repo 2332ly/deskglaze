@@ -88,6 +88,7 @@ mod view;
 mod wall;
 mod weather;
 mod wifi;
+mod bluetooth;
 mod winkey;
 mod quiet;
 mod slots;
@@ -168,6 +169,7 @@ pub const NOTE_CHAT_PREVIEW: usize = 68;
 pub const NOTE_USAGE: usize = 69;
 pub const NOTE_MIXER: usize = 70;
 pub const NOTE_FILE_SEARCH: usize = 71;
+pub const NOTE_BLUETOOTH: usize = 72;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;

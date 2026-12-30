@@ -3224,6 +3224,9 @@ impl App {
             NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
+            NOTE_BLUETOOTH => self.on_pop(|a| {
+                if matches!(&a.pop, Some(Popup { kind: Kind::Bluetooth(_), .. })) { a.draw_pop(); }
+            }),
             NOTE_SLOT => { self.draw_bars(); self.draw_prefs(); }
             NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),

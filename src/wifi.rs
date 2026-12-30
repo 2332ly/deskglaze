@@ -364,44 +364,19 @@ impl app::App {
 
     pub fn wifi(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let st = STATE.lock().unwrap().clone();
-        let w = 330.0;
+        let w = RADIO_WIDTH;
         let (x0, cw) = (M + 12.0, w - 24.0);
         let (fg, fg2, white, red) = (g.fg(), g.fg2(), rgba(0xFFFFFF, 1.0), rgba(RED, 1.0));
         let over = |r: R| r.has(p.mouse.0, p.mouse.1);
-        // 标题：返回、名称、总开关
-        let b = R::new(x0 - 4.0, M + 10.0, 28.0, 28.0);
-        p.hover(g, b, 14.0, over(b));
-        g.glyph(0xE76B, b, 11.0, fg);
-        hits.push((b, Act::Wlan(Do::Back)));
-        g.text(t!("wifi.title"), R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
-        // 还在查找：标题旁边转圈；第一次查找时，网络的位置先放几行占位
+        self.radio_header(g, p, hits, t!("wifi.title"), st.scan && st.why.is_none() && st.on != Some(false),
+            Act::Wlan(Do::Back), (st.on, Act::Wlan(Do::Power)));
+        // 第一次查找时，网络的位置先放几行占位
         let wait = st.first && st.why.is_none() && st.on != Some(false) && st.nets.iter().all(|n| n.on);
         let (live, t) = (self.fx_ok(), self.born.elapsed().as_secs_f32());
-        if st.scan && st.why.is_none() && st.on != Some(false) && live {
-            self.loading.set(true);
-            let (cx, cy) = (x0 + 30.0 + g.width(t!("wifi.title"), 14.0, true) + 16.0, b.y + 14.0);
-            let v: Vec<_> = (0..=24).map(|i| { let a = (t / 0.9).fract() * std::f32::consts::TAU + i as f32 / 24.0 * 4.4; (cx + 5.5 * a.sin(), cy - 5.5 * a.cos()) }).collect();
-            g.poly(&v, fg2, 1.6);
-        }
-        if let Some(on) = st.on {
-            let s = R::new(x0 + cw - 42.0, b.y + 3.5, 40.0, 21.0);
-            let k = if g.dry.get() { 1.0 } else { p.go.at("#on", on as u8 as f32).clamp(0.0, 1.0) };
-            if k < 1.0 { g.fill(s, 10.5, g.track()); }
-            if k > 0.0 { let a = g.accent; g.fill(s, 10.5, C { a: a.a * k, ..a }); }
-            g.knob(R::new(s.x + 2.0 + 13.0 * k, s.y + 2.0, 23.0, 17.0));
-            hits.push((s.inset(-4.0), Act::Wlan(Do::Power)));
-        }
         let mut y = M + 46.0;
         let mut max = 0.0;
         let note = |y: &mut f32, v: &[&str]| { for t in v { g.text(t, R::new(x0 + 6.0, *y, cw - 12.0, 20.0), 12.0, false, Al::L, fg2); *y += 20.0; } *y += 8.0; };
-        let link = |y: &mut f32, hits: &mut Vec<(R, Act)>, t: &str, u: &str| {
-            let r = R::new(x0, *y, cw, 32.0);
-            p.hover(g, r, g.soft(9.0), over(r));
-            g.text(t, R::new(r.x + 8.0, r.y, r.w - 30.0, r.h), 12.5, false, Al::L, fg);
-            g.glyph(0xE76C, R::new(r.x + r.w - 22.0, r.y, 14.0, r.h), 9.0, fg2);
-            hits.push((r, Act::Launch(u.into(), String::new())));
-            *y += 32.0;
-        };
+        let link = |y: &mut f32, hits: &mut Vec<(R, Act)>, t: &str, u: &str| p.radio_link(g, y, hits, t, u);
         match st.why {
             Some(Why::None) => note(&mut y, &[t!("wifi.none")]),
             Some(Why::Fail) => note(&mut y, &[t!("wifi.service")]),
