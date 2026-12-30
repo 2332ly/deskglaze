@@ -741,7 +741,7 @@ impl Plugin {
     fn note(&mut self, title: String, body: String, icon: u32) -> Option<crate::notify::Note> {
         if title.is_empty() || !may_say(&mut self.said, Instant::now()) { return None; }
         self.say_icon = if icon != 0 { icon } else { self.icon };
-        Some(crate::notify::Note { id: crate::notify::PLUG, app: t!("plugin.from", self.name), aumid: self.id.clone(), title: title.chars().take(80).collect(), body, time: 0 })
+        Some(crate::notify::Note { pid: 0, id: crate::notify::PLUG, app: t!("plugin.from", self.name), aumid: self.id.clone(), title: title.chars().take(80).collect(), body, time: 0 })
     }
     /// 换上 JS 插件给的界面，返回灵动岛要不要弹
     fn put(&mut self, o: crate::live::Out, isle: bool) -> bool {

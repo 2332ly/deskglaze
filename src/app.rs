@@ -8,6 +8,7 @@ use crate::launcher::{Cache, Item, Used};
 use crate::popup::*;
 use crate::taskbar::AppBar;
 use crate::tasks::{self, Tasks, Win};
+use crate::tray::Who;
 use crate::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -559,10 +560,10 @@ pub struct App {
     /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
     pub pending_launch: Option<(String, isize, Instant)>,
     pub pending_wake: Option<crate::dock::TrayWake>,
-    /// 最近刚通过点击通知打开的程序：(exe 小写, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
-    pub note_opened: Vec<(String, Instant)>,
-    /// 待落定的闪烁代记：(exe, 首次触发时刻)
-    pub pending_alerts: Vec<(String, Instant)>,
+    /// 最近刚通过点击通知打开的程序：(谁, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
+    pub note_opened: Vec<(Who, Instant)>,
+    /// 待落定的闪烁代记：(谁, 首次触发时刻)
+    pub pending_alerts: Vec<(Who, Instant)>,
     /// 正在按住或拖动的托盘图标
     pub tray_drag: Option<crate::bar::TrayDrag>,
     pub no_fx: Vec<isize>,
@@ -1681,12 +1682,12 @@ impl App {
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
         for w in &self.wins { if !self.win_order.contains(&w.hwnd) { self.win_order.push(w.hwnd); } }
         if let Some(w) = self.wins.iter().find(|w| w.hwnd == self.fg) {
-            let exe = w.exe.clone();
-            self.pending_alerts.retain(|(e, _)| !e.eq_ignore_ascii_case(&exe));
-            notify::seen(&exe);
+            let who = Who::win(&w.exe, w.hwnd);
+            self.pending_alerts.retain(|(p, _)| !who.same(&p.exe, p.pid));
+            notify::seen(&who);
         }
         // 正在显示的代记横幅若随后被应用自己的贴边弹窗顶替，立即收掉避免双弹窗
-        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && self.has_own_popup(&n.aumid)) {
+        if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.is_local() && self.has_own_popup(&n.sender())) {
             self.toast = None;
             self.untimer(T_TOAST);
             self.next_toast();
@@ -2416,7 +2417,7 @@ impl App {
                                 .or_else(|| tasks::exe_of(taskbar::pid_of(tasks::hw(h)))).unwrap_or_default();
                             if compat::wechat(&exe) || !exe.is_empty() && tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) {
                                 notify::poll();
-                                self.alert(&exe);
+                                self.alert(Who::win(&exe, h));
                             }
                         }
                     }
@@ -2997,7 +2998,7 @@ impl App {
                 self.dirty_docks();
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
-            NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
+            NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
                 self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
@@ -3346,7 +3347,7 @@ mod tests {
 
     #[test]
     fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
-        let toast = Kind::Toast(crate::notify::Note { id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
+        let toast = Kind::Toast(crate::notify::Note { pid: 0, id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });
         assert!(!can_raise_panel(&toast, true));
         assert!(can_raise_panel(&toast, false));
         assert!(can_raise_panel(&Kind::Menu(vec![]), false));

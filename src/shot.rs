@@ -292,11 +292,11 @@ pub fn run() {
             }
             // 图标闪烁记入通知中心：alert:程序路径
             "alert" => {
-                with(|a| { a.fg = 0; a.alert(v); });
+                with(|a| { a.fg = 0; a.alert(tray::Who { exe: v.into(), pid: 0 }); });
                 pump(600);
                 say(format!("代记 {:?} 红点={}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).map(|n| (n.app.clone(), n.title.clone())).collect::<Vec<_>>(), notify::waiting(v)));
             }
-            "seen" => { notify::seen(v); pump(600); say(format!("看过之后还剩 {}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).count())); }
+            "seen" => { notify::seen(&tray::Who { exe: v.into(), pid: 0 }); pump(600); say(format!("看过之后还剩 {}", notify::LIST.lock().unwrap().iter().filter(|n| n.aumid == v).count())); }
             // 托盘：几个图标，逐个指定常驻 / 收起；trayset:2/weixin.exe 是同一程序开了几份
             "trayset" => {
                 let (v, one) = v.split_once('/').unwrap_or((v, ""));
@@ -329,6 +329,17 @@ pub fn run() {
                 for h in v.split(',').filter_map(|h| isize::from_str_radix(h, 16).ok()) { tray::enlist(h, "微信"); }
                 tray::save_seats();
                 with(|a| { a.draw_bar(); let ic = tray::snap(|_| true); say(format!("登记后 {:?} 直接显示/收起 {:?}", ic.iter().map(|i| (tray::label(i, &ic), i.own(), i.seat.pid)).collect::<Vec<_>>(), a.cfg.tray_split(&ic))); });
+            }
+            // 同一个程序开着几份（先用 trayreg 登记）。trayring:句柄/窗口：主人正用着后一个窗口时，前一个的图标闪几下，像来了消息；
+            // 前一个写 0 就只是切过去。接着用 toastclick 点横幅，看打开的是不是它
+            "trayring" => {
+                let at = |s: &str| isize::from_str_radix(s, 16).unwrap_or(0);
+                let (h, fg) = v.split_once('/').map_or((at(v), 0), |(a, b)| (at(a), at(b)));
+                with(|a| { a.fg = fg; a.refresh(); });
+                if h != 0 { tray::ring(h, "微信"); emit(Ev::Note(NOTE_TRAY)); }
+                pump(600);
+                let left: Vec<_> = notify::LIST.lock().unwrap().iter().filter(|n| n.is_local()).map(|n| (n.app.clone(), n.pid)).collect();
+                with(|a| say(format!("来消息 [{v}] 之后 提醒 {left:?} 横幅 {:?}", if let Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) = &a.toast { n.is_local().then(|| n.app.clone()) } else { None })));
             }
             "traykeep" => with(|a| {
                 let (k, on) = v.split_once('/').unwrap_or((v, "1"));
@@ -608,10 +619,11 @@ pub fn run() {
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们
-            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
-            // 真实点击横幅：0 正文 1 关闭
+            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { pid: 0, id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
+            // 真实点击横幅：0 正文 1 关闭。主人真正的通知不点：会打开他的应用
             "toastclick" => {
                 let mut p = None;
+                with(|a| if matches!(&a.toast, Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) if n.is_system()) { a.toast = None; });
                 with(|a| if let Some(w) = &mut a.toast { w.mouse = (popup::M + 50.0, popup::M + 30.0); });
                 with(|a| { a.draw_toast(); if let Some(w) = &a.toast { let (x, y) = if v == "1" { (322.0, 16.0) } else { (100.0, 40.0) }; p = Some((w.surf.hwnd.0 as isize, ((popup::M + x) * a.scale) as i32, ((popup::M + y) * a.scale) as i32)); } });
                 let Some((h, x, y)) = p else { say("没有横幅".into()); continue };
@@ -962,7 +974,7 @@ pub fn run() {
             // 双屏（先设 DESKGLAZE_SCREENS=1）：横幅重画后还在主位；在主位最大化、普通位置在副屏的窗口，最小化后归属不变。只用自己建的窗口
             "stray" => with(|a| {
                 let Some(o) = a.rest.first().map(|v| v.screen) else { return say("只有一块屏".into()) };
-                notify::FRESH.lock().unwrap().push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
+                notify::FRESH.lock().unwrap().push(notify::Note { pid: 0, id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
                 a.next_toast();
                 let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
                 let was = at(a);
@@ -1554,7 +1566,7 @@ pub fn run() {
                 notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
                 pump(300);
                 let t = notify::now_filetime();
-                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { pid: 0, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
                 if matches!(v,"app"|"banner") {
                     let exe=std::env::var("DG_SHOT_NOTE_EXE").unwrap_or_else(|_|std::env::current_exe().unwrap().to_string_lossy().into_owned());
                     let note=n(0xF0000001,"微信",&exe,"本地测试","这是一条模拟通知",0);
@@ -2208,14 +2220,17 @@ pub fn run() {
             // 用编造的通知检查界面，不碰真实通知
             "notes" => {
                 let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 11_644_473_600) * 10_000_000;
-                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { pid: 0, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
                 with(|a| a.open_notes());
                 pump(400);
+                notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
                 *notify::LIST.lock().unwrap() = vec![
                     n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0), n(2, "示例聊天", "Chrome", "小红", "好的", 3), n(3, "示例聊天", "Chrome", "项目群", "[图片]", 9),
                     n(4, "示例邮件", "Microsoft.Office.WINWORD.EXE.15", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！", 42),
                     n(5, "旧程序", "", "下载完成", "", 130),
                 ];
+                // 两个微信各有一条提醒
+                if v == "twins" { notify::LIST.lock().unwrap().splice(..3, [1, 2].map(|i| n(0xF000_0000 + i, &tray::numbered("微信", i as u8), "C:\\x\\Weixin.exe", t!("notify.message"), t!("notify.message.open"), i as i64))); }
                 // 通知自带的头像：DG_AVATAR 指向一张图片时，第一条裁圆、第四条保持方形
                 if let Ok(f) = std::env::var("DG_AVATAR") { notify::fake_logo(1, &f, true); notify::fake_logo(4, &f, false); }
                 with(|a| { a.wraps.borrow_mut().clear(); if v == "open" { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });

@@ -1602,7 +1602,9 @@ impl App {
         if n.aumid.is_empty() && mapped.is_none() { return None; }
         let t = crate::notify::target(&n.aumid);
         let source = mapped.as_deref().unwrap_or(&t);
-        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), crate::iconset::prog(&t), crate::iconset::prog(source), exe] };
+        // 代记的名字后面可能带着编号，图标包里没有，去掉再找一遍；也有程序本来就叫这样的名字，所以原样的在前
+        let app = if n.is_local() { crate::tray::bare(&n.app) } else { &n.app };
+        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), app.to_string(), crate::iconset::prog(&t), crate::iconset::prog(source), exe] };
         self.art(&[&t,source],names).and_then(|f| self.icons.custom(f))
             .or_else(|| self.icons.get(source,source,0,64))
             .or_else(|| if source!=t && !n.aumid.is_empty() { self.icons.get(&t,&t,0,64) } else {None})
@@ -2478,7 +2480,7 @@ mod groups {
     use super::*;
     #[test]
     fn message_bounce_hits_app_or_group_but_not_foreground_or_sibling_pwa() {
-        let n = notify::Note { id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };
+        let n = notify::Note { pid: 0, id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };
         let wx = Item { wins: vec![21], exe: r"C:\Apps\Weixin.exe".into(), ..app("wx", "1") };
         let group = Item::pack(vec![wx, app("other", "1")]);
         assert!(message_target(&group, &n, "", 0));

@@ -1,6 +1,6 @@
 //! 用户逐项启用后，仅读飞书和钉钉已显示的消息横幅。窗口事件回调不等待 UIA，
 //! 后台只取消息标签，不取输入框的值，不隐藏、激活或点击第三方窗口。
-use crate::{config::Opts, taskbar, tasks};
+use crate::{config::Opts, taskbar, tasks, tray::Who};
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -31,7 +31,7 @@ pub fn enabled(cfg: &Opts, exe: &str) -> bool {
     Enabled { feishu: cfg.preview_feishu, ding: cfg.preview_dingtalk }.app(exe).is_some()
 }
 
-pub struct Message { pub exe: String, pub title: String, pub body: String }
+pub struct Message { pub who: Who, pub title: String, pub body: String }
 struct Event { hwnd: isize, pid: u32, at: Instant }
 struct Watch {
     enabled: Arc<Enabled>,
@@ -101,7 +101,7 @@ fn run(current: Weak<Enabled>, ctl: isize, events: Receiver<Event>, messages: Sy
             if !candidate(h, app) { continue; }
             let Some((title, body)) = (unsafe { read(&ui, h, app) }) else { continue };
             if !visible(h, event.pid) || event.at.elapsed() > Duration::from_secs(2) { break; }
-            if messages.try_send(Message { exe, title, body }).is_ok() {
+            if messages.try_send(Message { who: Who { exe, pid: event.pid }, title, body }).is_ok() {
                 unsafe { let _ = PostMessageW(Some(tasks::hw(ctl)), crate::WM_NOTE, WPARAM(crate::NOTE_CHAT_PREVIEW), LPARAM(0)); }
             }
             break;

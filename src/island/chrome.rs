@@ -289,13 +289,14 @@ impl App {
     }
     pub(super) fn alert_logo(&self) -> Option<Logo> {
         let i = self.island.as_ref()?;
-        let Flash::Msg(_, _, _, _, Some(Act::NoteOpen(id, app))) =
+        let Flash::Msg(_, _, _, _, Some(Act::NoteOpen(id, app, pid))) =
             &i.flash.as_ref().or(i.tip.as_ref())?.0
         else {
             return None;
         };
         Some(self.island_logo(&notify::Note {
             id: *id,
+            pid: *pid,
             aumid: app.clone(),
             app: notify::shown_app(*id),
             title: String::new(),

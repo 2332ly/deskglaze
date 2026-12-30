@@ -260,10 +260,14 @@ pub fn is_floating_popup_window(r: RECT, mon: RECT, scale: f32, ex: u32, non_tas
     near_corner || top_center
 }
 
+fn popup_owner_matches(who: &crate::tray::Who, exe: &str, pid: u32) -> bool {
+    who.exe.eq_ignore_ascii_case(exe) && who.instance_pid().is_none_or(|owner| owner == pid)
+}
+
 /// 该桌面程序此刻是否已在屏幕上显示着自己的浮动消息弹窗（用于避免闪烁代记与原生自绘弹窗同时出现）
-pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
-    if cfg!(feature = "shot") || exe.is_empty() { return false; }
-    struct Probe<'a> { exe: &'a str, exclude: &'a [isize], me: u32, found: bool }
+pub fn has_floating_popup(who: &crate::tray::Who, exclude_wins: &[isize]) -> bool {
+    if cfg!(feature = "shot") || who.exe.is_empty() { return false; }
+    struct Probe<'a> { who: &'a crate::tray::Who, exclude: &'a [isize], me: u32, found: bool }
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
         let p = &mut *(l.0 as *mut Probe<'_>);
         if p.found { return false.into(); }
@@ -276,7 +280,7 @@ pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
         if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top { return true.into(); }
         let pid = crate::taskbar::pid_of(h);
         if pid == 0 || pid == p.me { return true.into(); }
-        if !exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(p.exe)) { return true.into(); }
+        if !exe_of(pid).is_some_and(|e| popup_owner_matches(p.who, &e, pid)) { return true.into(); }
         if cloaked(h) != 0 { return true.into(); }
         let st = GetWindowLongW(h, GWL_STYLE) as u32;
         let non_taskbar = !GetPropW(h, w!("ITaskList_Deleted")).0.is_null()
@@ -294,7 +298,7 @@ pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
         }
         true.into()
     }
-    let mut probe = Probe { exe, exclude: exclude_wins, me: std::process::id(), found: false };
+    let mut probe = Probe { who, exclude: exclude_wins, me: std::process::id(), found: false };
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut _ as isize)); }
     probe.found
 }
@@ -2481,6 +2485,24 @@ mod tests {
             let sz = size.expect("minimized window should still provide a DWM thumbnail");
             assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
+    }
+
+    #[test]
+    fn floating_popup_only_suppresses_its_own_instance() {
+        use crate::tray::{tests::ONE, Icon, Seat, Who, ICONS};
+        let _one = ONE.lock().unwrap();
+        let exe = r"C:\DeskGlazeTest\Popup\Weixin.exe";
+        let sender = Who { exe: exe.into(), pid: 10 };
+        *ICONS.lock().unwrap() = [10, 20].map(|pid| Icon {
+            exe: exe.into(), seat: Seat { pid, ..Default::default() }, ..Default::default()
+        }).into();
+        assert!(popup_owner_matches(&sender, &exe.to_lowercase(), 10));
+        assert!(!popup_owner_matches(&sender, exe, 20));
+        assert!(!popup_owner_matches(&sender, "Other.exe", 10));
+        // 单实例应用可能让另一个子进程来显示弹窗。
+        ICONS.lock().unwrap().pop();
+        assert!(popup_owner_matches(&sender, exe, 20));
+        ICONS.lock().unwrap().clear();
     }
 
     #[test]
