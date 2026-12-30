@@ -430,6 +430,7 @@ pub struct Plugin {
     pub cover: bool,
     pub cover_wheel: bool,
     pub cover_player: bool,
+    pub cover_hide: bool,
     online: bool,
     pub run: String,
     /// 点击时打开的面板：monitor 是内置的资源监视，custom 由插件自己描述
@@ -634,6 +635,7 @@ impl Plugin {
                 "cover" => p.cover = v == "1",
                 "cover_wheel" => p.cover_wheel = v == "1",
                 "cover_player" => p.cover_player = v == "1",
+                "cover_hide" => p.cover_hide = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
@@ -665,7 +667,7 @@ impl Plugin {
         // 读完权限再限制脚本回写，所有语言的声明都要看。默认值和主人在设置里填的值照常展开。
         let run = p.may("run");
         for (_, v) in lines().filter(|(k, _)| match k.split('.').next() {
-            Some("permissions" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "cover_wheel" | "cover_player" | "anim" | "place" | "text") => true,
+            Some("permissions" | "provides" | "contribute" | "instance" | "command" | "isolate" | "background" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "cover_wheel" | "cover_player" | "cover_hide" | "anim" | "place" | "text") => true,
             Some("menu" | "ui") => !run,
             _ => false,
         }) {
@@ -821,6 +823,7 @@ impl Plugin {
     pub fn too_new(&self) -> bool { above(self.api) }
     /// 要叠成两行的上下两段；只有一段时是 None，照常一行
     pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
+    pub fn dock_visible(&self, playing: bool) -> bool { self.on && (!self.cover || !self.cover_hide || playing) }
     pub fn visible(&self) -> bool { self.on && !self.ext.hide_bar && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
     fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }
@@ -2040,8 +2043,15 @@ mod tests {
         assert_eq!(h.isle_line(), ["b", ISLE_MUSIC, "a"]);
     }
     #[test]
+    fn island_slot_choices_keep_none_and_separate_date_and_weekday() {
+        let f = field("right | 第二项 | choice 日期和星期:2; 日期:7; 星期:8; 时钟:1; 天气:3; 处理器:4; 内存:5; 电量:6; 无:0").unwrap();
+        assert_eq!(f.def, "2");
+        let Ctl::Choice(options) = f.ctl else { panic!() };
+        assert_eq!(options.iter().map(|o| o.1.as_str()).collect::<Vec<_>>(), ["2","7","8","1","3","4","5","6","0"]);
+    }
+    #[test]
     fn dock_cover_actions_are_opt_in() {
-        let src = "place=dock\ncover=1\ncover_wheel={@wheel}\ncover_player={@player}\nset=wheel | 切歌 | switch 0\nset=player | 播放器 | switch 1";
+        let src = "place=dock\ncover=1\ncover_wheel={@wheel}\ncover_player={@player}\ncover_hide={@hide}\nset=wheel | 切歌 | switch 0\nset=player | 播放器 | switch 1\nset=hide | 自动隐藏 | switch 0";
         let parse = |s:&str, values:&[_]| Plugin::parse("album", PathBuf::new(), s.into(), values);
         let old = parse("place=dock\ncover=1", &[]);
         assert!(!old.cover_wheel && !old.cover_player);
@@ -2050,6 +2060,13 @@ mod tests {
         let changed = parse(src, &[("album".into(), "wheel".into(), "1".into()), ("album".into(), "player".into(), "0".into())]);
         assert!(changed.cover_wheel && !changed.cover_player);
         assert!(changed.fields.iter().all(|f| !f.writable));
+        let mut hide = parse(src, &[("album".into(), "hide".into(), "1".into())]);
+        assert!(!hide.dock_visible(true));
+        hide.on = true;
+        assert!(hide.dock_visible(true));
+        assert!(!hide.dock_visible(false));
+        hide.cover_hide = false;
+        assert!(hide.dock_visible(false));
     }
     #[test]
     fn manifest() {

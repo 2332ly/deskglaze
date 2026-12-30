@@ -82,13 +82,14 @@ pub fn child(size: i32, tile: bool, list: bool) {
 /// 子进程由工作线程启动，界面线程不等待。(已关闭, 进程)
 type Slot = Arc<Mutex<(bool, Option<OwnedHandle>)>>;
 pub const MANAGER: &str = "#pick-task-manager";
+pub const PLAYER: &str = "#pick-idle-player";
 /// 选择程序或图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
-pub fn pick_file(manager: bool) {
+pub fn pick_file(program_title: Option<&str>) {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::*;
     let wide = |s: String| s.encode_utf16().collect::<Vec<u16>>();
-    let (filter, title) = if manager {
-        ("*.exe\0*.exe".to_owned(), t!("set.manager.choose"))
+    let (filter, title) = if let Some(title) = program_title {
+        ("*.exe\0*.exe".to_owned(), title)
     } else {
         (format!("{}\0*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe", t!("pick.kinds")), t!("pick.title"))
     };

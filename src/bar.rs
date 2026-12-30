@@ -961,7 +961,8 @@ impl App {
         // 单独放的插件在设置里换位置，这里只能点
         let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
-        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
+        // 顶栏的合并任务按钮和 Dock 共用固定顺序。
+        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;

@@ -78,7 +78,7 @@ pub enum Act {
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), DotColor(Option<u32>), PickDotColor, Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
+    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -2689,7 +2689,11 @@ impl App {
                     return self.on_move(h, x, y);
                 }
             }
-            if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) { p.pull = Some(crate::fan::Pull::new(k, p.mouse)); unsafe { SetCapture(p.surf.hwnd); } return; }
+            if let (0, Kind::Fan(_), Some(Act::Kid(k))) = (b, &p.kind, p.hit_act()) {
+                p.pull = Some(crate::fan::Pull::new(k, p.mouse));
+                unsafe { SetCapture(p.surf.hwnd); }
+                return;
+            }
             if b == 0 && matches!(p.kind, Kind::Control) {
                 p.go.cancel_wheel();
                 if let Some(mix) = &p.mixer { mix.list.cancel_wheel(); }
@@ -2825,6 +2829,7 @@ impl App {
         if let Some(q) = p.pull.take() {
             unsafe { let _ = ReleaseCapture(); }
             if q.on { return self.pull_drop(&q.key, x, y); }
+            if !matches!(p.hit_act(), Some(Act::Kid(k)) if k == q.key) { return; }
         }
         if !toast && p.grip.is_some() {
             if b == 0 { self.grip_drop(); }
@@ -3720,16 +3725,18 @@ impl App {
                 let _ = std::fs::create_dir_all(&d);
                 tasks::launch(&d.to_string_lossy(), "");
             }
-            Act::ResetManager => {
-                self.cfg.task_manager.clear();
+            Act::ResetManager | Act::ResetPlayer => {
+                if matches!(a, Act::ResetPlayer) { self.cfg.idle_player.clear(); self.dirty_docks(); }
+                else { self.cfg.task_manager.clear(); }
                 self.save_cfg();
                 return self.draw_prefs();
             }
-            Act::PickManager => {
+            Act::PickManager | Act::PickPlayer => {
+                let (what, key) = if matches!(a, Act::PickPlayer) { ("idle-player", crate::helper::PLAYER) } else { ("task-manager", crate::helper::MANAGER) };
                 let ui = self.ctl.0 as isize;
                 std::thread::spawn(move || {
-                    let Some(path) = crate::helper::ask(&["--pick", "task-manager"]) else { return };
-                    PICKED.lock().unwrap().push((crate::helper::MANAGER.into(), path));
+                    let Some(path) = crate::helper::ask(&["--pick", what]) else { return };
+                    PICKED.lock().unwrap().push((key.into(), path));
                     unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
                 });
                 return;
@@ -4494,6 +4501,7 @@ pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Ve
     let mut v = vec![
         mi(t!("menu.magnify"), Act::Toggle("magnify")).check(cfg.magnify),
         mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide),
+        mi(t!("set.dock.lock"), Act::Toggle("dock_lock")).check(cfg.dock_lock),
         if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
     if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
@@ -4730,6 +4738,7 @@ mod tests {
         let dock = dock_menu_items(&cfg, "m1", false);
         assert_eq!(dock[1].text, "自动隐藏 Dock");
         assert!(matches!(dock[1].act, Act::Toggle("autohide")));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("dock_lock"))));
         assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
 
         // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」

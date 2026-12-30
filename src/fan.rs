@@ -107,7 +107,7 @@ impl App {
         let (m, sx, sy) = (p.surf.to_logical(x, y), p.surf.x + x, p.surf.y + y);
         let Some(mut q) = p.pull.take() else { return };
         if !q.on {
-            if (m.0 - q.from.0).hypot(m.1 - q.from.1) < 8.0 { p.pull = Some(q); return; }
+            if self.cfg.dock_lock || (m.0 - q.from.0).hypot(m.1 - q.from.1) < 8.0 { p.pull = Some(q); return; }
             q.on = true;
             self.fanning = true;
         }

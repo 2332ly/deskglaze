@@ -1802,6 +1802,7 @@ impl App {
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
             } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
             r.head(t!("set.actions"));
+            r.switch(t!("set.dock.lock"), t!("set.dock.lock.sub"), self.cfg.dock_lock, Act::Toggle("dock_lock"));
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
             r.flip(t!("set.wheel"), "wheel");
             self.task_actions(r);
@@ -3183,6 +3184,13 @@ impl App {
         if let Some(m) = (x.place == plugin::Place::Bar && !x.dresses()).then(|| crate::config::own(&x.id)).flatten() {
             let z = self.cfg.zone_of(m);
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
+            r.end();
+        }
+        if x.cover && x.has_dock() && x.cover_player && !x.cover_hide {
+            let mut buttons = vec![(t!("set.player.choose"), r.g.fg(), Act::PickPlayer)];
+            if !self.cfg.idle_player.is_empty() { buttons.push((t!("set.reset"), r.g.fg(), Act::ResetPlayer)); }
+            r.btns(buttons);
+            r.note(if self.cfg.idle_player.is_empty() { t!("set.player.default") } else { &self.cfg.idle_player });
             r.end();
         }
         if x.panel == "custom" {

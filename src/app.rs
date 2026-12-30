@@ -3387,7 +3387,7 @@ impl App {
                 self.draw_prefs();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
-            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
+            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); self.dock_media_changed(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
             NOTE_PLUGIN => {
                 let (changed, frame) = self.plugins.drain(self.ctl);
                 self.plugin_requests();
@@ -3446,9 +3446,10 @@ impl App {
                 for (k, f) in v {
                     if k == crate::settings::DOT_PICKER {
                         if let Ok(color) = f.parse::<u32>() { self.setting(Act::DotColor(Some(color))); }
-                    } else if k == crate::helper::MANAGER {
-                        if crate::config::task_manager_path(&f) {
-                            self.cfg.task_manager = f;
+                    } else if k == crate::helper::MANAGER || k == crate::helper::PLAYER {
+                        if crate::config::local_exe_path(&f) {
+                            if k == crate::helper::PLAYER { self.cfg.idle_player = f; self.dirty_docks(); }
+                            else { self.cfg.task_manager = f; }
                             self.save_cfg();
                             self.draw_prefs();
                         }

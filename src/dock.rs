@@ -838,7 +838,8 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && (self.prefs_mut().is_some() || self.prefs_motion.is_some()) { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let playing = media::playing();
+        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.dock_visible(playing)).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.dock_fill() {
             let mut w: Vec<Item> = self.fill_plugs().into_iter().map(|i| &self.plugins.list[i]).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("{FILL}{}", p.id)) }).collect();
@@ -866,6 +867,21 @@ impl App {
         if self.cfg.dock_on() { v = fold(v); }
         (self.dock.items, self.dock.others) = (v, others);
         self.layout_dock();
+    }
+
+    /// 只在封面需要增减位置时重排，换曲或更新进度只需重绘。
+    pub(crate) fn dock_media_changed(&mut self) {
+        let playing = media::playing();
+        let mut redraw = false;
+        let mut resize = false;
+        for p in self.plugins.at(plugin::Place::Dock).filter(|p| p.cover) {
+            redraw = true;
+            if p.cover_hide && self.dock.items.iter().any(|i| i.key.starts_with("#plug:") && i.target == p.id) != p.dock_visible(playing) {
+                resize = true;
+                break;
+            }
+        }
+        if resize { self.sync_dock(); } else if redraw { self.dirty_docks(); }
     }
 
     /// 这块屏没有顶栏，顶栏里的托盘和插件改放在 Dock 上。只在主位上放一份
@@ -1076,6 +1092,8 @@ impl App {
         let tk = tray::TASKS.lock().unwrap().clone();
         let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
         let icon_px = self.dock_pixels();
+        let idle_app = !self.cfg.idle_player.is_empty() && !media::playing();
+        let idle_icon = |p: &plugin::Plugin| idle_app && p.cover && p.cover_player && !p.cover_hide;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App if i.target == crate::drop::BIN && i.icon.is_empty() => {
                 let t = if self.dock.bin_full { "bin:1" } else { "bin:0" };
@@ -1084,7 +1102,10 @@ impl App {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
             K::Group => None,
             K::Bin => self.builtin(if self.dock.bin_full { "#bin1" } else { "#bin" }).or_else(|| { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }),
-            K::Plug => self.cfg.image(&i.key).and_then(|f| self.icons.custom_px(f, icon_px)),
+            K::Plug => self.cfg.image(&i.key).and_then(|f| self.icons.custom_px(f, icon_px)).or_else(|| {
+                if !idle_app || !self.plugins.list.iter().any(|p| p.id == i.target && idle_icon(p)) { return None; }
+                self.icons.custom_px(&self.cfg.idle_player, icon_px)
+            }),
             K::Apps => self.builtin("#apps"),
             K::Prefs => self.builtin("#prefs"),
             _ => None,
@@ -1195,7 +1216,7 @@ impl App {
                 else if it.k == K::Prefs { prefs_icon(g, r); }
                 else if it.k == K::Tray { tray_icon(g, r); }
                 else if let Some(v) = minis.get(&i) { tile(g, r, v, op); }
-                else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref()), imgs[i].as_ref()); } }
+                else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().filter(|_| !idle_icon(p)).and_then(|c| c.1.as_ref()), imgs[i].as_ref()); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
                 else {
                     // 图标还在加载或缺失：首字占位
@@ -1305,6 +1326,12 @@ impl App {
         if let Some(d) = &mut self.dock.drag {
             d.pos = p;
             if !d.on && ((d.start.0 - p.0).abs() + (d.start.1 - p.1).abs()) > 8.0 {
+                // 锁定后仍保留普通单击。越过拖动阈值就取消这次按下，松手也不误开别的应用。
+                if self.cfg.dock_lock {
+                    self.dock.drag = None;
+                    unsafe { let _ = ReleaseCapture(); }
+                    return;
+                }
                 d.on = true;
                 let key = d.key.clone();
                 self.close_pop();
@@ -1566,6 +1593,8 @@ impl App {
                 if !self.dock.plate.has(p.0, p.1) { self.dock.mouse = None; }
                 return;
             }
+            // 按下到松开之间，封面可能因暂停自动隐藏，不能点到刚移过来的邻居。
+            if b == 0 && self.dock.at(p.0, p.1).is_none_or(|i| self.dock.items[i].key != d.key) { return; }
         } else if b == 0 { return; } // 不是在图标上按下的，或者拖到一半被打断了：松开不算点击
         let Some(i) = self.dock.at(p.0, p.1) else {
             // 空白处右键：Dock 自身的菜单
@@ -1774,8 +1803,13 @@ impl App {
                 self.pop_from = it.key;
             }
             K::Plug => {
-                if self.plugins.list.iter().any(|p| p.id == it.target && p.cover && p.cover_player) && self.show_player() {
-                    return self.close_pop();
+                if let Some(p) = self.plugins.list.iter().find(|p| p.id == it.target && p.cover && p.cover_player) {
+                    let file = &self.cfg.idle_player;
+                    if !p.cover_hide && !file.is_empty() && !media::playing() && std::path::Path::new(file).is_file() {
+                        tasks::launch(file, "");
+                        return self.close_pop();
+                    }
+                    if self.show_player() { return self.close_pop(); }
                 }
                 let (m, at) = (self.item_menu(&it), self.above(i));
                 self.toggle(Kind::Menu(m), at);
@@ -2042,6 +2076,7 @@ impl App {
                     else { tasks::launch_pin(&it.target, &it.with_file(f), &it.cwd); }
                 }
             }
+            _ if self.cfg.dock_lock => {}
             _ => {
                 for f in files.iter().filter(|f| can_pin(f)) {
                     if self.cfg.pins.iter().any(|p| p.target == *f) { continue; }
