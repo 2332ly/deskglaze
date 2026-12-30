@@ -1117,7 +1117,7 @@ fn chrome_repair(coverage: Coverage, desktop: bool, topmost: bool) -> Option<&'s
 }
 
 /// 带着置顶标记
-pub(crate) fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
+fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
 /// 从上往下第一个没置顶的窗口，和它前后各三个的类名，写日志用
 pub(crate) fn band_edge() -> String {
     let (mut v, mut edge, mut h) = (Vec::new(), None, unsafe { GetTopWindow(None) }.ok());
@@ -1417,6 +1417,35 @@ impl Surface {
     /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
     pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
         self.coverage(area, |h, _| !ignore(h)) == Coverage::Covered
+    }
+    /// 灵动岛的置顶标记也可能丢失，按预期层级判断；仍须被普通窗口遮挡，并避让桌面、菜单等。
+    pub(crate) fn overlay_sunk(&self) -> bool {
+        self.top.get() && self.covered_by(self.bounds(), on_top)
+    }
+    /// 恢复时沿用遮挡检查的窗口链。自下往上遇到的第一扇外部置顶窗是岛和音柱的上界。
+    pub(crate) fn raise_island(&self, beat: Option<&Surface>, external: impl Fn(HWND) -> bool) -> bool {
+        if !self.top.get() { return false; }
+        let beat = beat.filter(|q| q.shown.get());
+        let mut ceiling = None;
+        let status = self.coverage(self.bounds(), |h, _| {
+            if ceiling.is_none() && on_top(h) && external(h) { ceiling = Some(h); }
+            false
+        });
+        if status == Coverage::SkipRaise { return false; }
+        let Some(mut above) = ceiling else {
+            self.raise();
+            if let Some(q) = beat { q.raise(); }
+            return true;
+        };
+        // 前驱失效或权限不足时等下一次检查，绝不退回到强制排在所有窗口前面。
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        for h in beat.map(|q| q.hwnd).into_iter().chain([self.hwnd]).chain(self.under()) {
+            if !on_top(above) || unsafe { SetWindowPos(h, Some(above), 0, 0, 0, 0, flags) }.is_err() || !on_top(h) {
+                return false;
+            }
+            above = h;
+        }
+        true
     }
     /// 目标当前范围上方存在临时系统界面或无法确认安全时，应避让本次提顶。
     pub fn blocked_by_transient(&self) -> bool {
@@ -2605,6 +2634,78 @@ mod tests {
         assert!(on_top(bar.hwnd) && bar.chrome_repair_reason().is_none());
         bar.normal();
         assert!(bar.chrome_repair_reason().is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn expanded_island_recovers_after_losing_topmost() {
+        let _lock = crate::fx::z_test_lock();
+        // 屏外模拟最大化窗口：让出顶栏，只盖住岛向下展开的部分。
+        let window = |y, h| {
+            let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+            s.place(-27000, -27000 + y, 120, h);
+            s.poke(|px, _, _| px.fill(255));
+            s
+        };
+        let mut island = window(0, 100);
+        let app = window(30, 170);
+        assert!(!island.overlay_sunk(), "不抢其他置顶窗口的层级");
+        app.normal();
+        unsafe { SetWindowPos(island.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap(); }
+        app.raise();
+        assert!(!on_top(island.hwnd));
+        island.place(-27000, -27000, 120, 30);
+        island.poke(|px, _, _| px.fill(255));
+        assert!(!island.overlay_sunk(), "收起时没有遮挡");
+        island.place(-27000, -27000, 120, 100);
+        island.poke(|px, _, _| px.fill(255));
+        assert!(!on_top(island.hwnd) && island.overlay_sunk());
+        assert!(island.raise_island(None, |_| true));
+        assert!(on_top(island.hwnd) && !island.overlay_sunk());
+        island.normal();
+        app.raise();
+        assert!(!island.overlay_sunk(), "主动改为普通窗口时不恢复置顶");
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn island_recovery_stays_below_pinned_window() {
+        let _lock = crate::fx::z_test_lock();
+        let window = |y, height| {
+            let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+            s.place(-27000, -27000 + y, 120, height);
+            s.poke(|px, _, _| px.fill(255));
+            s
+        };
+        // 三个屏外测试窗。普通应用和另一扇置顶窗同时盖住展开的岛。
+        let island = window(0, 100);
+        let app = window(30, 170);
+        app.normal();
+        unsafe { SetWindowPos(island.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap(); }
+        app.raise();
+        let pin = window(30, 80);
+        pin.raise();
+        let above = |a: &Surface, b: &Surface| b.covered_by(b.bounds(), |h| h != a.hwnd);
+        assert!(on_top(pin.hwnd) && !on_top(island.hwnd) && !on_top(app.hwnd));
+        assert!(above(&pin, &island) && above(&app, &island));
+
+        // 测试窗都在同一进程，用句柄代替外部进程判断。
+        assert!(island.overlay_sunk());
+        assert!(island.raise_island(None, |h| h == pin.hwnd));
+        assert!(on_top(island.hwnd) && above(&island, &app));
+        assert!(on_top(pin.hwnd) && above(&pin, &island), "恢复灵动岛时越过了原来在上方的置顶窗");
+
+        // 两扇置顶窗相交，音柱单独一层。顺序应保留为 upper、pin、beat、island、app。
+        let upper = window(40, 60);
+        let beat = window(50, 30);
+        let external = |h| h == pin.hwnd || h == upper.hwnd;
+        assert!(island.raise_island(Some(&beat), external));
+        assert!(above(&upper, &pin) && above(&pin, &beat) && above(&beat, &island));
+        assert!(above(&island, &app));
+        island.normal();
+        assert!(!island.raise_island(Some(&beat), external) && !on_top(island.hwnd));
     }
 
     #[test]

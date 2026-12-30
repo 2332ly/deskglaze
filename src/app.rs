@@ -1405,10 +1405,9 @@ impl App {
                     q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
                     let fx = |v: f32| v - v.floor();
                     q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol));
-                    if !was { q.raise_unless_transient(); }
                 }
                 // 小图层已经画好，岛上那份擦掉
-                if !was { self.island_draw(); }
+                if !was { self.island_draw(); self.isle_top(); }
             }
             None => { if was { self.island_draw(); } if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.show(false); } }
         }
@@ -2891,9 +2890,7 @@ impl App {
     pub fn isle_top(&self) {
         if self.home_full() { return; }
         let Some(i) = &self.island else { return };
-        if i.surf.raise_unless_transient() {
-            if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.raise(); }
-        }
+        i.surf.raise_island(self.eq2.as_ref(), |h| taskbar::pid_of(h) != std::process::id());
     }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
@@ -2917,18 +2914,14 @@ impl App {
         let mut recover = |mon, chain: &[&Surface]| {
             let key = (mon, chain[0].hwnd.0 as isize);
             let sources = affected.iter().filter(|w| chain.iter().any(|s| w.affects(mon, s.bounds()))).map(|w| w.hwnd);
-            let raise = pass.should_raise(key, sources, |targets| {
+            pass.should_raise(key, sources, |targets| {
                 chain_coverage(chain.iter().map(|s| s.coverage(s.bounds(), |h, _| targets.contains(&h))))
-            });
-            if raise { for s in chain { s.raise(); } }
-            raise
+            })
         };
         let home_full = self.home_full();
         let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
         if let Some(i) = self.island.as_ref().filter(|i| !home_full && i.surf.shown.get()) {
-            if recover(home, &[&i.surf]) {
-                if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.raise(); }
-            }
+            if recover(home, &[&i.surf]) { self.isle_top(); }
         }
         let roots = std::iter::once((self.mon, self.full, [&self.pop, &self.sub]))
             .chain(self.rest.iter().map(|v| (v.mon, v.full, [&v.pop, &v.sub])))
@@ -2938,7 +2931,7 @@ impl App {
             if !root.surf.shown.get() || !can_raise_panel(&root.kind, full) { continue; }
             let chain: Vec<_> = std::iter::successors(Some(root), |p| p.child.as_deref())
                 .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, full)).map(|p| &p.surf).collect();
-            recover(mon, &chain);
+            if recover(mon, &chain) { for s in chain { s.raise(); } }
         }
         self.pending_overlays.replace(pass.pending);
     }
@@ -2975,10 +2968,8 @@ impl App {
         self.raise_overlays(&affected, true);
     }
 
-    /// 系统的窗口次序偶尔会乱：我们明明带着置顶标记，却排到了普通窗口下面，之后也不会自己回来。
-    /// 顶栏、Dock、岛被没置顶的窗口盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
+    /// 恢复顶栏、Dock 和灵动岛的层级；有系统菜单、输入法在上面时先避让，下次再看。
     fn lift_sunk(&self) {
-        let sunk = |s: &Surface| s.coverage(s.bounds(), |h, _| !gfx::on_top(h)) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
         for (_, b, d) in views.filter(|v| !v.0) {
@@ -2986,7 +2977,7 @@ impl App {
                 if let Some(reason) = surface.chrome_repair_reason() { lost.push((surface, name, reason)); }
             }
         }
-        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| gfx::on_top(i.surf.hwnd) && sunk(&i.surf));
+        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| i.surf.overlay_sunk());
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
