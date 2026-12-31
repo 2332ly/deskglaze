@@ -1809,11 +1809,31 @@ mod tests {
         assert!(t.load("c", "const v = await Promise.resolve(5); desk.sub(v); await Promise.reject(new Error('乙'));", "").contains("乙"));
         assert!(t.send(r#"{"t":"load","id":"d","dir":"C:\\","file":"..\\x.js","data":"C:\\x"}"#).contains(r#""t":"error","id":"d""#));
     }
+    // 每一环留住一块缓冲区，用较短的 Promise 链触发内存上限。
+    // 避免慢机器在长链收尾时又撞上 2 秒超时，干扰下一次事件的恢复检查。
+    const MEMORY_CHAIN: &str = r#"
+        function chain(extra = 0) {
+            const next = () => {
+                const keep = new ArrayBuffer((64 << 10) + extra);
+                return Promise.resolve().then(next).then(() => keep.byteLength);
+            };
+            next();
+        }
+    "#;
+
     #[test]
     fn runaway() {
         let mut t = T::new("runaway");
-        let src = "desk.on('act', e => { if (e.act === 'loop') while (true) try { while (true) {} } catch {} ; if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; } if (e.act === 'chain') { const f = () => Promise.resolve().then(f); f(); return; } if (e.act === 'deep') { const f = () => f() + 1; f(); } desk.sub(e.act); });";
-        t.load("a", src, "");
+        let src = [MEMORY_CHAIN, r#"
+            desk.on('act', e => {
+                if (e.act === 'loop') while (true) try { while (true) {} } catch {}
+                if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; }
+                if (e.act === 'chain') return chain();
+                if (e.act === 'deep') { const f = () => f() + 1; f(); }
+                desk.sub(e.act);
+            });
+        "#].concat();
+        t.load("a", &src, "");
         let s = Instant::now();
         assert!(t.act("a", "loop").contains("\"error\""));
         assert!((1900..4000).contains(&s.elapsed().as_millis()));
@@ -1821,7 +1841,9 @@ mod tests {
         assert!(t.act("a", "deep").contains("\"error\""));
         // 越接越长的 Promise 先用满内存，说得出原因，之后还能用
         let o = t.act("a", "chain");
-        assert!(o.contains("32 MB") && t.act("a", "又好了").contains("又好了"), "{o}");
+        assert!(o.contains("32 MB") && t.h.at("a").is_some_and(|p| p.strikes == 0), "{o}");
+        let recovered = t.act("a", "又好了");
+        assert!(recovered.contains("又好了"), "{o}\n{recovered}");
         // 没完没了的 Promise 也会被中断
         assert!(t.act("a", "jobs").contains("\"error\""));
         // 断在哪一步不一定：整条链断了就恢复正常；下一环已经接上的还会接着跑，那就要在三次之内停掉
@@ -1831,7 +1853,7 @@ mod tests {
         println!("链还活着={} 停掉={stopped}", more > 0 || stopped);
         t.out();
         assert!(stopped || t.act("a", "行").contains("行"));
-        t.load("a", src, "");
+        t.load("a", &src, "");
         // 连着超时三次就停掉，中间正常过就重新数
         for n in 1..=3 { t.act("a", "loop"); assert_eq!(t.h.list.is_empty(), n == 3); }
     }
@@ -1841,10 +1863,11 @@ mod tests {
         t.load("a", "desk.on('act', e => { if (e.act === 'eat') { const a = []; while (true) a.push(new Array(1000).fill(1)); } desk.sub(e.act); });", "");
         assert!(t.act("a", "eat").contains("\"error\""));
         assert_eq!(t.act("a", "ok"), r#"{"t":"out","id":"a","sub":"ok"}"#);
-        // 断在哪一步都说得出原因：先占住不同的大小，让用满的时刻落在不同的地方
+        // 改变每一环保留的大小，让用满的时刻落在不同的地方。
         for n in 0..24 {
-            t.load("b", &format!("const keep = 'x'.repeat({}); desk.on('act', e => {{ if (e.act === 'chain') {{ const f = () => Promise.resolve().then(f); f(); return; }} desk.sub(e.act); }});", 1000 + n * 37), "");
-            assert!(t.act("b", "chain").contains("32 MB"), "{n}");
+            t.load("b", &format!("{MEMORY_CHAIN} desk.on('act', e => {{ if (e.act === 'chain') return chain({}); desk.sub(e.act); }});", n * 37), "");
+            let o = t.act("b", "chain");
+            assert!(o.contains("32 MB") && t.h.at("b").is_some_and(|p| p.strikes == 0), "{n}: {o}");
             assert!(t.act("b", "好").contains("好"), "{n}");
         }
     }
