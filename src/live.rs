@@ -13,6 +13,7 @@ use windows::Data::Json::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+pub(crate) mod render;
 /// 一行最长多少字节：200 个元素的面板约 20 KB
 const LINE: u64 = 1 << 20;
 /// 十分钟内子进程最多重启几次
@@ -116,8 +117,21 @@ impl Feed {
     }
 }
 /// 发送端：没了就把剩下的写完、关掉管道，子进程随之退出
-struct Wire { feed: Arc<Feed>, child: Arc<Mutex<Option<Child>>> }
-impl Drop for Wire { fn drop(&mut self) { self.feed.shut(false); } }
+struct Wire {
+    feed: Arc<Feed>, child: Arc<Mutex<Option<Child>>>,
+    render: Option<Arc<render::Channel>>,
+}
+impl Wire {
+    fn paint_queue(&self) -> &Arc<Feed> {
+        self.render.as_ref().map_or(&self.feed,|r|&r.feed)
+    }
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if let Some(r) = &self.render { r.feed.shut(true); }
+        self.feed.shut(false);
+    }
+}
 
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
@@ -166,6 +180,8 @@ impl Inbox {
         self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..) | What::Rpc(..)));
     }
     fn receive(&mut self, gen: u32, m: Msg) -> bool {
+        // A frame from the other pipe can arrive after the script exited.
+        if self.queue.last().is_some_and(|(g,m)| *g == gen && m.what == What::Dead) { return false; }
         match &m.what {
             What::Out(o) if o.revision.is_some() => if self.fields.get(&m.id).map(|x|x.0)!=o.revision {return false;},
             What::Rpc(rev,_) => if !self.fields.get(&m.id).is_some_and(|x| x.0==*rev) {return false;},
@@ -457,6 +473,7 @@ struct Worker {
     inbox: Arc<Mutex<Inbox>>,
     born: Vec<Instant>,
     layers: Option<Vec<PeerLayer>>,
+    private_render: bool,
 }
 
 #[derive(Default)]
@@ -478,7 +495,7 @@ fn wake(ui: isize, posted: &std::sync::atomic::AtomicBool) {
     }
 }
 
-// 鼠标捕获时的调度由拥有窗口的插件进程处理。
+// 鼠标捕获时的调度由拥有窗口的绘制线程处理。
 
 fn read_frame(header: &[u8], r: &mut impl Read) -> Option<crate::raster::Frame> {
     let mut it = std::str::from_utf8(header).ok()?.split_ascii_whitespace();
@@ -520,7 +537,7 @@ impl Worker {
             if let Some(c) = slot.as_mut() { let _ = c.kill(); }
         }
     }
-    fn start(&mut self, ui: isize, posted: Arc<std::sync::atomic::AtomicBool>, id: String) -> Result<(), String> {
+    fn start(&mut self, ui: isize, posted: Arc<std::sync::atomic::AtomicBool>, id: String, render: Option<Arc<render::Channel>>) -> Result<(), String> {
         if self.tx.is_some() { return Ok(()); }
         self.born.retain(|t| t.elapsed() < Duration::from_secs(600));
         if self.born.len() > TRIES { return Err(t!("plugin.js.crash").into()); }
@@ -534,17 +551,24 @@ impl Worker {
         let gen = self.gen;
         let inbox = self.inbox.clone();
         let (feed, child) = (Arc::new(Feed::new(LINES, BYTES)), Arc::new(Mutex::new(None)));
-        let wire = Wire { feed: feed.clone(), child: child.clone() };
+        let wire = Wire { feed: feed.clone(), child: child.clone(), render: render.clone() };
         let small = || std::thread::Builder::new().stack_size(256 * 1024);
         small().spawn(move || {
-            let tell = |m| if inbox.lock().unwrap().receive(gen, m) { wake(ui, &posted); };
+            let tell = move |m| if inbox.lock().unwrap().receive(gen, m) { wake(ui, &posted); };
             let run = || -> std::io::Result<()> {
-                let mut c = Command::new(exe).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string())
+                let mut c = Command::new(&exe).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string())
                     .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn()?;
                 let mut w = c.stdin.take().unwrap();
                 let mut r = BufReader::new(c.stdout.take().unwrap());
                 let job = cpu_job(&c);
                 *child.lock().unwrap() = Some(c);
+                if let Some(r) = &render {
+                    if let Err(e) = r.start(exe.as_os_str().to_owned(),id.clone(),feed.clone(),child.clone(),tell.clone()) {
+                        r.fail();
+                        crate::config::log(&format!("插件绘制服务启动失败: {e}"));
+                        if let Some(c) = child.lock().unwrap().as_mut() { let _ = c.kill(); }
+                    }
+                }
                 let writer = small().spawn(move || {
                     while let Some(s) = feed.pull() {
                         if w.write_all(s.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() { break; }
@@ -555,7 +579,15 @@ impl Worker {
                     loop {
                         b.clear();
                         match (&mut r).take(LINE).read_until(b'\n', &mut b) { Ok(n) if n > 0 && b.ends_with(b"\n") => {} _ => break }
-                        if let Some(header) = b.strip_prefix(b"DGPIX ") {
+                        if let Some(draw) = &render {
+                            let Ok(s) = std::str::from_utf8(&b) else { continue };
+                            if s.starts_with(r#"{"t":"layer","#) {
+                                // Only layer updates cross from the script into its own drawing pipe.
+                                if matches!(draw.feed.send(s.trim_end()),Fed::Shut|Fed::Full) { break; }
+                            } else if let Some(m) = parse(s).filter(|m|m.id==id && !matches!(m.what,What::Layer(_)|What::Desktop(_))) {
+                                tell(m);
+                            }
+                        } else if let Some(header) = b.strip_prefix(b"DGPIX ") {
                             let Some(frame) = read_frame(header, &mut r) else { break };
                             tell(Msg { id: id.clone(), what: What::Pixels(frame) });
                         } else if let Some(m) = std::str::from_utf8(&b).ok().and_then(parse).filter(|m| m.id == id) { tell(m); }
@@ -575,7 +607,14 @@ impl Worker {
         Ok(())
     }
     fn event(&self, id: &str, name: &str, data: &str) {
-        self.send(format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name)));
+        let msg = format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name));
+        if name.starts_with('@') && name != "@reply" {
+            if let Some(r) = self.tx.as_ref().and_then(|t|t.render.as_ref()) {
+                r.feed.send(&msg);
+                if name != "@layers" { return; }
+            }
+        }
+        self.send(msg);
     }
 }
 
@@ -616,6 +655,7 @@ impl Link {
     }
     pub fn owns(&self, id: &str, hwnd: isize) -> bool {
         let Some(t) = self.workers.get(id).and_then(|w| w.tx.as_ref()) else { return false };
+        if let Some(r) = &t.render { return r.owns(hwnd); }
         let Ok(c) = t.child.try_lock() else { return false };
         let mut pid = 0;
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)); }
@@ -631,7 +671,9 @@ impl Link {
             w.tx = None;
             w.inbox = Default::default();
         }
-        w.start(ui, self.wake.clone(), id.into())?;
+        let draw = self.layout.as_ref().filter(|_| !w.private_render)
+            .map(|(_,layout)| render::Channel::new(id,layout,rest)).transpose().map_err(|e|e.to_string())?;
+        w.start(ui, self.wake.clone(), id.into(), draw)?;
         w.layers = share_layers.then(Vec::new);
         let rev = w.inbox.lock().unwrap().register(id, fields);
         // 在脚本首次执行前送入当前快照，desk.peers() 在顶层也能用。
@@ -644,9 +686,9 @@ impl Link {
             }
         }
         if let Some(t) = &w.tx {
-            if self.layout.is_some() { crate::raster::attach(id, &t.feed); }
+            if self.layout.is_some() { crate::raster::attach(id, t.paint_queue()); }
         }
-        let layout = self.layout.as_ref().map_or("null", |(_,s)| s.as_str());
+        let layout = self.layout.as_ref().filter(|_|w.private_render).map_or("null", |(_,s)| s.as_str());
         w.send(format!("{{\"t\":\"load\",\"id\":{},\"bridge\":true,\"layout\":{layout},\"rev\":{rev},\"dark\":{},{rest}}}", quote(id), self.dark));
         Ok(())
     }
@@ -707,6 +749,7 @@ impl Link {
             if w.tx.is_none() { continue; }
             let Ok(mut inbox) = w.inbox.try_lock() else { more = true; continue };
             if inbox.queue.last().is_some_and(|(gen,m)| *gen == w.gen && m.what == What::Dead) {
+                w.private_render |= w.tx.as_ref().and_then(|t|t.render.as_ref()).is_some_and(|r|r.failed());
                 w.tx = None;
                 crate::raster::detach(id);
                 w.born.push(Instant::now());
@@ -748,11 +791,13 @@ impl Link {
 }
 
 #[cfg(test)]
+mod render_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::panel::Tag;
     fn mock() -> Worker {
-        Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default() }), ..Default::default() }
+        Worker { tx: Some(Wire { feed: Arc::new(Feed::new(64, 65536)), child: Default::default(), render: None }), ..Default::default() }
     }
     #[test]
     fn independent_queues_and_restart_budgets() {
@@ -931,11 +976,14 @@ mod tests {
         let b=window(&mut l,"b",12.);
         assert_ne!(a,b);
         assert!(!l.owns("a",b) && !l.owns("b",a));
+        let service = |id:&str| l.workers[id].tx.as_ref().unwrap().render.as_ref().unwrap().pid.load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(service("a"),0);
+        assert_eq!(service("a"),service("b"));
         let pixels = |l:&mut Link, ticket| {
             let req = crate::raster::Request {ticket, size:[64.,32.], zoom:1., scale:1., ink:0,
                 ops:crate::canvas::parse("rect 0 0 64 32 0 #ff0000")};
             let data = serde_json::to_string(&req).unwrap();
-            l.workers["b"].send(format!(r#"{{"t":"paint","id":"b","data":{data}}}"#));
+            l.workers["b"].tx.as_ref().unwrap().paint_queue().send(&format!(r#"{{"t":"paint","id":"b","data":{data}}}"#));
             let m = wait(l,"b", |what| matches!(what,What::Pixels(f) if f.ticket==ticket));
             let What::Pixels(f)=m.what else {unreachable!()};
             assert_eq!((f.w,f.h),(64,32));
@@ -944,10 +992,15 @@ mod tests {
         pixels(&mut l, 1);
         l.workers["a"].tx.as_ref().unwrap().child.lock().unwrap().as_mut().unwrap().kill().unwrap();
         wait(&mut l,"a", |what| *what==What::Dead);
-        assert!(!unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(a as _))) }.as_bool());
+        // Window destruction on A's STA is asynchronous. B must keep painting during cleanup.
         l.event("b","act",r#"{"x":36}"#);
         assert_eq!(window(&mut l,"b",36.),b);
         pixels(&mut l, 2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(a as _))) }.as_bool() {
+            assert!(Instant::now()<deadline, "stale plugin window");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         l.launch(true,0,"a",&rest,&[]).unwrap();
         window(&mut l,"a",12.);
         assert!(l.owns("b",b));
@@ -1107,7 +1160,7 @@ mod tests {
         // 不读标准输入、自己也不退出
         let c = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
         let (feed, child) = (Arc::new(Feed::new(4, 1 << 20)), Arc::new(Mutex::new(Some(c))));
-        let l = Worker { tx: Some(Wire { feed: feed.clone(), child: child.clone() }), ..Default::default() };
+        let l = Worker { tx: Some(Wire { feed: feed.clone(), child: child.clone(), render: None }), ..Default::default() };
         for _ in 0..4 { l.event("a", "act", "{}"); }
         assert!(child.lock().unwrap().as_mut().unwrap().try_wait().unwrap().is_none());
         for _ in 0..100 { l.event("a", "act", "{}"); }
@@ -1180,7 +1233,7 @@ mod tests {
         let mut h = crate::plugin::Host::default();
         h.list.push(crate::plugin::test_plugin("a", src));
         let worker = h.live.workers.entry("a".into()).or_default();
-        worker.tx = Some(Wire { feed: Arc::new(Feed::new(4, 4096)), child: Default::default() });
+        worker.tx = Some(Wire { feed: Arc::new(Feed::new(4, 4096)), child: Default::default(), render: None });
         let inbox = worker.inbox.clone();
         let a = inbox.lock().unwrap().register("a", &h.list[0].fields);
         let write = |id: &str, rev, k: &str| Msg { id: id.into(), what: What::Set(rev, k.into(), "1".into()) };

@@ -57,7 +57,7 @@ const CRISP_MAX: f32 = 18.0;
 /// 分层窗口共用绘制和读回画布，不够大就扩容，闲置后缩小（见 slim）。
 /// 直接上屏的窗口画进交换链保留的纹理，两张公共画布都不占。
 struct Gpu {
-    dev: ID3D11Device,
+    dev: std::sync::Arc<GraphicsDevice>,
     ctx: ID3D11DeviceContext,
     dc: ID2D1DeviceContext,
     canvases: [Canvas; 3],
@@ -110,15 +110,69 @@ impl Room {
         Slim::Drop
     }
 }
+// 只在独立绘制进程中启用。设备可跨 STA 使用，画布、D2D 上下文和所有窗口资源仍归各自的线程。
+struct GraphicsDevice {
+    d3d: ID3D11Device,
+    d2d: ID2D1Device,
+}
+impl std::ops::Deref for GraphicsDevice {
+    type Target = ID3D11Device;
+    fn deref(&self) -> &Self::Target { &self.d3d }
+}
+struct PluginDevices {
+    factory: ID2D1Factory,
+    lock: ID2D1Multithread,
+    devices: std::sync::Mutex<[std::sync::Weak<GraphicsDevice>; 2]>,
+}
+static PLUGIN_DEVICES: std::sync::OnceLock<PluginDevices> = std::sync::OnceLock::new();
+pub(crate) fn share_plugin_devices() -> Result<()> {
+    let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
+    let lock = factory.cast()?;
+    let _ = PLUGIN_DEVICES.set(PluginDevices { factory, lock, devices: Default::default() });
+    Ok(())
+}
+// D2D 在同一个多线程工厂内协调命令提交。绕开它直接调用 D3D / DXGI 时也要持有同一把锁。
+// 只保护提交和回读，不跨越窗口消息、插件回调或管道写入。
+struct GraphicsLock(&'static ID2D1Multithread);
+impl Drop for GraphicsLock {
+    fn drop(&mut self) { unsafe { self.0.Leave(); } }
+}
+fn graphics_lock() -> Option<GraphicsLock> {
+    let shared = PLUGIN_DEVICES.get()?;
+    unsafe { shared.lock.Enter(); }
+    Some(GraphicsLock(&shared.lock))
+}
+
 impl Gpu {
-    unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
+    unsafe fn device(d2d: &ID2D1Factory, warp: bool) -> Result<std::sync::Arc<GraphicsDevice>> {
+        // 只在创建时串行化。最后一个使用者退出后释放，不让已移除的设备被后续场景复用。
+        let mut cache = PLUGIN_DEVICES.get().map(|c| c.devices.lock().unwrap());
+        if let Some(dev) = cache.as_ref().and_then(|c| c[warp as usize].upgrade()) {
+            if dev.GetDeviceRemovedReason().is_ok() { return Ok(dev); }
+        }
         let mut dev = None;
-        D3D11CreateDevice(None, if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if cache.is_none() { flags |= D3D11_CREATE_DEVICE_SINGLETHREADED; }
+        D3D11CreateDevice(None, if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
         let dev = dev.ok_or_else(windows::core::Error::empty)?;
         // 没装显卡驱动时系统给的也是处理器模拟的那一个，不算真显卡
         let who = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
         if !warp && (who.VendorId, who.DeviceId) == (0x1414, 0x8C) { return Err(windows::core::Error::empty()); }
-        let dc = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        if cache.is_some() {
+            let guard = dev.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
+            let _ = guard.SetMultithreadProtected(true);
+            if !guard.GetMultithreadProtected().as_bool() { return Err(windows::core::Error::empty()); }
+        }
+        let device = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?;
+        let dev = std::sync::Arc::new(GraphicsDevice { d3d: dev, d2d: device });
+        if let Some(c) = cache.as_mut() {
+            c[warp as usize] = std::sync::Arc::downgrade(&dev);
+        }
+        Ok(dev)
+    }
+    unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
+        let dev = Self::device(d2d, warp)?;
+        let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, canvases: Default::default(), grew: Default::default() })
     }
     unsafe fn tex(&self, d: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
@@ -179,7 +233,7 @@ impl Gpu {
             keep |= v.contains(&Slim::Keep);
         }
         // 显卡攒着的指令里还引用着它们，交出去才真的释放
-        if dropped { unsafe { self.ctx.Flush(); } }
+        if dropped { let _guard = graphics_lock(); unsafe { self.ctx.Flush(); } }
         keep
     }
 }
@@ -290,7 +344,10 @@ impl Gfx {
     /// mode：设置里选的画法（RENDER_*，0 为自动）
     pub fn new(mode: u8) -> Result<Gfx> {
         unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d: ID2D1Factory = match PLUGIN_DEVICES.get() {
+                Some(shared) => shared.factory.clone(),
+                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+            };
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let (rt, soft, gpu, kind) = Self::backend(&d2d, mode)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -951,7 +1008,16 @@ impl Gfx {
     /// 近来用不着的大画布放掉；返回过会儿还要不要再看
     pub fn slim(&self) -> bool { self.gpu.as_ref().is_some_and(|u| u.slim()) }
     /// 闲下来了：驱动攒着的内存退回去
-    pub fn relax(&self) { if let Some(u) = &self.gpu { unsafe { u.ctx.Flush(); } relax(&u.dev); } }
+    pub fn relax(&self) {
+        if let Some(u) = &self.gpu {
+            // 单个空闲场景不能对其他插件仍在使用的设备做全局 Trim。
+            if std::sync::Arc::strong_count(&u.dev) == 1 {
+                let _guard = graphics_lock();
+                unsafe { u.ctx.Flush(); }
+                relax(&u.dev);
+            }
+        }
+    }
     /// 自检用：假装显卡坏了
     #[cfg(feature = "shot")]
     pub fn lose(&self) { self.lost.set(true); }
@@ -2238,6 +2304,7 @@ impl Surface {
             // 直接上屏已有完整画面，在原处裁剪重画。分层窗口才借公共画布，从左上角读回。
             let pad = if let Some(u) = &g.gpu {
                 if let Some(s) = self.swap.borrow_mut().as_mut() {
+                    let _guard = graphics_lock();
                     if let Err(e) = s.bind(&u.dev, &u.dc, self.w, self.h, part.is_some()) { g.lost(&e); return false; }
                     None
                 } else {
@@ -2270,6 +2337,7 @@ impl Surface {
                 if let Err(e) = &done { g.lost(e); return false; }
                 let Some(p) = pad else {
                     let result = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| {
+                        let _guard = graphics_lock();
                         if let DrawMode::Overlay(busy) = mode {
                             if !s.present_now()? { busy.set(true); }
                             Ok(())
@@ -2285,6 +2353,7 @@ impl Surface {
                 };
                 // 读回这一块，写进窗口的位图
                 let back = match u.back(pw, ph) { Ok(b) => b, Err(e) => { g.lost(&e); return false; } };
+                let _guard = graphics_lock();
                 u.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &p.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 }));
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
                 if let Err(e) = u.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m)) { g.lost(&e); return false; }

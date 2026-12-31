@@ -506,6 +506,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
+        Some("--plugin-render") => { live::render::serve(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).map(String::as_str)); } return; }
         Some("--apps" | "--app-icons") => {
             unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
