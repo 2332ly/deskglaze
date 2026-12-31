@@ -139,11 +139,13 @@ pub(super) fn lift(p: f32, split: f32) -> f32 {
 pub(super) struct Pair<'a> {
     pub small: &'a Visual,
     large: &'a Visual,
+    small_scale: f32,
 }
 impl<'a> Pair<'a> {
     pub fn iter(
         small: Option<&'a Frame>,
         large: Option<&'a Frame>,
+        small_scale: f32,
     ) -> impl Iterator<Item = Self> + Clone {
         small
             .into_iter()
@@ -156,14 +158,17 @@ impl<'a> Pair<'a> {
                     .layers
                     .iter()
                     .find(|b| a.id == b.id && a.source == b.source)?;
-                Some(Self { small: a, large: b })
+                Some(Self { small: a, large: b, small_scale })
             })
     }
     pub fn contains(&self, v: &Visual) -> bool {
         std::ptr::eq(v, self.small) || std::ptr::eq(v, self.large)
     }
     pub fn at(&self, bounds: R, p: f32) -> (R, f32) {
-        let mix = |a: f32, b: f32| a + (b - a) * p;
+        let mix = |a: f32, b: f32| {
+            let a = a * self.small_scale;
+            a + (b - a) * p
+        };
         let [x, y, w, h] = std::array::from_fn(|n| mix(self.small.rect[n], self.large.rect[n]));
         (
             R::new(bounds.x + x, bounds.y + y, w, h),
@@ -174,7 +179,7 @@ impl<'a> Pair<'a> {
         if !self.small.follow {
             return None;
         }
-        let [x, y, w, h] = self.small.rect;
+        let [x, y, w, h] = self.small.rect.map(|v| v * self.small_scale);
         let (q, _) = self.at(r, p);
         Some(R::new(
             q.x + q.w - (x + w),
@@ -304,7 +309,7 @@ mod tests {
         b.layers[0].rect = [14., 46., 60., 60.];
         b.layers[0].radius = 16.;
         let bounds = R::new(50., 2., 400., 200.);
-        let pairs = Pair::iter(Some(&a), Some(&b));
+        let pairs = Pair::iter(Some(&a), Some(&b), 1.);
         assert_eq!(pairs.clone().count(), 2);
         let pair = pairs.into_iter().next().unwrap();
         let (mid, r) = pair.at(bounds, 0.5);
@@ -315,9 +320,13 @@ mod tests {
             assert!((0.0..=1.).contains(&opacity(p, 0.42)));
             assert!((pair.at(bounds, p).0.w - pair.at(bounds, 1. - (1. - p)).0.w).abs() < 0.001);
         }
+        let scaled = Pair::iter(Some(&a), Some(&b), 0.9).next().unwrap();
+        assert_eq!(scaled.at(bounds, 0.).0.w, 18.);
+        assert_eq!(scaled.at(bounds, 1.).0.w, 60.);
+        assert_eq!(scaled.anchor(bounds, 0.).unwrap().x, bounds.x);
         b.layers[0].source = Resource::Meter;
         b.layers[1].id.clear();
-        assert_eq!(Pair::iter(Some(&a), Some(&b)).count(), 0);
-        assert_eq!(Pair::iter(None, Some(&b)).count(), 0);
+        assert_eq!(Pair::iter(Some(&a), Some(&b), 1.).count(), 0);
+        assert_eq!(Pair::iter(None, Some(&b), 1.).count(), 0);
     }
 }

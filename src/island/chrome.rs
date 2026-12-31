@@ -111,12 +111,15 @@ impl App {
         } else {
             let side = self.isle_side();
             let h = self.isle_h();
+            let lyrics = self.isle_option("music") == "{lyric}" && owner.may("media");
+            let slot = |a, w| {
+                let k = slot_scale(a, h, lyrics);
+                self.slot(owner, a, w / k, h / k)
+            };
             let parts = if side.is_empty() {
-                vec![self.slot(owner, a, self.isle_item_w(a), h)]
+                vec![slot(a, self.isle_item_w(a))]
             } else {
-                side.iter()
-                    .map(|&(a, w)| self.slot(owner, a, w, h))
-                    .collect()
+                side.iter().map(|&(a, w)| slot(a, w)).collect()
             };
             v["parts"] = Value::Array(parts);
             v["dots"] = Value::Array(
@@ -495,21 +498,21 @@ fn only_the_current_primary_lyric_is_replaced() {
 }
 
 pub(super) fn compact_lyric(
-    g: &Gfx, r: R, scale: f32, slot: &plugin::Part, accent: C,
+    g: &Gfx, r: R, k: f32, scale: f32, slot: &plugin::Part, accent: C,
     mut pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
 ) -> Option<bool> {
     let (i, [x, y, w, h, size], label) = lyric_label(&slot.draw)?;
     if x < 0. || y < 0. || !(4.0..=120.0).contains(&size) { return None; }
-    let q = region(r, [x, y, w, h], 1.)?;
+    let q = region(r, [x, y, w, h], k)?;
     let (text, from, to, ratio, playing) = media::get(|n| {
         let (text, from, to, ratio) = n.lyric_progress(true)?;
         Some((lyric_text(label, text)?, from, to, ratio, n.playing))
     })??;
     let color = slot.layers.iter().find(|v| v.source == plugin::Resource::Meter)
         .and_then(|v| v.color).filter(|_| g.lit()).map_or(accent, |rgb| rgba(rgb, 1.));
-    canvas::draw(g, r, 1., scale, &slot.draw[..i], &mut pic);
-    paint_lyric(g, q, (&text, from, to, ratio), size, color, true);
-    canvas::draw(g, r, 1., scale, &slot.draw[i + 1..], pic);
+    canvas::draw(g, r, k, scale, &slot.draw[..i], &mut pic);
+    paint_lyric(g, q, (&text, from, to, ratio), size * k, color, true);
+    canvas::draw(g, r, k, scale, &slot.draw[i + 1..], pic);
     Some(playing && (to < text.len() || ratio < 1.))
 }
 

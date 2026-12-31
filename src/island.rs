@@ -328,6 +328,23 @@ fn island_accent(a: C) -> C {
     C { r: a.r * 0.8 + 0.2, g: a.g * 0.8 + 0.2, b: a.b * 0.8 + 0.2, a: 1.0 }
 }
 
+/// 常态灵动岛的 (顶边偏移, 高度)，绘制和窗口避让共用。
+fn compact_placement(c: &config::Opts, notch: bool, lyrics: impl FnOnce() -> bool) -> (f32, f32) {
+    let top = c.bar_top();
+    if top == 0.0 { return (if notch { 0.0 } else { 6.0 }, 32.0); }
+    let h = if notch { c.bar_gap + c.bar_h } else { (c.bar_h - 2.0).max(26.0).min(top) };
+    // 双行歌词尽量留足 32，不能伸进顶栏下的工作区触发窗口避让。
+    let lyric_h = top.min(32.0);
+    let h = if h < lyric_h && lyrics() { lyric_h } else { h };
+    let y = if notch { 0.0 } else { (top - h) / 2.0 };
+    (y, h)
+}
+
+/// 双行插件从中线往上排 14。顶栏较矮时按 28 高排版，再等比缩入音乐槽。
+fn slot_scale(a: A, h: f32, lyrics: bool) -> f32 {
+    if lyrics && matches!(a, A::Music(_)) && h < 28.0 { h / 28.0 } else { 1.0 }
+}
+
 fn preview_image_size(ow: u32, oh: u32) -> (f32, f32) {
     let (w, h) = (ow.max(1) as f32, oh.max(1) as f32);
     let fit = (320.0 / w).min(200.0 / h).min(1.0);
@@ -827,19 +844,12 @@ impl App {
         let k = want.filter(|a| v.contains(a)).unwrap_or(v[0]);
         (k, all.into_iter().filter(|a| *a != k && *a != A::Tools).take(2).collect())
     }
-    fn isle_h(&self) -> f32 {
-        let h = if self.cfg.bar_on() && !self.cfg.low() {
-            if self.notch() { self.cfg.bar_gap + self.cfg.bar_h } else { (self.cfg.bar_h - 2.0).max(26.0) }
-        } else { 32.0 };
-        if self.isle_option("music") == "{lyric}" && h < 32. && self.isle_plays() { 32. } else { h }
+    fn isle_placement(&self) -> (f32, f32) {
+        compact_placement(&self.cfg, self.notch(), || self.isle_option("music") == "{lyric}" && self.isle_plays())
     }
+    fn isle_h(&self) -> f32 { self.isle_placement().1 }
     /// 贴住屏幕上沿的刘海；否则是悬浮的胶囊
     fn notch(&self) -> bool { self.isle_opt("shape") == 0 }
-    fn isle_y(&self) -> f32 {
-        if self.notch() { 0.0 } else if self.cfg.bar_on() && !self.cfg.low() {
-            self.cfg.bar_gap + (self.cfg.bar_h - self.isle_h()) / 2.0
-        } else { 6.0 }
-    }
     /// 收起时的 (宽, 高)；没有内容返回 None
     fn island_compact(&self) -> Option<(f32, f32)> {
         let i = self.island.as_ref()?;
@@ -1527,7 +1537,7 @@ impl App {
         };
         let scale = self.scale;
         let notch = self.notch();
-        let (isle_y, screen, ctl) = (self.isle_y(), self.screen, self.ctl);
+        let (isle_y, screen, ctl) = (self.isle_placement().0, self.screen, self.ctl);
         let max_px_w = (320.0 * scale).round().max(1.0) as u32;
         let max_px_h = (200.0 * scale).round().max(1.0) as u32;
         let g = &self.g;
@@ -2510,8 +2520,8 @@ impl App {
             self.pages()
         } else { vec![] };
         let cover_click = self.isle_opt("cover_player") == 1 && provider.is_some_and(|p| p.may("media"));
-        let lyric_mode = self.cfg.isle_lyric_progress && self.isle_option("music") == "{lyric}"
-            && provider.is_some_and(|p| p.may("media"));
+        let lyrics = self.isle_option("music") == "{lyric}" && provider.is_some_and(|p| p.may("media"));
+        let lyric_mode = self.cfg.isle_lyric_progress && lyrics;
         let player_icon = if matches!(act,A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && current.is_some_and(|f| f.layers.iter().any(|v| v.source == plugin::Resource::MediaSource)) {
             self.player_icon()
@@ -2520,7 +2530,7 @@ impl App {
         let logos: Vec<_> = if act==A::Notes && provider.is_some_and(|p|p.may("notifications")) {
             self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
         } else { vec![] };
-        let (hh, y) = (self.isle_h(), self.isle_y());
+        let (y, hh) = self.isle_placement();
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
@@ -2609,7 +2619,8 @@ impl App {
         // Provider overlays cannot cover publisher-owned canvases or live panel actions.
         let protected = matches!(act,A::Plug(n) if !plugins[n].isle_draw().is_empty())
             || side.iter().any(|(a,_)|matches!(a,A::Plug(n) if !plugins[*n].isle_draw().is_empty()));
-        let pairs = motion::Pair::iter(small.filter(|_|!quiet && !protected && !matches!(act,A::Plug(_))),expanded);
+        let compact_scale = if side.is_empty() { slot_scale(act, hh, lyrics) } else { 1. };
+        let pairs = motion::Pair::iter(small.filter(|_|!quiet && !protected && !matches!(act,A::Plug(_))),expanded,compact_scale);
         let shared = pairs.clone().next().is_some();
         // 四周留给两肩和投影
         const SIDE: f32 = 24.0;
@@ -2706,7 +2717,7 @@ impl App {
             let Some(slot)=slot else {return false};
             g.ink.set(if soft && !lit {2}else{1});
             let lyric = if !dot && lyric_mode && matches!(a, A::Music(_)) {
-                chrome::compact_lyric(g, r, s, slot, vol, pic)
+                chrome::compact_lyric(g, r, k, s, slot, vol, pic)
             } else { None };
             if let Some(animate) = lyric {
                 compact_words |= animate;
@@ -3014,15 +3025,16 @@ impl App {
                         }
                     }
                     let slot = shell.and_then(|f|f.parts.get(n));
+                    let k = slot_scale(act, hh, lyrics);
                     if cover_click && matches!(act, A::Music(_)) && !i.open && !i.moving() {
                         // 单项封面参与共享动画，并排时由各个槽位独立绘制。
                         let layers = if side.is_empty() { frame.map(|f| &f.layers) } else { slot.map(|s| &s.layers) };
                         if let Some(q) = layers.and_then(|ls| ls.iter().find(|v| v.source == plugin::Resource::Artwork))
-                            .and_then(|v| chrome::region(r, v.rect, 1.)) {
+                            .and_then(|v| chrome::region(r, v.rect, k)) {
                             hits.push((q, Do::Player));
                         }
                     }
-                    if part(g,act,r,1.,slot,false) {continue;}
+                    if part(g,act,r,k,slot,false) {continue;}
                     if side.is_empty() && !protected && frame.is_some_and(|f| !f.layers.is_empty()) {continue;}
                     if let Some(f)=frame.filter(|f|!f.compact.is_empty() && side.is_empty()){
                         crate::canvas::draw(g,r,1.,s,&f.compact,|_,_|None);
@@ -3038,9 +3050,10 @@ impl App {
                 }
             }
             if let Some(f)=frame.filter(|_|flash.is_none() && !protected && !(big && matches!(act,A::Plug(_)))) {
+                let k = if big { 1. } else { compact_scale };
                 for v in &f.layers {
                     if pairs.clone().any(|pair|pair.contains(v)) {continue;}
-                    if let Some(q)=chrome::region(r,v.rect,1.) {visual(g,act,v,q,v.radius);}
+                    if let Some(q)=chrome::region(r,v.rect,k) {visual(g,act,v,q,v.radius*k);}
                 }
             }
             if fade { g.unlayer(); } else { g.clip(None); }
@@ -3427,6 +3440,21 @@ pub use diagnostics::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_bars_scale_only_the_two_line_music_slot() {
+        for h in [24., 25., 26., 27., 28., 30., 32.] {
+            let k = slot_scale(A::Music(0), h, true);
+            assert_eq!(h / k, h.max(28.));
+            assert_eq!(slot_scale(A::Music(0), h, false), 1.);
+            assert_eq!(slot_scale(A::Timer, h, true), 1.);
+        }
+        let c = config::Opts { bar_h: 30., bar_gap: 4., ..Default::default() };
+        assert_eq!(compact_placement(&c, true, || true), (0., 34.));
+        assert_eq!(compact_placement(&c, false, || true), (3., 32.));
+        let low = config::Opts { bar_pos: 1, ..c };
+        assert_eq!(compact_placement(&low, false, || true), (6., 32.));
+    }
+
     #[test]
     fn seek_tracks_both_directions_and_clamps_outside_the_bar() {
         let track = R::new(102., 40., 320., 25.);
