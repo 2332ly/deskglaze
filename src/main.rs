@@ -588,6 +588,9 @@ unsafe fn pump_frame(m: &mut MSG) -> bool {
     true
 }
 
+/// 毛玻璃窗口：只用来垫底，不处理任何消息
+pub(crate) unsafe extern "system" fn plain_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
@@ -599,8 +602,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
-    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain_proc), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;
     let (top, bot) = (ctl_window(w!("top"))?, ctl_window(w!("bottom"))?);
     MSGS.with(|m| *m.borrow_mut() = (RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));

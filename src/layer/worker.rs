@@ -493,6 +493,13 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         lpszClassName: crate::CTL_CLASS,
         ..Default::default()
     });
+    // 图层的毛玻璃垫在单独的窗口上，少了这个类就只能退回纯色
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(crate::plain_proc),
+        hInstance: hi,
+        lpszClassName: crate::GLASS_CLASS,
+        ..Default::default()
+    });
     let ctl = crate::ctl_window(w!("plugin-render"))?;
     let initial = mail.pending.lock().unwrap().layout.take().unwrap();
     let mut scene = Scene {
