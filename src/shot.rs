@@ -157,7 +157,10 @@ pub fn run() {
         a.draw_bar();
         a.bar.surf.save(&out.join(format!("{n}-bar.bmp")));
         a.dock.surf.save(&out.join(format!("{n}-dock.bmp")));
-        if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
+        if let Some(i) = &a.island {
+            i.surf.save(&out.join(format!("{n}-island.bmp")));
+            if let Some(p) = &i.preview { if p.shown.get() { p.save(&out.join(format!("{n}-isle-preview.bmp"))); } }
+        }
         for l in &a.layers { a.save_plugin_surface(l, &out.join(format!("{n}-layer-{}.bmp", l.name))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
@@ -1884,7 +1887,50 @@ pub fn run() {
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
             }
-            "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "clips" => {
+                if v == "img" {
+                    let mk_img = |w: u32, h: u32, hash: u64, accent: [u8; 3], bg: [u8; 3]| {
+                        let mut bgra = vec![0u8; (w * h * 4) as usize];
+                        for y in 0..h {
+                            for x in 0..w {
+                                let idx = ((y * w + x) * 4) as usize;
+                                let bar = y < h / 6;
+                                let card = x > w / 8 && x < w * 7 / 8 && y > h / 4 && y < h * 5 / 6;
+                                let c = if bar { accent } else if card { [((bg[0] as u16 + 34).min(255)) as u8, ((bg[1] as u16 + 36).min(255)) as u8, ((bg[2] as u16 + 44).min(255)) as u8] } else { bg };
+                                bgra[idx..idx + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+                            }
+                        }
+                        let png = tasks::encode_png_from_bgra(w, h, &bgra).unwrap();
+                        let (tw, th, tpx) = tasks::decode_png_fit(&png, 256, 256).unwrap();
+                        island::Clip::from_image(tasks::ClipImg { hash, w, h, png: std::sync::Arc::new(png), thumb_w: tw, thumb_h: th, thumb_px: std::sync::Arc::new(tpx) })
+                    };
+                    with(|a| {
+                        a.isle.clips = vec![
+                            mk_img(1920, 1080, 1001, [10, 132, 255], [24, 28, 38]),
+                            mk_img(720, 1280, 1002, [48, 209, 88], [32, 26, 44]),
+                            island::Clip::new("https://example.com/docs/#section-14-very-long-demo-path".into()),
+                            island::Clip::new("第一行：实验结果汇总\n    第二行：带缩进备注信息".into()),
+                            island::Clip::new("#0A84FF".into()),
+                            island::Clip::new("这是一条需要两行展示的中文段落，用于检验卡片折行与右侧按钮留白".into()),
+                            island::Clip::new("第七条用于触发分页栏显示".into()),
+                        ];
+                        a.isle_do(island::Do::ClipPin(0));
+                        a.open_island_clips();
+                    });
+                    pump(500);
+                    // 模拟悬停第一张图片卡片触发岛下大图预览（180ms 定时器 + 后台异步解码）
+                    with(|a| {
+                        if let Some(q) = a.island.as_ref().and_then(|i| i.hits.iter().find(|h| h.1 == island::Do::Clip(0)).map(|h| h.0)) {
+                            let (mx, my) = (((q.x + 24.0) * a.scale) as i32, ((q.y + 20.0) * a.scale) as i32);
+                            a.island_move(mx, my);
+                        }
+                    });
+                    pump(360);
+                } else {
+                    with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); });
+                    pump(500);
+                }
+            }
             "isleclips" => {
                 let mut key = 0;
                 with(|a| {

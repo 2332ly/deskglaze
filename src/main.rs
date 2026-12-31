@@ -179,6 +179,10 @@ pub const NOTE_RESUME: usize=75;
 pub const NOTE_SUSPEND: usize=76;
 pub const NOTE_ATTACH: usize=77;
 pub const NOTE_DETACH: usize=78;
+pub const NOTE_CLIP_IMG: usize = 85;
+pub const NOTE_CLIP_COPIED: usize = 86;
+pub const NOTE_CLIP_COPY_FAIL: usize = 87;
+pub const NOTE_CLIP_PREVIEW: usize = 88;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
@@ -469,7 +473,7 @@ pub fn notify_seam() -> bool {
     unsafe { PostMessageW(Some(HWND(ctl as _)), WM_NOTE, WPARAM(NOTE_SEAM), LPARAM(0)).is_ok() }
 }
 
-fn find_ctl() -> Option<HWND> {
+pub(crate) fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
 }
 

@@ -97,6 +97,8 @@ pub const T_SWITCH_SHOW: usize = 46;
 pub const T_DRAG: usize = 47;
 const T_TRAY_BLINK: usize = 48;
 pub const T_WORDS: usize = 50;
+/// 剪贴板图片悬停 180ms 后弹出岛下大图预览
+pub const T_ISLE_PREVIEW: usize = 53;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -2336,6 +2338,9 @@ impl App {
             self.publish_displays();
             self.anim();
         }
+        if !self.game.active && !self.any_full() {
+            self.flush_pending_clip_img();
+        }
         if settings_changed || game_changed || self.capture_paused.is_none() {
             notify::preview::watch(&self.cfg, !self.game.active);
         }
@@ -2786,6 +2791,7 @@ impl App {
                     || self.rest.iter().any(|v| v.pop.is_some() || v.sub.is_some()) {
                     return self.timer(id, 5000);
                 }
+                self.isle_preview_trim();
                 self.g.relax();
                 // 只有常规清理才压缩堆和工作集，避免窗口缓存过期时再次换出页面。
                 if id == T_TRIM {
@@ -2845,6 +2851,7 @@ impl App {
             Ev::Timer(T_CALDAV) => { self.calendar_tick(); }
             Ev::Timer(T_SAVE) => { self.untimer(T_SAVE); if self.cfg_unsaved { self.save_cfg(); } }
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
+            Ev::Timer(T_ISLE_PREVIEW) => { self.untimer(T_ISLE_PREVIEW); self.isle_preview_show(); }
             Ev::Timer(T_FLASH) => {
                 self.untimer(T_FLASH);
                 self.flash_timer();
@@ -3362,6 +3369,10 @@ impl App {
                 if changed { self.dirty_docks(); }
             }
             NOTE_CLIP => { self.plugins.signal("clipboard.changed","{}"); self.isle_clip(); }
+            NOTE_CLIP_IMG => self.isle_clip_img_ready(),
+            NOTE_CLIP_COPIED => self.say(0xE8C8, 0x30D158, t!("island.copied"), ""),
+            NOTE_CLIP_COPY_FAIL => self.isle_clip_copy_failed(),
+            NOTE_CLIP_PREVIEW => self.isle_preview_ready(),
             NOTE_LOCK=>self.plugins.signal("system.lock","{}"),
             NOTE_UNLOCK=>self.plugins.signal("system.unlock","{}"),
             NOTE_RESUME=>{self.refresh_headsets(); self.plugins.signal("system.resume","{}");}
@@ -3606,6 +3617,17 @@ mod tests {
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn isle_preview_timer_id_is_distinct_from_ui_boost_and_flash_timers() {
+        use super::{T_FLASH, T_ISLE, T_ISLE_PREVIEW, T_UI_BOOST};
+        let ids = [T_ISLE_PREVIEW, T_UI_BOOST, T_ISLE, T_FLASH, crate::capture_offer::TIMER];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j], "timer ID collision between slots {i} and {j}");
+            }
+        }
+    }
 
     #[test]
     fn apps_inbox_discards_closed_sessions_and_waits_for_shell() {

@@ -50,6 +50,8 @@ const JOB_PAGE: usize = 5;
 const CLIP_MAX: usize = 20;
 const PIN_MAX: usize = 10;
 const CLIP_LIFE: u64 = 8 * 3600;
+const CLIP_IMG_BUDGET: usize = 24 << 20;
+const CLIP_IMG_HARD_CAP: usize = 48 << 20;
 /// 排着队的提示过了这么久（秒）就不再弹
 const STALE: u64 = 10;
 const GREEN: u32 = 0x30D158;
@@ -76,10 +78,112 @@ pub enum A { Timer, Watch, Job(usize), Music(usize), Plug(usize), Privacy, Shelf
 #[derive(Clone, PartialEq, Debug)]
 struct Job { win: isize, name: String, pct: f32, state: u32 }
 
-/// 一条复制过的文字
-pub struct Clip { pub text: String, at: Instant, pin: bool, kind: Kind }
 pub const CLIPS_KEY: &str = ":island-clips";
-impl Clip { pub fn new(text: String) -> Clip { Clip { kind: smart::kind(&text), text, at: Instant::now(), pin: false } } }
+static NEXT_CLIP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 剪贴板图片内容（附带单调唯一编号用于 GPU 缩略图缓存键，Arc<Vec<u8>> 零拷贝共享）
+#[derive(Clone)]
+pub struct ClipImage {
+    pub id: u64,
+    pub hash: u64,
+    pub w: u32,
+    pub h: u32,
+    pub png: std::sync::Arc<Vec<u8>>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_px: std::sync::Arc<Vec<u8>>,
+}
+
+/// 复制失败等待重试的内容
+#[derive(Clone)]
+enum ClipRetry {
+    Text(String),
+    Image(std::sync::Arc<Vec<u8>>),
+}
+
+/// 一条复制过的文字或图片（均带单调唯一编号与捕获顺序，防止异步图片解码晚到插队）
+pub struct Clip { pub id: u64, pub order: u64, pub text: String, pub image: Option<ClipImage>, at: Instant, pin: bool, kind: Kind }
+impl Clip {
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn new(text: String) -> Clip {
+        Self::new_ordered(text, tasks::next_clip_order())
+    }
+    pub fn new_ordered(text: String, order: u64) -> Clip {
+        let id = NEXT_CLIP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Clip { id, order, kind: smart::kind(&text), text, image: None, at: Instant::now(), pin: false }
+    }
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn from_image(img: tasks::ClipImg) -> Clip {
+        Self::from_image_ordered(img, tasks::next_clip_order())
+    }
+    pub fn from_image_ordered(img: tasks::ClipImg, order: u64) -> Clip {
+        let id = NEXT_CLIP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let text = format!("{} × {}", img.w, img.h);
+        Clip {
+            id,
+            order,
+            text,
+            image: Some(ClipImage {
+                id,
+                hash: img.hash,
+                w: img.w,
+                h: img.h,
+                png: img.png,
+                thumb_w: img.thumb_w,
+                thumb_h: img.thumb_h,
+                thumb_px: img.thumb_px,
+            }),
+            at: Instant::now(),
+            pin: false,
+            kind: Kind::Text,
+        }
+    }
+    fn same_content(&self, other: &Clip) -> bool {
+        match (&self.image, &other.image) {
+            // 先比缩略图哈希和尺寸快速短路，再精确比对 PNG 字节避免高清细节差异图误去重
+            (Some(a), Some(b)) => a.hash == b.hash && a.w == b.w && a.h == b.h && a.png == b.png,
+            (None, None) => self.text == other.text,
+            _ => false,
+        }
+    }
+}
+
+/// 插入剪贴板历史：按捕获顺序排位、按内容去重并保留固定状态、限制总条数与图片内存软/硬预算
+fn push_clip(v: &mut Vec<Clip>, mut c: Clip) {
+    if let Some(k) = v.iter().position(|x| x.same_content(&c)) {
+        let old = v.remove(k);
+        c.pin = old.pin;
+        c.order = c.order.max(old.order);
+    }
+    let pins = v.iter().take_while(|x| x.pin).count();
+    let at = if c.pin {
+        v[..pins].iter().position(|x| x.order <= c.order).unwrap_or(pins)
+    } else {
+        pins + v[pins..].iter().position(|x| x.order <= c.order).unwrap_or(v.len() - pins)
+    };
+    let new_id = c.id;
+    v.insert(at, c);
+    v.truncate(CLIP_MAX);
+    let img_total = |v: &[Clip]| v.iter().filter_map(|x| x.image.as_ref().map(|i| i.png.len())).sum::<usize>();
+    // 超过软预算时优先淘汰最旧的未固定图片（保留刚刚新复制的那一张）
+    while img_total(v) > CLIP_IMG_BUDGET {
+        let Some(drop_idx) = v.iter().rposition(|x| !x.pin && x.image.is_some() && x.id != new_id) else { break };
+        v.remove(drop_idx);
+    }
+    // 若大量固定大图仍突破硬上限，兜底淘汰最旧的非当前固定图片以防内存无界增长
+    while img_total(v) > CLIP_IMG_HARD_CAP {
+        let Some(drop_idx) = v.iter().rposition(|x| x.image.is_some() && x.id != new_id) else { break };
+        v.remove(drop_idx);
+    }
+}
+
+fn fmt_bytes(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (n / 1024).max(1))
+    }
+}
 
 /// 与窗口无关的状态：换材质、换缩放重建窗口时不丢
 #[derive(Default)]
@@ -100,8 +204,10 @@ pub struct Isle {
     pick: Vec<String>,
     undo: Vec<String>,
     gone: Vec<String>,
-    /// 没复制成功的文字
-    again: Option<String>,
+    /// 没复制成功的文字或图片
+    again: Option<ClipRetry>,
+    /// 全屏/游戏期间暂存的纯图片剪贴板序号：(seq, order, hist_gen, img_gen)
+    pending_clip_img: Option<(u32, u64, u64, u64)>,
     /// 已经有倒计时，又想开一个这么久的（秒）：等主人决定
     ask: Option<u32>,
     /// 自定义倒计时的分钟数，0 是还没调过
@@ -141,6 +247,12 @@ impl Isle {
 
 #[derive(PartialEq)]
 enum PageKey { Activity(A), Message(Instant), Volume, Power }
+
+fn preview_image_size(ow: u32, oh: u32) -> (f32, f32) {
+    let (w, h) = (ow.max(1) as f32, oh.max(1) as f32);
+    let fit = (320.0 / w).min(200.0 / h).min(1.0);
+    (w * fit, h * fit)
+}
 
 fn seek_at(track: R, x: f32) -> f32 { ((x - track.x) / track.w).clamp(0., 1.) }
 
@@ -205,6 +317,11 @@ pub struct Island {
     grab: Option<(i32, i32, Do)>,
     /// 换页时的淡入
     go: motion::Fade<PageKey>,
+    /// 图片剪贴板悬停 180ms 后的岛下大图预览浮窗（鼠标穿透、不抢焦点）
+    pub preview: Option<Surface>,
+    hover_clip_id: Option<u64>,
+    preview_pending_id: Option<u64>,
+    preview_bmp: Option<(u64, ID2D1Bitmap, u32, u32, usize)>,
 }
 
 impl Island {
@@ -224,7 +341,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -232,7 +349,17 @@ impl Island {
     /// 大小没变，但正在换页
     pub fn turning(&self) -> bool { self.pending_layout.is_some() || self.go.active() }
     /// 画布重建时释放设备相关的图像
-    pub fn forget_resources(&mut self) { self.resources = Default::default(); self.motion_layer = None; }
+    pub fn forget_resources(&mut self) {
+        self.resources = Default::default();
+        self.motion_layer = None;
+        self.preview_bmp = None;
+        self.hover_clip_id = None;
+        self.preview_pending_id = None;
+        tasks::cancel_preview_decode();
+        if let Some(s) = &self.preview {
+            if s.shown.get() { s.show(false); }
+        }
+    }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
     /// 正要变成的大小
     pub fn size(&self) -> (f32, f32) { self.to }
@@ -483,7 +610,9 @@ impl App {
             || hush_list(self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_NOJOB).unwrap_or("")).iter().any(|x| same_app(x.0, &w.exe, &w.aumid))
     }
     /// 只读取当前提供者的功能开关和外观。
-    fn feat(&self, k: &str) -> bool { self.plugins.isle().and_then(|p| p.ext.island.as_ref()).is_some_and(|i| i.enabled(k)) }
+    pub(crate) fn feat(&self, k: &str) -> bool { self.plugins.isle().and_then(|p| p.ext.island.as_ref()).is_some_and(|i| i.enabled(k)) }
+    pub(crate) fn hist_img_on(&self) -> bool { self.feat("hist") && self.feat("hist_img") }
+    pub(crate) fn defer_clip_img_capture(&self) -> bool { self.game.active || self.any_full() }
 
     /// 当前的活动，重要的在前；末尾总有一个工具页
     fn acts(&self) -> Vec<A> {
@@ -785,7 +914,11 @@ impl App {
             self.reset_notices();
             // Preserve publisher activities, timers and the user's file shelf. A new
             // provider never inherits a previous provider's input or clipboard history.
+            tasks::bump_clip_hist_gen();
             self.isle.clips.clear();
+            self.isle.again = None;
+            self.isle.pending_clip_img = None;
+            self.isle_preview_hide();
             self.isle.notes = Default::default();
             self.isle.ask = None;
             self.isle.leaf = 0;
@@ -814,7 +947,9 @@ impl App {
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 关闭截图预览时释放图片，保留其他功能需要的剪贴板监听。
         if !want || !self.cfg.isle_shots {
+            crate::capture_offer::cancel_pending_reads();
             self.offer = Default::default();
+            if !self.hist_img_on() { tasks::clear_shared_clip_image_cache(); }
             self.untimer(crate::capture_offer::TIMER);
             if self.island.as_ref().is_some_and(Island::offering) {
                 self.untimer(T_FLASH);
@@ -824,7 +959,23 @@ impl App {
         self.sync_clip_watch();
         self.sync_headsets();
         self.sync_notices();
-        if !self.feat("hist") { self.isle.clips.clear(); }
+        if !self.feat("hist") {
+            tasks::bump_clip_hist_gen();
+            self.isle.clips.clear();
+            self.isle.again = None;
+            self.isle.pending_clip_img = None;
+            self.isle_preview_hide();
+        } else if !self.hist_img_on() {
+            let n = self.isle.clips.len();
+            self.isle.clips.retain(|c| c.image.is_none());
+            if matches!(self.isle.again, Some(ClipRetry::Image(_))) {
+                self.isle.again = None;
+            }
+            self.isle.pending_clip_img = None;
+            tasks::clear_clip_img_tasks();
+            if !self.cfg.isle_shots { tasks::clear_shared_clip_image_cache(); }
+            if self.isle.clips.len() != n { self.isle_preview_hide(); }
+        }
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
         self.isle_progress();
@@ -835,6 +986,186 @@ impl App {
         if want && self.full && self.cfg.isle_fullscreen { self.isle_top(); }
     }
 
+    #[cfg(feature = "shot")]
+    pub fn open_island_clips(&mut self) {
+        if self.away() { return self.home(|a| a.open_island_clips()); }
+        if self.island.is_none() || !self.feat("hist") { return; }
+        self.isle_preview_hide();
+        (self.isle.page, self.isle.leaf) = (Some(A::Clips), 0);
+        if let Some(i) = &mut self.island {
+            (i.open, i.flash, i.peek) = (true, None, false);
+        }
+        self.untimer(T_ISLE);
+        self.island_update();
+        self.anim();
+        self.isle_show();
+    }
+
+    /// 隐藏并释放图片剪贴板悬停大图预览位图与在途解码
+    pub(crate) fn isle_preview_hide(&mut self) {
+        self.untimer(T_ISLE_PREVIEW);
+        tasks::cancel_preview_decode();
+        if let Some(i) = &mut self.island {
+            i.hover_clip_id = None;
+            i.preview_pending_id = None;
+            i.preview_bmp = None;
+            if let Some(s) = &i.preview {
+                if s.shown.get() { s.show(false); }
+            }
+        }
+    }
+
+    /// 历史列表变化、定时过期或帧重绘后，按当前指针位置重新校验悬停条目身份；不匹配则立即隐藏预览并取消旧解码
+    fn sync_hover_clip_preview(&mut self) {
+        let Some(cur_hover) = self.island.as_ref().and_then(|i| {
+            if i.hover_clip_id.is_some() || i.preview_pending_id.is_some() || i.preview.as_ref().is_some_and(|s| s.shown.get()) {
+                Some(i.hover_clip_id)
+            } else {
+                None
+            }
+        }) else { return };
+        let on_clips = self.stage().0 == A::Clips;
+        if self.full || !on_clips || !self.island.as_ref().is_some_and(|i| i.open && !i.moving()) {
+            self.isle_preview_hide();
+            return;
+        }
+        let frame_pending = self.plugins.isle().is_some_and(|p| !p.js.is_empty())
+            && !self.plugins.island_frame().is_some_and(|f| f.rev == self.plugins.island_rev);
+        if frame_pending && self.island.as_ref().is_some_and(|i| i.hits.is_empty()) {
+            // 提供者刷新过渡帧暂清空了点击区；只要该图片条目仍在历史中就保留悬停，待新帧绘制后再按真实命中区复核
+            let still_exists = cur_hover.is_some_and(|id| self.isle.clips.iter().any(|c| c.id == id && c.image.is_some()));
+            if !still_exists { self.isle_preview_hide(); }
+            return;
+        }
+        let over_img = self.island.as_ref().and_then(|i| {
+            let m = i.mouse?;
+            match i.hit(m)? {
+                Do::Clip(k) => self.isle.clips.get(k).filter(|c| c.image.is_some()).map(|c| c.id),
+                _ => None,
+            }
+        });
+        if cur_hover != over_img || over_img.is_none() {
+            self.isle_preview_hide();
+        }
+    }
+
+    /// 空闲内存回收时丢弃已隐藏的大图预览独立 Surface 与过期共享解码缓存
+    pub(crate) fn isle_preview_trim(&mut self) {
+        tasks::evict_expired_shared_clip_image(std::time::Duration::from_secs(5));
+        if let Some(i) = &mut self.island {
+            if i.hover_clip_id.is_none() && i.preview_pending_id.is_none() && i.preview.as_ref().is_some_and(|s| !s.shown.get()) {
+                i.preview = None;
+                i.preview_bmp = None;
+            }
+        }
+    }
+
+    /// 后台悬停大图解码完成后回到界面线程上传位图并绘制预览窗
+    pub fn isle_preview_ready(&mut self) {
+        if self.away() { return self.home(|a| a.isle_preview_ready()); }
+        let Some(r) = tasks::take_ready_preview() else { return };
+        if let Some(i) = &mut self.island {
+            if i.preview_pending_id == Some(r.img_id) {
+                i.preview_pending_id = None;
+            }
+        }
+        if self.full
+            || self.stage().0 != A::Clips
+            || !self.island.as_ref().is_some_and(|i| i.open && !i.moving() && i.hover_clip_id == Some(r.clip_id))
+        {
+            return;
+        }
+        let Some(bmp) = self.g.bitmap_wh(r.pw, r.ph, &r.px) else { return self.isle_preview_hide() };
+        if let Some(i) = &mut self.island {
+            i.preview_pending_id = None;
+            i.preview_bmp = Some((r.img_id, bmp, r.ow, r.oh, r.byte_len));
+        }
+        self.isle_preview_show();
+    }
+
+    /// 悬停 180ms 后在灵动岛下方紧贴弹出等比大图预览（鼠标穿透、不抢焦点；未缓存位图走后台线程解码）
+    pub(crate) fn isle_preview_show(&mut self) {
+        if self.away() { return self.home(|a| a.isle_preview_show()); }
+        if self.full || self.stage().0 != A::Clips || !self.island.as_ref().is_some_and(|i| i.open && !i.moving()) {
+            return self.isle_preview_hide();
+        }
+        let Some(clip_id) = self.island.as_ref().and_then(|i| i.hover_clip_id) else { return self.isle_preview_hide() };
+        let Some((k, img)) = self.isle.clips.iter().enumerate()
+            .find_map(|(k, c)| (c.id == clip_id).then(|| c.image.as_ref().map(|img| (k, img.clone()))).flatten())
+        else {
+            return self.isle_preview_hide();
+        };
+        let scale = self.scale;
+        let notch = self.notch();
+        let (isle_y, screen, ctl) = (self.isle_y(), self.screen, self.ctl);
+        let max_px_w = (320.0 * scale).round().max(1.0) as u32;
+        let max_px_h = (200.0 * scale).round().max(1.0) as u32;
+        let g = &self.g;
+        let Some(i) = &mut self.island else { return };
+        if i.preview_bmp.as_ref().map(|b| b.0) != Some(img.id) {
+            i.preview_bmp = None;
+            if let Some(s) = &i.preview {
+                if s.shown.get() { s.show(false); }
+            }
+            if i.preview_pending_id != Some(img.id) {
+                i.preview_pending_id = Some(img.id);
+                tasks::request_preview_decode(clip_id, img.id, img.w, img.h, img.png.clone(), max_px_w, max_px_h, ctl);
+            }
+            return;
+        }
+        let Some((_, ref bmp, ow, oh, byte_len)) = i.preview_bmp else { return self.isle_preview_hide() };
+        if i.preview.is_none() {
+            let Ok(surf) = Surface::bare(SURF_CLASS, false, scale) else { return };
+            surf.pass();
+            i.preview = Some(surf);
+        }
+        let Some(surf) = &mut i.preview else { return };
+        // 等比适配 320×200 逻辑像素内（统一缩放比例、小图不放大，细长图靠卡片留白保证最小高度）
+        let (dw, dh) = preview_image_size(ow, oh);
+        let img_box_h = dh.max(24.0);
+        const PAD: f32 = 14.0;
+        const CAP_H: f32 = 24.0;
+        let cw = (dw + 16.0).max(152.0);
+        let ch = img_box_h + 12.0 + CAP_H;
+        let (sw, sh) = (cw + 2.0 * PAD, ch + 2.0 * PAD);
+        let (pw, ph) = ((sw * scale).round() as i32, (sh * scale).round() as i32);
+
+        // 水平居中对齐所悬停卡片，垂直紧贴灵动岛胶囊下沿 6px，同时钳位在当前显示器工作区范围内
+        let anchor_lx = i.hits.iter().find(|h| h.1 == Do::Clip(k)).map(|h| h.0.x + h.0.w / 2.0).unwrap_or(i.surf.w as f32 / scale / 2.0);
+        let center_px = i.surf.x + (anchor_lx * scale).round() as i32;
+        let px = (center_px - pw / 2).clamp(screen.left + 8, (screen.right - pw - 8).max(screen.left + 8));
+        let off = if notch { 0 } else { (isle_y * scale).round() as i32 - (2.0 * scale) as i32 };
+        let lead = off.max(0) as f32 / scale;
+        let cap_bot = i.surf.y + ((if notch { 0.0 } else { 2.0 + lead } + i.cur.1) * scale).round() as i32;
+        let py = (cap_bot + (6.0 * scale).round() as i32 - (PAD * scale).round() as i32)
+            .clamp(screen.top + 4, (screen.bottom - ph - 4).max(screen.top + 4));
+        surf.place(px, py, pw, ph);
+
+        let caption = format!("{ow} × {oh}  ·  {}", fmt_bytes(byte_len));
+        let card = R::new(PAD, PAD, cw, ch);
+        let img_r = R::new(card.x + (cw - dw) / 2.0, card.y + 8.0 + (img_box_h - dh) / 2.0, dw, dh);
+        let cap_r = R::new(card.x + 8.0, card.y + img_box_h + 10.0, cw - 16.0, CAP_H);
+        let img_rad = 8.0_f32.min(dw / 2.0).min(dh / 2.0);
+        surf.draw(g, |g| {
+            if let Some(path) = g.round(card, 14.0) {
+                if g.shadow > 0.0 {
+                    for step in (1..=6).rev() {
+                        g.line_path(&path, rgba(0, 0.11 * g.shadow / 6.0), step as f32 * 2.5);
+                    }
+                }
+                g.path(&path, rgba(0x0E1015, 0.96));
+                g.line_path(&path, rgba(0xFFFFFF, 0.14), 1.0);
+            }
+            g.fill(img_r, img_rad, rgba(0xFFFFFF, 0.06));
+            g.image_round(bmp, img_r, img_rad);
+            if dw >= 2.0 && dh >= 2.0 {
+                g.stroke(img_r.inset(0.4), (img_rad - 0.4).max(0.0), rgba(0xFFFFFF, 0.12), 0.8);
+            }
+            g.text(&caption, cap_r, 11.5, false, Al::C, rgba(0xFFFFFF, 0.72));
+        });
+        if !surf.shown.get() { surf.show(true); }
+    }
+
     pub fn focus_activity(&mut self,id:&str)->bool {
         let Some(a)=self.acts().into_iter().find(|a|self.act_key(*a).as_deref()==Some(id)) else {return false};
         self.isle_do(Do::Page(a));
@@ -843,6 +1174,7 @@ impl App {
     pub(crate) fn island_full_changed(&mut self) {
         if self.island.is_none() { return; }
         if self.full {
+            self.isle_preview_hide();
             self.reset_notices();
             self.untimer(T_ISLE);
             if !self.cfg.isle_fullscreen {
@@ -861,6 +1193,7 @@ impl App {
             self.isle.context = self.island_context();
             self.island_update();
             self.isle_top();
+            self.flush_pending_clip_img();
         }
     }
     /// 内容变化后重新计算目标尺寸并重绘
@@ -976,6 +1309,7 @@ impl App {
         if !going { i.last = None; }
         // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
         if !i.moving() { self.island_draw(); }
+        self.sync_hover_clip_preview();
         if self.island_gap() != was { self.draw_bar(); }
     }
     /// 现在调音量，岛会不会显示；条件和 island_flash 里的一致，只在主位上调用
@@ -1031,7 +1365,19 @@ impl App {
     /// 复制文字，按真实结果提示
     fn isle_copy(&mut self, t: String, done: &str) {
         if tasks::copy_text(&t) { return self.say(0xE8C8, GREEN, done, ""); }
-        self.isle.again = Some(t);
+        self.isle.again = Some(ClipRetry::Text(t));
+        self.isle_failed(Do::Again);
+    }
+    /// 异步将图片 1:1 写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
+    fn isle_copy_image(&mut self, png: std::sync::Arc<Vec<u8>>) {
+        tasks::copy_image_async(png, self.ctl);
+    }
+    /// 后台图片写回剪贴板失败后，在界面线程弹出可重试提示
+    pub fn isle_clip_copy_failed(&mut self) {
+        if self.away() { return self.home(|a| a.isle_clip_copy_failed()); }
+        let Some(png) = tasks::take_failed_clip_img() else { return };
+        if !self.hist_img_on() { return; }
+        self.isle.again = Some(ClipRetry::Image(png));
         self.isle_failed(Do::Again);
     }
     fn isle_failed(&mut self, again: Do) { self.island_flash(Flash::Msg(0xE783, RED, t!("island.copy.fail").into(), t!("island.copy.retry").into(), Some(Act::Isle(again)))); }
@@ -1105,7 +1451,11 @@ impl App {
             // 复制过的文字不久留
             let n = self.isle.clips.len();
             self.isle.clips.retain(|c| c.pin || c.at.elapsed().as_secs() < CLIP_LIFE);
-            if self.isle.clips.len() != n { self.island_update(); }
+            if self.isle.clips.len() != n {
+                self.sync_hover_clip_preview();
+                self.island_update();
+                self.sync_hover_clip_preview();
+            }
         }
     }
     pub fn privacy_ready(&mut self) {
@@ -1144,29 +1494,97 @@ impl App {
         if self.island.as_ref().is_some_and(|i| i.open) && self.stage().0 == A::Sound { self.island_update(); }
     }
     pub fn isle_dnd(&mut self) {
-        if self.cfg.dnd { self.reset_notices(); self.island_update(); }
+        if self.cfg.dnd {
+            crate::capture_offer::cancel_pending_reads();
+            self.offer = Default::default();
+            self.untimer(crate::capture_offer::TIMER);
+            if !self.hist_img_on() { tasks::clear_shared_clip_image_cache(); }
+            if self.island.as_ref().is_some_and(Island::offering) {
+                self.untimer(T_FLASH);
+                self.isle_flash_end();
+            }
+            self.reset_notices();
+            self.island_update();
+        }
         if self.feat("dnd") { let on = self.cfg.dnd; self.say(0xE7ED, 0xBF5AF2, if on { t!("island.dnd.on") } else { t!("island.dnd.off") }, ""); }
     }
-    /// 复制了网址：点一下打开
-    pub fn isle_clip(&mut self) {
-        // 密码管理器等声明「不要记录」的内容，历史和链接提示都不碰
-        self.offer_begin();
-        if !self.feat("hist") && !self.feat("clip") {return;}
-        let Some(t) = tasks::clip_note() else { return };
-        if self.feat("hist") {
-            let v = &mut self.isle.clips;
-            let mut c = Clip::new(t.clone());
-            if let Some(k) = v.iter().position(|c| c.text == t) { c.pin = v.remove(k).pin; }
-            let k = if c.pin { 0 } else { v.iter().take_while(|c| c.pin).count() };
-            v.insert(k, c);
-            v.truncate(CLIP_MAX);
-            if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
+    /// 退出游戏或全屏后补捕期间最后一张尚未被覆盖的剪贴板图片
+    pub(crate) fn flush_pending_clip_img(&mut self) {
+        if self.defer_clip_img_capture() { return; }
+        let Some((seq, order, hist_gen, img_gen)) = self.isle.pending_clip_img.take() else { return };
+        if !self.hist_img_on()
+            || hist_gen != tasks::current_clip_hist_gen()
+            || img_gen != tasks::current_clip_img_gen()
+            || tasks::clip_seq() != seq
+            || tasks::is_self_clip_seq(seq)
+        {
+            return;
         }
-        if !self.feat("clip") { return; }
-        let t = t.lines().next().unwrap_or("").trim().to_string();
-        if !smart::is_link(&t) { return; }
-        let host = t.split('/').nth(2).unwrap_or("").to_string();
-        self.island_flash(Flash::Msg(0xE71B, 0x0A84FF, t!("island.link").into(), host, Some(Act::Launch(t, String::new()))));
+        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, false, true, false, self.ctl);
+    }
+    /// 剪贴板更新：仅做非阻塞格式检查后交由后台线程读取文字或解码图片，与 5 秒截图预览按序号共享解码结果；
+    /// 游戏/全屏期间不立即做大图转码，仅记录纯图片序号待退出后补捕。
+    pub fn isle_clip(&mut self) {
+        self.offer_begin();
+        self.isle.pending_clip_img = None;
+        let want_hist = self.feat("hist");
+        let want_img = self.hist_img_on();
+        let want_link = self.feat("clip");
+        if !want_hist && !want_link { return; }
+        let seq = tasks::clip_seq();
+        if tasks::is_self_clip_seq(seq) || !tasks::has_any_clip_format(want_img) { return; }
+        let order = tasks::next_clip_order();
+        let hist_gen = tasks::current_clip_hist_gen();
+        let img_gen = tasks::current_clip_img_gen();
+        let defer_img = want_img && self.defer_clip_img_capture();
+        if defer_img {
+            let has_text = unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(13) }.is_ok();
+            if has_text {
+                tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, false, want_link, self.ctl);
+            } else {
+                self.isle.pending_clip_img = Some((seq, order, hist_gen, img_gen));
+            }
+            return;
+        }
+        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, want_img, want_link, self.ctl);
+    }
+    /// 后台剪贴板文字读取或图片解码完成，按捕获顺序和代次安全回 UI 线程入库
+    pub fn isle_clip_img_ready(&mut self) {
+        if self.away() { return self.home(|a| a.isle_clip_img_ready()); }
+        let items = tasks::drain_ready_clips();
+        if items.is_empty() { return; }
+        let cur_gen = tasks::current_clip_hist_gen();
+        let cur_img_gen = tasks::current_clip_img_gen();
+        let mut changed = false;
+        for item in items {
+            let hist_ok = item.want_hist && self.feat("hist") && item.hist_gen == cur_gen;
+            match item.payload {
+                tasks::ReadyClipPayload::Text(t) => {
+                    if hist_ok {
+                        push_clip(&mut self.isle.clips, Clip::new_ordered(t.clone(), item.order));
+                        changed = true;
+                    }
+                    if item.want_link && self.feat("clip") {
+                        let first = t.lines().next().unwrap_or("").trim().to_string();
+                        if smart::is_link(&first) {
+                            let host = first.split('/').nth(2).unwrap_or("").to_string();
+                            self.island_flash(Flash::Msg(0xE71B, 0x0A84FF, t!("island.link").into(), host, Some(Act::Launch(first, String::new()))));
+                        }
+                    }
+                }
+                tasks::ReadyClipPayload::Image(img) => {
+                    if item.want_img && self.hist_img_on() && item.hist_gen == cur_gen && item.img_gen == cur_img_gen {
+                        push_clip(&mut self.isle.clips, Clip::from_image_ordered(img, item.order));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.sync_hover_clip_preview();
+            if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
+            self.sync_hover_clip_preview();
+        }
     }
     /// 应用在任务栏上报告的进度（下载、复制、安装、转码……）
     pub fn isle_progress(&mut self) {
@@ -1354,11 +1772,12 @@ impl App {
             Do::Watch => { let p = s.passed(); s.watch = Some(match s.watch { None => (0.0, Some(Instant::now())), Some((_, Some(_))) => (p.unwrap_or(0.0), None), Some((a, None)) => (a, Some(Instant::now())) }); }
             Do::WatchStop => s.watch = None,
             Do::Browse => return self.browse_island(),
-            Do::Page(a) | Do::Side(a) => { (s.page, s.leaf) = (Some(a), 0); self.isle_show(); }
+            Do::Page(a) | Do::Side(a) => { (s.page, s.leaf) = (Some(a), 0); self.isle_preview_hide(); self.isle_show(); }
             Do::Leaf(next) => {
                 let (n, per) = match self.stage().0 { A::Shelf => (self.isle.shelf.len(), SHELF_PAGE), A::Clips => (self.isle.clips.len(), CLIP_PAGE), _ => (self.isle.jobs.len() + self.isle.past.len(), JOB_PAGE) };
                 let (_, at, all) = smart::leaf(n, per, self.isle.leaf);
                 self.isle.leaf = if next { (at + 1).min(all - 1) } else { at.saturating_sub(1) };
+                self.isle_preview_hide();
             }
             Do::Lead(a) => {
                 let k = self.act_key(a);
@@ -1460,9 +1879,19 @@ impl App {
             Do::Unclear => s.shelf = std::mem::take(&mut s.undo),
             Do::Unfile(k) => if k < s.shelf.len() { let f = s.shelf.remove(k); s.pick.retain(|x| *x != f); self.icons.drop_shelf(&s.shelf); },
             Do::Mark(k) => if let Some(f) = s.shelf.get(k) { if s.pick.contains(f) { s.pick.retain(|x| x != f); } else { s.pick.push(f.clone()); } },
-            Do::Clip(k) => { let Some(t) = s.clips.get(k).map(|c| c.text.clone()) else { return }; return self.isle_copy(t, t!("island.copied")); }
+            Do::Clip(k) => {
+                let Some(item) = s.clips.get(k).map(|c| match &c.image {
+                    Some(img) => ClipRetry::Image(img.png.clone()),
+                    None => ClipRetry::Text(c.text.clone()),
+                }) else { return };
+                self.isle_preview_hide();
+                return match item {
+                    ClipRetry::Text(t) => self.isle_copy(t, t!("island.copied")),
+                    ClipRetry::Image(png) => self.isle_copy_image(png),
+                };
+            }
             Do::ClipDo(k) => {
-                let Some((t, kind)) = s.clips.get(k).map(|c| (c.text.trim().to_string(), c.kind)) else { return };
+                let Some((t, kind)) = s.clips.get(k).filter(|c| c.image.is_none()).map(|c| (c.text.trim().to_string(), c.kind)) else { return };
                 match kind {
                     Kind::Link => tasks::launch(&t, ""),
                     // 只在文件夹里指出来，不直接运行
@@ -1478,10 +1907,18 @@ impl App {
                 c.pin ^= true;
                 let at = if c.pin { 0 } else { pins - 1 };
                 s.clips.insert(at, c);
+                self.isle_preview_hide();
             },
-            Do::ClipDel(k) => if k < s.clips.len() { s.clips.remove(k); },
-            Do::Again => { if let Some(t) = s.again.take() { self.isle_copy(t, t!("island.copied")); } return; }
-            Do::ClearClips => s.clips.clear(),
+            Do::ClipDel(k) => if k < s.clips.len() { s.clips.remove(k); s.again = None; self.isle_preview_hide(); },
+            Do::Again => {
+                match s.again.take() {
+                    Some(ClipRetry::Text(t)) => self.isle_copy(t, t!("island.copied")),
+                    Some(ClipRetry::Image(png)) => self.isle_copy_image(png),
+                    None => {}
+                }
+                return;
+            }
+            Do::ClearClips => { tasks::bump_clip_hist_gen(); s.clips.clear(); s.again = None; self.isle_preview_hide(); },
             Do::Shot => { self.offer_save(false); return; }
             Do::Go => {
                 let keep = s.keep;
@@ -1576,6 +2013,7 @@ impl App {
         let logos: Vec<_> = if act==A::Notes && provider.is_some_and(|p|p.may("notifications")) {
             self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
         } else { vec![] };
+        let clip_range = if act == A::Clips { smart::leaf(self.isle.clips.len(), CLIP_PAGE, self.isle.leaf).0 } else { 0..0 };
         let (hh, y) = (self.isle_h(), self.isle_y());
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
@@ -1675,7 +2113,8 @@ impl App {
             _ => frame.and_then(|f| f.radius).map_or(rad, |n| n.min(r.h/2.0))
         };
         let mut neck = 7.0 + 9.0 * p;
-        i.resources.refresh(g,provider,frame);
+        let clip_page = &st.clips[clip_range];
+        i.resources.refresh(g,provider,frame,clip_page);
         let resources = &i.resources;
         let (white, dim, faint) = (rgba(0xFFFFFF, 1.0), rgba(0xFFFFFF, 0.6), rgba(0xFFFFFF, 0.18));
         let color = |f:&plugin::Frame| rgba(f.bg.unwrap_or(0),f.opacity.unwrap_or(if f.bg.is_some(){0.98}else{0.97}));
@@ -1742,7 +2181,7 @@ impl App {
                     return;
                 }
                 let color = v.color.map_or(vol, |c| rgba(c, 1.));
-                resources.paint(g,owner,a,v,q,radius,s,&logos,|g,q| beats(g,q,color),pic);
+                resources.paint(g,owner,a,v,q,radius,s,&logos,clip_page,|g,q| beats(g,q,color),pic);
             }
         };
         let part = |g:&Gfx, a:A, r:R, k:f32, slot:Option<&plugin::Part>| {
@@ -1966,6 +2405,7 @@ impl App {
                             for &(index,rect) in &f.shell.logos {
                                 if let (Some(q),Some(logo))=(chrome::region(region,rect,1.),logos.get(index)) {logo.draw(g,q);}
                             }
+                            let mut drawn_controls: Vec<(R, Do)> = Vec::new();
                             for c in f.controls.iter().filter(|c| interactive || preview.is_some() && c.bind == "seek" || c.bind == "volume") {
                                 let [cx,cy,w,h]=c.rect;
                                 let q=R::new(region.x+cx,region.y+cy,w.min(region.w-cx),h.min(region.h-cy));
@@ -1985,11 +2425,18 @@ impl App {
                                 if let (Do::Seek, Some(p)) = (d, preview) {
                                     surface::draw_seek(g, &f.body, c.rect, q, p, base, vol);
                                 }
+                                drawn_controls.push((q, d));
+                            }
+                            let top_over = if interactive { drawn_controls.iter().rposition(|(q, _)| over(*q)) } else { None };
+                            for (idx, (q, d)) in drawn_controls.into_iter().enumerate() {
                                 // 沿用旧画面预览进度，不恢复旧按钮的点击区域。
-                                if (interactive && over(q)) || d == Do::Vol && (i.slide.is_some() || over(q)) {
-                                    g.fill(q,8.,faint);
+                                if top_over == Some(idx) {
+                                    let (rad, tint) = if matches!(d, Do::Clip(_)) { (11., rgba(0xFFFFFF, 0.10)) } else { (8., faint) };
+                                    g.fill(q, rad, tint);
+                                } else if d == Do::Vol && (i.slide.is_some() || (!interactive && over(q))) {
+                                    g.fill(q, 8., faint);
                                 }
-                                if interactive { hits.push((q,d)); }
+                                if interactive { hits.push((q, d)); }
                             }
                             g.clip(None);
                         } else if let Some(owner) = provider {
@@ -2102,6 +2549,7 @@ impl App {
         if words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false) {
             self.timer(T_WORDS, 33);
         }
+        self.sync_hover_clip_preview();
     }
     /// 黑底上的强调色：太暗时提亮
     pub fn accent_fg(&self) -> C {
@@ -2146,6 +2594,9 @@ impl App {
         self.dirty_bars();
     }
     pub fn island_move(&mut self, x: i32, y: i32) {
+        let on_clips = self.stage().0 == A::Clips;
+        let frame_pending = self.plugins.isle().is_some_and(|p| !p.js.is_empty())
+            && !self.plugins.island_frame().is_some_and(|f| f.rev == self.plugins.island_rev);
         let Some(i) = &mut self.island else { return };
         if i.passing { return; }
         if let Some(q) = i.slide {
@@ -2181,12 +2632,38 @@ impl App {
         let (was, first) = (i.mouse.and_then(|m| i.hit(m)), i.mouse.is_none());
         i.mouse = Some(m);
         let hit = i.hit(m);
+        // 剪贴板图片卡悬停 180ms 弹出岛下大图预览；过渡空点击区刷新期间保留悬停身份等待新帧复核
+        let keep_transitional_hover = frame_pending && i.hits.is_empty() && i.hover_clip_id.is_some();
+        let over_img = if keep_transitional_hover {
+            i.hover_clip_id
+        } else if i.open && !i.moving() && on_clips {
+            match hit {
+                Some(Do::Clip(k)) => self.isle.clips.get(k).filter(|c| c.image.is_some()).map(|c| c.id),
+                _ => None,
+            }
+        } else { None };
+        let preview_changed = i.hover_clip_id != over_img;
+        let preview_shown = i.preview.as_ref().is_some_and(|s| s.shown.get());
+        if preview_changed {
+            i.hover_clip_id = over_img;
+            if over_img.is_some() {
+                i.preview_pending_id = None;
+            }
+        }
         // 圆点只响应点击。从圆点移回胶囊时重新计时，胶囊内移动不推迟展开。
         let enter = !i.open && (first || i.dot(was)) && !i.dot(hit);
         let returned = first && i.open && i.over.is_none();
         let motion = i.motion;
         self.hold_notice();
         let line = enter && self.isle_line();
+        if preview_changed {
+            if over_img.is_some() {
+                tasks::cancel_preview_decode();
+                if preview_shown { self.isle_preview_show(); } else { self.timer(T_ISLE_PREVIEW, 180); }
+            } else {
+                self.isle_preview_hide();
+            }
+        }
         if enter {
             let delay = if line && self.isle_opt("press") != 2 { motion.line } else { motion.hover };
             self.timer(T_ISLE, delay);
@@ -2198,6 +2675,7 @@ impl App {
         }
     }
     pub fn island_leave(&mut self) {
+        self.isle_preview_hide();
         let Some(i) = &mut self.island else { return };
         if i.drag.is_some() || i.slide.is_some() { return; }
         i.mouse = None;
@@ -2257,6 +2735,7 @@ impl App {
             }
             // 收起后回到最要紧的活动，不停在工具页
             if !over && self.isle.page.is_some_and(|a| self.isle.lead.is_some() || matches!(a, A::Tools | A::Clips | A::Weather | A::Notes | A::Shelf | A::Sound | A::Past) || self.minor(a)) { self.isle.page = None; }
+            if !over { self.isle_preview_hide(); }
             self.island_update();
             self.anim();
             self.isle_show();
@@ -2452,6 +2931,103 @@ mod tests {
         assert!(s.running() && s.left().unwrap() > 59.0);
         s.timer.as_mut().unwrap().2 = Some(12.0);
         assert!(!s.running() && s.left() == Some(12.0));
+    }
+    #[test]
+    fn clip_image_dedup_and_memory_budget_preserve_pins() {
+        let mk = |hash: u64, bytes: usize, fill: u8| {
+            Clip::from_image(tasks::ClipImg {
+                hash,
+                w: 800,
+                h: 600,
+                png: std::sync::Arc::new(vec![fill; bytes]),
+                thumb_w: 16,
+                thumb_h: 12,
+                thumb_px: std::sync::Arc::new(vec![0u8; 16 * 12 * 4]),
+            })
+        };
+        let mut v = vec![];
+        push_clip(&mut v, mk(1, 10 << 20, 1));
+        v[0].pin = true;
+        push_clip(&mut v, mk(2, 10 << 20, 2));
+        push_clip(&mut v, mk(3, 10 << 20, 3));
+        // 总计 30 MB > 24 MB：固定项 #1 与刚加入的 #3 保留，最旧未固定项 #2 被淘汰
+        assert_eq!(v.len(), 2);
+        assert!(v[0].pin && v[0].image.as_ref().unwrap().hash == 1);
+        assert_eq!(v[1].image.as_ref().unwrap().hash, 3);
+        // 再次复制相同内容 #1：去重且保留固定状态
+        push_clip(&mut v, mk(1, 10 << 20, 1));
+        assert_eq!(v.len(), 2);
+        assert!(v[0].pin && v[0].image.as_ref().unwrap().hash == 1);
+        // 相同缩略图哈希但不同 PNG 字节：绝不误去重覆盖已固定图片
+        push_clip(&mut v, mk(1, 2 << 20, 9));
+        assert_eq!(v.len(), 3);
+        assert!(v[0].pin && v[0].image.as_ref().unwrap().png[0] == 1);
+        assert!(!v[1].pin && v[1].image.as_ref().unwrap().png[0] == 9);
+    }
+    #[test]
+    fn clip_capture_order_preserved_when_async_image_arrives_late() {
+        let mk_img = |hash: u64, order: u64| {
+            Clip::from_image_ordered(
+                tasks::ClipImg {
+                    hash,
+                    w: 120,
+                    h: 80,
+                    png: std::sync::Arc::new(vec![hash as u8; 64]),
+                    thumb_w: 12,
+                    thumb_h: 8,
+                    thumb_px: std::sync::Arc::new(vec![0u8; 12 * 8 * 4]),
+                },
+                order,
+            )
+        };
+        let mut v = vec![];
+        push_clip(&mut v, Clip::new_ordered("pinned".into(), 1));
+        v[0].pin = true;
+        push_clip(&mut v, Clip::new_ordered("newer text".into(), 11));
+        push_clip(&mut v, mk_img(42, 10));
+        assert_eq!(v.len(), 3);
+        assert!(v[0].pin && v[0].text == "pinned");
+        assert_eq!(v[1].text, "newer text");
+        assert_eq!(v[2].image.as_ref().unwrap().hash, 42);
+        push_clip(&mut v, mk_img(99, 12));
+        assert_eq!(v[0].text, "pinned");
+        assert_eq!(v[1].image.as_ref().unwrap().hash, 99);
+        assert_eq!(v[2].text, "newer text");
+        assert_eq!(v[3].image.as_ref().unwrap().hash, 42);
+    }
+
+    #[test]
+    fn preview_image_preserves_aspect_ratio_without_upscaling() {
+        assert_eq!(preview_image_size(3200, 100), (320.0, 10.0));
+        let (tw, th) = preview_image_size(3200, 1);
+        assert!((tw - 320.0).abs() < 1e-4 && (th - 0.1).abs() < 1e-4);
+        assert_eq!(preview_image_size(8, 8), (8.0, 8.0));
+        assert_eq!(preview_image_size(640, 400), (320.0, 200.0));
+    }
+
+    #[test]
+    fn legacy_island_plugin_without_hist_img_disables_image_history() {
+        let legacy = crate::plugin::Plugin::parse_in(
+            "zh",
+            "legacy-isle",
+            std::path::PathBuf::new(),
+            "name=岛\napi=11\nprovides=island-host\nflash_hist=1\n".into(),
+            &[],
+        );
+        let opts = legacy.ext.island.as_ref().unwrap();
+        assert!(opts.enabled("hist"));
+        assert!(!opts.enabled("hist_img"));
+        assert!(!(opts.enabled("hist") && opts.enabled("hist_img")));
+
+        let opt_in = crate::plugin::Plugin::parse_in(
+            "zh",
+            "optin-isle",
+            std::path::PathBuf::new(),
+            "name=岛\napi=11\nprovides=island-host\nflash_hist=1\nflash_hist_img=1\n".into(),
+            &[],
+        );
+        let opts2 = opt_in.ext.island.as_ref().unwrap();
+        assert!(opts2.enabled("hist") && opts2.enabled("hist_img"));
     }
 }
 
