@@ -878,10 +878,16 @@ impl App {
                                 network(g, k + (c.bar_icon + 11.0) * 0.5, mid, c.bar_icon, st.net, fg);
                                 k += c.bar_icon + 11.0;
                             }
-                            for (on, gl) in [(c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
-                                if !on { continue; }
-                                if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
+                            if c.st_volume {
+                                g.glyph(vol_glyph(st.vol), R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg);
                                 k += c.bar_icon + 11.0;
+                            }
+                            if c.st_control {
+                                if let Some(b) = &pics[2] {
+                                    g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0);
+                                } else {
+                                    control_icon(g, k + (c.bar_icon + 11.0) / 2.0, mid, c.bar_icon, fg);
+                                }
                             }
                         }
                     }
@@ -1572,18 +1578,39 @@ pub fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C, k: f32) {
     }
 }
 
+pub(crate) fn control_icon(g: &Gfx, cx: f32, cy: f32, size: f32, fg: C) {
+    let scale = size / 16.0;
+    let width = 16.0 * scale;
+    let height = 5.8 * scale;
+    let radius = height / 2.0;
+    let left = cx - width / 2.0;
+    let offset = 3.85 * scale;
+    let top = R::new(left, cy - offset - radius, width, height);
+    let bottom = R::new(left, cy + offset - radius, width, height);
+    g.stroke(top, radius, fg, 1.25 * scale);
+    g.fill(bottom, radius, opacity(fg, 0.22));
+    g.stroke(bottom, radius, fg, 1.25 * scale);
+    g.circle(left + 3.4 * scale, cy - offset, 1.45 * scale, fg);
+    g.circle(left + width - 3.4 * scale, cy + offset, 1.45 * scale, fg);
+}
+
 fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool, fg: C) {
     let case = opacity(fg, 0.55);
-    g.stroke(R::new(x + 0.5, cy - 5.75, 23.5, 11.5), 3.4, case, 1.15);
+    let frame = R::new(x + 0.5, cy - 5.75, 23.5, 11.5);
     g.fill(R::new(x + 25.3, cy - 2.1, 1.8, 4.2), 0.9, case);
     let charge = if ac { rgba(0x31C95B, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { fg };
     let w = (20.5 * p.min(100) as f32 / 100.0).max(1.5);
-    if p > 0 { g.fill(R::new(x + 2.0, cy - 4.25, w, 8.5), 1.95f32.min(w * 0.5), charge); }
-    if ac {
-        let bolt = [(x + 13.6, cy - 4.6), (x + 10.1, cy + 0.5), (x + 14.4, cy - 0.5), (x + 10.9, cy + 4.6)];
-        g.poly(&bolt, rgba(0xFFFFFF, 0.96), 2.8);
-        g.poly(&bolt, rgba(0x14221A, 1.0), 1.45);
-    }
+    let fill = R::new(x + 2.0, cy - 4.25, w, 8.5);
+    let radius = 1.95f32.min(w * 0.5);
+    // 边框和电量一起裁剪。即使电量为零，闪电两端也有相同的开口。
+    let bolt = if ac { g.charge_bolt(frame.x + frame.w * 0.5, cy) } else { None };
+    let bounds = frame.inset(-2.0);
+    let mask = bolt.as_ref().and_then(|b| g.mask_around(bounds, b, 1.0).ok());
+    if let Some(mask) = &mask { g.layer(bounds, mask, 1.0); }
+    g.stroke(frame, 3.4, case, 1.15);
+    if p > 0 { g.fill(fill, radius, charge); }
+    if mask.is_some() { g.unlayer(); }
+    if let Some(bolt) = &bolt { g.path(bolt, fg); }
 }
 
 fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {

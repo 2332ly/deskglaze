@@ -556,6 +556,47 @@ impl Gfx {
     }
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    /// 充电闪电。上下两半绕中心旋转对称，外折角与尖端略微收圆。
+    pub fn charge_bolt(&self, cx: f32, cy: f32) -> Option<ID2D1Geometry> {
+        if self.dry.get() { return None; }
+        unsafe {
+            let path = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            let waist = (0.42, -1.08);
+            sink.BeginFigure(Vector2 { X: cx + waist.0, Y: cy + waist.1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for sign in [1.0, -1.0] {
+                let v = |x: f32, y: f32| Vector2 { X: cx + sign * x, Y: cy + sign * y };
+                sink.AddLine(v(3.45, -1.08));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: v(4.04, -1.08), point2: v(4.19, -0.55), point3: v(3.82, -0.10),
+                });
+                sink.AddLine(v(-1.53, 6.10));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: v(-1.84, 6.47), point2: v(-2.34, 6.30), point3: v(-2.19, 5.81),
+                });
+                sink.AddLine(v(-waist.0, -waist.1));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            path.cast().ok()
+        }
+    }
+    /// 用同一块遮罩裁剪前景轮廓周围的留白，保留背景的透明度。
+    pub fn mask_around(&self, bounds: R, front: &ID2D1Geometry, gap: f32) -> Result<ID2D1Geometry> {
+        unsafe {
+            let factory = self.rt.GetFactory()?;
+            let base = factory.CreateRectangleGeometry(&bounds.d2())?;
+            let outline = factory.CreatePathGeometry()?;
+            let sink = outline.Open()?;
+            front.Widen(gap * 2.0, None, None, 0.1, &sink)?;
+            sink.Close()?;
+            let cut = factory.CreatePathGeometry()?;
+            let sink = cut.Open()?;
+            base.CombineWithGeometry(&outline, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &sink)?;
+            sink.Close()?;
+            cut.cast()
+        }
+    }
     /// 折线
     pub fn poly(&self, v: &[(f32, f32)], c: C, w: f32) {
         if self.dry.get() || v.len() < 2 { return; }
