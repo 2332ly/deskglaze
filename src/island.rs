@@ -2506,8 +2506,6 @@ impl App {
         let act = self.stage().0;
         let side = self.isle_side();
         let rest = if line { vec![] } else { self.isle_dots(&side) };
-        let stacked_lyrics = self.isle_option("music") == "{lyric}"
-            && (matches!(act, A::Music(_)) || side.iter().any(|(a,_)| matches!(a, A::Music(_))));
         let pages = if act != A::Drop && self.island.as_ref().is_some_and(|i| i.open || i.moving()) {
             self.pages()
         } else { vec![] };
@@ -2626,7 +2624,6 @@ impl App {
             (Some(a), Some(b)) => (a + (b-a)*p).min(r.h/2.),
             _ => frame.and_then(|f| f.radius).map_or(rad, |n| n.min(r.h/2.0))
         };
-        let mut neck = 7.0 + 9.0 * p;
         // JS 回帧前可能仍在画上一页，缩略图和数字键必须指向同一份快照。
         let clip_snapshot = painted_clips_rev.and_then(|rev| {
             snapshot_for_rev(&st.clip_snapshots, rev).or_else(|| st.rendered_clips.filter(|s| s.rev == rev))
@@ -2650,7 +2647,7 @@ impl App {
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
         g.ink.set(0);
         let base = if soft { mix(groove, base, dk) } else { base };
-        let inset = if soft { 1.0 - dk } else { 0.0 };
+        let rim = if soft { dk } else { 1.0 };
         let soft = soft && dk < 0.5;
         let (white, dim, faint) = if soft { (ink, ink2, groove) } else { (white, dim, faint) };
         let vol = if soft && !lit { g.accent } else { vol };
@@ -2728,13 +2725,6 @@ impl App {
         let show = if !i.moving() { 1.0 }
             else if quiet && !big { 0.0 }
             else { motion::opacity(p,split) };
-        // 嵌在顶栏里：上下各留一点，不贴屏幕边
-        let r = if notch && inset > 0.0 {
-            let f = (r.h / hh).min(1.0) * inset;
-            // 双行歌词按完整槽位居中，保留第二行的下缘。
-            let (top, bottom) = if stacked_lyrics && flash.is_none() { (1., 1.) } else { (self.cfg.bar_gap + 3., 3.) };
-            R::new(r.x, r.y + top * f, r.w, r.h - (top + bottom) * f)
-        } else { r };
         // 细线的感应区比笔画高。由当前弹簧高度推导轮廓，
         // 中途反向也能沿同一条曲线回去，停稳换画布时不改变笔画。
         let k = if i.line_motion && i.moving() {
@@ -2747,9 +2737,9 @@ impl App {
             R::new((w - width) / 2.0, lerp((line_box.1 - indicator.stroke) / 2. - off.min(0) as f32 / s, r.y), width, lerp(indicator.stroke, r.h))
         } else { r };
         let base = if k < 1.0 { mix(line_color(ink, mouse.is_some()), base, k) } else { base };
-        let shoulder = (1.0 - inset) * k;
-        neck = (-shape.h / 2.0) * (1.0 - shoulder) + neck * shoulder;
-        let capsule = shoulder <= 0.0;
+        // 贴顶刘海只在收为细线时收起两肩。融入顶栏时保留贴顶轮廓，悬浮胶囊仍渐变到全圆角。
+        let neck = lerp(-shape.h / 2.0, 7.0 + 9.0 * p);
+        let corner = if notch { k } else { k * rim };
         let show = show * k;
         // 展开的内容始终按最终大小排版，形状长到哪里就露出哪里
         let bounds = r;
@@ -2763,8 +2753,8 @@ impl App {
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
         let presented = i.surf.try_draw_in(g, 255, None, |g| {
-            let rad = shape.h / 2.0 * (1.0 - shoulder) + rad.min(shape.h / 2.0) * shoulder;
-            let notch = notch && !capsule;
+            let rad = shape.h / 2.0 * (1.0 - corner) + rad.min(shape.h / 2.0) * corner;
+            let notch = notch && k > 0.0;
             if k < 1.0 {
                 let span = (line_box.0 + line_box.0.min(120.)).min(w);
                 g.fill(R::new((w - span) / 2.0, 0.0, span, sensor_h), 0.0, rgba(if lit { 0 } else { 0xFFFFFF }, 0.01));
@@ -2788,11 +2778,11 @@ impl App {
                     crate::canvas::draw(g,shape,1.0,s,&f.draw,|_,_|None);
                     g.unlayer();
                 }
-                if inset < 1.0 { g.line_path(&o, rgba(0xFFFFFF, (if notch { 0.09 } else { 0.12 }) * k * (1.0 - inset)), 1.0); }
+                if rim > 0.0 { g.line_path(&o, rgba(0xFFFFFF, (if notch { 0.09 } else { 0.12 }) * k * rim), 1.0); }
             }
             // 其他活动
             if bub > 0.0 && !i.moving() {
-                let hh = if notch { hh - 6.0 } else if capsule { r.h } else { hh };
+                let hh = if notch { hh - 6.0 } else { hh };
                 for (k, a) in rest.iter().enumerate() {
                     let q = R::new(r.x + r.w + if notch { 12.0 } else { 6.0 } + k as f32 * (hh + 6.0), if notch { 3.0 } else { r.y }, hh, hh);
                     catch(q);
