@@ -1,6 +1,6 @@
 # 灵动岛的可选布局和交互
 
-API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下选项。沿用 `opt_scene=1` 和 `island` 权限。未声明时沿用原有布局，旧宿主会忽略不认识的选项。提供者最多可声明 48 项设置，面向旧宿主时请把必须保留的设置放在前 32 项。
+API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下选项。沿用 `opt_scene=1` 和 `island` 权限。未声明时沿用原有布局，旧宿主会忽略不认识的选项。提供者最多可声明 64 项设置，面向旧宿主时请把必须保留的设置放在前 32 项。
 
 | 选项 | 取值和行为 |
 | --- | --- |
@@ -35,7 +35,12 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 - 图片记录由独立开关 `flash_hist_img` 控制（提供者字段上限已扩至 64，旧插件未声明 `flash_hist_img` 时默认关闭，不影响纯文字历史 `flash_hist`）。
 - 展开剪贴板页且拥有 `clipboard` 权限时，图片条目带有 `image: true`、`w`、`h`、`label` 与 `dim`（尺寸文案，同时在 `text` 中保留 `图片 · 宽 × 高` 供旧版提供者回退）；在 `surface.motion === 1` 时可在 `frame.layers` 中使用 `source:'clipboard.0'` 至 `'clipboard.5'` 放置当页对应图片的原生缩略图图层。
+- 图片历史仅保存在内存中，单张 PNG 上限为 24 MiB。超过此限的截图仍可独立显示临时预览。
 - 文本条目额外提供 `lines`（至多两行）和可选 `color`（十六进制色值），旧版提供者继续使用 `text` 渲染。
+
+### 剪贴板 `Win + V` 快捷视图
+
+- 展开剪贴板页且拥有 `clipboard` 权限时，`surface.data.winv` 表示当前是否通过 `Win + V` 打开，提供者可据此展示 `1–6` 数字快选角标。角标和缩略图按当页位置编号，操作绑定仍使用条目的 `index`。`id` 标识该条历史记录，显示文字相同的两条记录也可能有不同的 `id`。
 
 ## API 11 的耳机电量与通知
 
@@ -59,5 +64,7 @@ AirPods 和 Beats 的分项读数来自近距离的 BLE 被动广播，精度为
 使用独立的 `APPDATA` 目录启用官方岛，设置 `idle=0`、`press=2`、`hist=1`、`avoid=0`。运行 `cargo build --features shot`，随后执行 `target\debug\deskglaze.exe --shot islepeek isleaudit`。在该目录的 `DeskGlaze` 下检查 `peek-island.bmp`、`panel-island.bmp` 和 `log.txt`。测试模拟鼠标位置，不移动系统指针。
 
 在独立配置中分别启用官方岛或环轨岛并设置 `note=1`、`note_time=manual`、`note_mode=stack` 和 `note_count=1`。执行 `target\debug\deskglaze.exe --shot islealerts`，检查日志中的 `islealerts ok` 和通知堆叠、通知页、耳机提示、音量页截图。此场景使用模拟消息和电量，真机仍需验证开盖、单耳使用、断连和重新连接。
+
+在独立配置中启用官方岛并设置 `hist=1` 和 `hist_img=1`。执行 `target\debug\deskglaze.exe --shot clips:imgwinv save:mixed`，检查 `mixed-island.bmp` 中六个角标与图文卡片的位置，以及 `mixed-isle-preview.bmp` 中第一张图的悬停预览。该场景使用合成记录并关闭自动粘贴。
 
 在同一份测试配置中启用 `isle_shots=1`，执行 `target\debug\deskglaze.exe --shot islealerts:shot`。测试用合成图片打断一条手动关闭的通知，等待预览结束，再检查原来的通知能否关闭、通知页能否打开。`stack-shot-island.bmp` 和 `stack-resumed-island.bmp` 分别记录截图预览和恢复后的消息。

@@ -1888,7 +1888,7 @@ pub fn run() {
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
             }
             "clips" => {
-                if v == "img" {
+                if matches!(v, "img" | "imgwinv") {
                     let mk_img = |w: u32, h: u32, hash: u64, accent: [u8; 3], bg: [u8; 3]| {
                         let mut bgra = vec![0u8; (w * h * 4) as usize];
                         for y in 0..h {
@@ -1915,7 +1915,13 @@ pub fn run() {
                             island::Clip::new("第七条用于触发分页栏显示".into()),
                         ];
                         a.isle_do(island::Do::ClipPin(0));
-                        a.open_island_clips();
+                        if v == "imgwinv" {
+                            a.cfg.win_v = true;
+                            a.cfg.win_v_paste = false;
+                            a.open_win_v_clips_with_target(None);
+                        } else {
+                            a.open_island_clips();
+                        }
                     });
                     pump(500);
                     // 模拟悬停第一张图片卡片触发岛下大图预览（180ms 定时器 + 后台异步解码）
@@ -1926,6 +1932,26 @@ pub fn run() {
                         }
                     });
                     pump(360);
+                    with(|a| say(format!("剪贴板图文页 open={} winv={} cards={}",
+                        a.island.as_ref().is_some_and(|i| i.open), a.isle.win_v_mode,
+                        a.island.as_ref().map_or(0, |i| i.hits.iter().filter(|h| matches!(h.1, island::Do::Clip(_))).count()))));
+                } else if v == "winv" {
+                    with(|a| {
+                        a.isle.clips = [
+                            "https://example.com/docs/#section-14-very-long-demo-path",
+                            "第一行：实验结果汇总\n    第二行：带缩进备注信息",
+                            "#0A84FF",
+                            "剪贴板快速粘贴演示条目四",
+                            "剪贴板快速粘贴演示条目五",
+                            "剪贴板快速粘贴演示条目六",
+                            "第七条用于触发分页栏显示",
+                        ].map(|s| island::Clip::new(s.into())).into();
+                        a.isle_do(island::Do::ClipPin(0));
+                        a.cfg.win_v = true;
+                        a.cfg.win_v_paste = false;
+                        a.open_win_v_clips_with_target(None);
+                    });
+                    pump(500);
                 } else {
                     with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); });
                     pump(500);

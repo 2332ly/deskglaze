@@ -1168,8 +1168,13 @@ static NEXT_CLIP_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static CLIP_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static CLIP_IMG_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static COPY_IMG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-type FailedClipImg = Option<(u64, u64, std::sync::Arc<Vec<u8>>)>;
-static FAILED_CLIP_IMG: std::sync::Mutex<FailedClipImg> = std::sync::Mutex::new(None);
+// 清空历史、换提供者、关闭图片记录以及新的写入均会递增 COPY_IMG_GEN。
+struct FailedClipImg {
+    copy_gen: u64,
+    post_seq: u32,
+    png: std::sync::Arc<Vec<u8>>,
+}
+static FAILED_CLIP_IMG: std::sync::Mutex<Option<FailedClipImg>> = std::sync::Mutex::new(None);
 static PREVIEW_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READY_PREVIEW: std::sync::Mutex<Option<ReadyPreview>> = std::sync::Mutex::new(None);
 
@@ -1208,31 +1213,39 @@ pub fn clear_clip_img_tasks() {
 
 pub fn bump_clip_hist_gen() -> u64 {
     let g = CLIP_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut slot) = FAILED_CLIP_IMG.lock() {
-        *slot = None;
-    }
+    cancel_pending_paste();
+    clear_clip_img_tasks();
     clear_shared_clip_image_cache();
-    if let Some(pair) = IMG_DECODE_QUEUE.get() {
-        if let Ok(mut q) = pair.0.lock() {
-            q.clear();
-        }
-    }
     if let Ok(mut q) = READY_CLIPS.lock() {
         q.retain(|item| item.want_link && matches!(item.payload, ReadyClipPayload::Text(_)));
     }
     g
 }
 
+static PASTE_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn is_self_clip_seq(seq: u32) -> bool {
     seq != 0 && LAST_SELF_CLIP_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
 }
 
-pub fn copy_text(s: &str) -> bool {
+pub fn cancel_pending_paste() {
+    PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn record_self_clip_seq(seq: u32, record_self: bool) {
+    if record_self {
+        LAST_SELF_CLIP_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn copy_text(s: &str) -> bool { copy_text_impl(s, false).is_some() }
+
+/// 仅 Win+V 选条回写需要记录 LAST_SELF_CLIP_SEQ 避免自动粘贴重复入历史；普通复制继续正常入历史
+pub fn copy_text_seq(s: &str) -> Option<u32> { copy_text_impl(s, true) }
+
+fn copy_text_impl(s: &str, record_self: bool) -> Option<u32> {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    // 普通复制（应用内复制、转换结果、插件 clipWrite）不记为 self 回写，保持进入剪贴板历史
-    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), false).is_some() }
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), record_self) }
 }
 
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
@@ -1241,6 +1254,7 @@ unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
 
 unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
+    cancel_pending_paste();
     // 任意普通剪贴板写入（含文字与文件）都作废在途的历史图片异步回写，避免旧图覆盖新内容
     COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
@@ -1265,7 +1279,7 @@ unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32>
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
     let seq = if ok {
         let s = GetClipboardSequenceNumber();
-        if record_self { LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst); }
+        record_self_clip_seq(s, record_self);
         Some(s)
     } else {
         let _ = GlobalFree(Some(m));
@@ -1323,8 +1337,13 @@ pub struct ReadyPreview {
 pub const CLIP_IMG_MAX_DIM: u32 = 16384;
 /// 像素总数安全上限：32 MiP = 33,554,432 像素（约 33.55 MP / 128 MiB 32bpp BGRA，覆盖 4K 4096×2160、5K 与 8K 原图回写）
 pub const CLIP_IMG_MAX_PIXELS: u64 = 32 << 20;
-/// 单张内存 PNG 字节上限（与剪贴板历史软预算 24 MiB 对齐）；超限直接跳过不静默降采样
-pub const CLIP_IMG_RAW_PNG_CAP: usize = 24 << 20;
+/// 历史记录只收 24 MiB 以内的原图。截图预览仍接受原有 64 MiB 位图，另留编码开销。
+pub const HISTORY_PNG_LIMIT: usize = 24 << 20;
+const OFFER_PNG_LIMIT: usize = 65 << 20;
+
+impl ClipImg {
+    fn fits_history(&self) -> bool { self.png.len() <= HISTORY_PNG_LIMIT }
+}
 const CLIP_IMG_RAW_DIB_CAP: usize = (CLIP_IMG_MAX_PIXELS as usize) * 4 + 1024;
 /// 缩略图长边上限（灵动岛剪贴板卡片与 5 秒截图预览共享同一份预乘缩略图，仅缩放预览图）
 const CLIP_THUMB_EDGE: u32 = 256;
@@ -1469,7 +1488,12 @@ fn bgra_to_dib(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// 将 32bppBGRA 编码为内存 PNG 字节（保持 1:1 原始分辨率，使用 HGlobal 流匹配主线峰值特征）
+#[cfg(any(test, feature = "shot"))]
 pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    encode_png_limited(w, h, bgra, HISTORY_PNG_LIMIT)
+}
+
+fn encode_png_limited(w: u32, h: u32, bgra: &[u8], png_limit: usize) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Imaging::*;
     if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
     if (w as u64).checked_mul(h as u64)? > CLIP_IMG_MAX_PIXELS { return None; }
@@ -1493,7 +1517,7 @@ pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
         let mut stat = STATSTG::default();
         stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
         let len = usize::try_from(stat.cbSize).ok()?;
-        if len == 0 || len > CLIP_IMG_RAW_PNG_CAP { return None; }
+        if len == 0 || len > png_limit { return None; }
         stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
         let mut out = Vec::new();
         out.try_reserve_exact(len).ok()?;
@@ -1649,7 +1673,7 @@ unsafe fn wic_scale_frame_pbgra(
 fn decode_png_owned(mut bytes: Vec<u8>) -> Option<ClipImg> {
     use windows::Win32::Graphics::Imaging::*;
     let len = png_length(&bytes)?;
-    if len > CLIP_IMG_RAW_PNG_CAP { return None; }
+    if len > OFFER_PNG_LIMIT { return None; }
     bytes.truncate(len);
     let (w, h, tw, th, thumb_px) = unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1681,7 +1705,7 @@ fn decode_png_owned(mut bytes: Vec<u8>) -> Option<ClipImg> {
 }
 
 /// 零拷贝 DIB 捕获：常见 24/32bpp 走原地转换、直接采样缩略图并单次编码 PNG；冷门格式走 WIC BMP 回退
-fn decode_dib_owned(bytes: Vec<u8>) -> Option<ClipImg> {
+fn decode_dib_owned(bytes: Vec<u8>, png_limit: usize) -> Option<ClipImg> {
     let (w, h, bgra, opaque) = match decode_dib_inplace(bytes) {
         Ok(decoded) => decoded,
         Err(orig) => {
@@ -1717,7 +1741,7 @@ fn decode_dib_owned(bytes: Vec<u8>) -> Option<ClipImg> {
         }
     };
     let (tw, th, thumb_px) = thumb_from_bgra(w, h, &bgra, opaque)?;
-    let png_bytes = encode_png_from_bgra(w, h, &bgra)?;
+    let png_bytes = encode_png_limited(w, h, &bgra, png_limit)?;
     drop(bgra);
     let hash = fnv1a64(w, h, &thumb_px);
     Some(ClipImg {
@@ -1779,7 +1803,7 @@ pub(crate) fn decode_png_to_dib(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 #[cfg(test)]
 pub(crate) fn decode_raw_dib_for_profile(dib: Vec<u8>) -> Option<ClipImg> {
-    decode_dib_owned(dib)
+    decode_dib_owned(dib, OFFER_PNG_LIMIT)
 }
 
 #[cfg(test)]
@@ -1788,7 +1812,7 @@ pub(crate) fn decode_raw_png_for_profile(png: Vec<u8>) -> Option<ClipImg> {
 }
 
 enum WriteImgResult {
-    Written,
+    Written(u32),
     Superseded,
     Failed { post_seq: u32 },
 }
@@ -1861,7 +1885,7 @@ fn write_image_clip_sync(png: &[u8], my_gen: u64, my_hist_gen: u64, my_img_gen: 
         let res = if ok_png || ok_dib {
             let s = GetClipboardSequenceNumber();
             LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
-            WriteImgResult::Written
+            WriteImgResult::Written(s)
         } else {
             WriteImgResult::Failed { post_seq: GetClipboardSequenceNumber() }
         };
@@ -1871,12 +1895,15 @@ fn write_image_clip_sync(png: &[u8], my_gen: u64, my_hist_gen: u64, my_img_gen: 
 }
 
 pub fn take_failed_clip_img() -> Option<std::sync::Arc<Vec<u8>>> {
-    let (hist_gen, img_gen, png) = FAILED_CLIP_IMG.lock().unwrap().take()?;
-    (hist_gen == current_clip_hist_gen() && img_gen == current_clip_img_gen()).then_some(png)
+    let failed = FAILED_CLIP_IMG.lock().unwrap().take()?;
+    (failed.copy_gen == COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst)
+        && failed.post_seq == clip_seq()).then_some(failed.png)
 }
 
 /// 异步在后台线程 1:1 解码图片、构造 DIB 并写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
-pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND) {
+pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND, paste: Option<PasteTarget>) {
+    // 在解码前锁定粘贴代次。后续 Win+V 会话即使尚未写剪贴板，也能取消本次粘贴。
+    let paste_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let expected_seq = clip_seq();
     let my_hist_gen = current_clip_hist_gen();
     let my_img_gen = current_clip_img_gen();
@@ -1893,8 +1920,10 @@ pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND) {
         };
         if !still_valid() { return; }
         match written {
-            WriteImgResult::Written => {
-                if ui != 0 {
+            WriteImgResult::Written(seq) => {
+                if let Some(target) = paste {
+                    wait_and_paste(target, seq, paste_gen, ui, still_valid);
+                } else if ui != 0 && clip_seq() == seq {
                     let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0));
                 }
             }
@@ -1904,7 +1933,7 @@ pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND) {
                 let stored = {
                     let mut slot = FAILED_CLIP_IMG.lock().unwrap();
                     if still_valid() && clip_seq() == post_seq {
-                        *slot = Some((my_hist_gen, my_img_gen, png));
+                        *slot = Some(FailedClipImg { copy_gen: my_gen, post_seq, png });
                         true
                     } else {
                         false
@@ -2028,10 +2057,11 @@ unsafe fn read_clip_bytes_ex(fmt: u32, cap: usize) -> ReadClipBytes {
 pub fn clip_note() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
+        if is_self_clip_seq(GetClipboardSequenceNumber()) { return None; }
         // 复制的程序可能还占着剪贴板
         let mut n = 0;
         while OpenClipboard(None).is_err() { n += 1; if n > 5 { return None; } std::thread::sleep(std::time::Duration::from_millis(8)); }
-        let barred = clip_barred();
+        let barred = is_self_clip_seq(GetClipboardSequenceNumber()) || clip_barred();
         let t = if barred { None } else { GetClipboardData(13).ok().and_then(|h| {
             let g = HGLOBAL(h.0);
             let p = GlobalLock(g) as *const u16;
@@ -2051,7 +2081,7 @@ pub fn clip_note() -> Option<String> {
 const CLIP_IMG_QUEUE_BYTES_CAP: usize = 48 << 20;
 const CLIP_IMG_DIB_WITH_PNG_CAP: usize = 24 << 20;
 const CLIP_IMG_DUAL_DIB_CAP: usize = 16 << 20;
-const CLIP_IMG_SINGLE_JOB_CAP: usize = CLIP_IMG_RAW_DIB_CAP + CLIP_IMG_RAW_PNG_CAP;
+const CLIP_IMG_SINGLE_JOB_CAP: usize = CLIP_IMG_RAW_DIB_CAP + HISTORY_PNG_LIMIT;
 
 const DIB_FMT_V5: u8 = 1 << 0;
 const DIB_FMT_STD: u8 = 1 << 1;
@@ -2081,6 +2111,7 @@ enum RawSlot {
 }
 
 struct RawClipImgData {
+    png_limit: usize,
     byte_len: usize,
     slot: std::sync::Mutex<RawSlot>,
     cv: std::sync::Condvar,
@@ -2090,6 +2121,7 @@ impl RawClipImgData {
     fn new(cands: Vec<RawImgCand>, attempted_dib_fmts: u8, has_omitted_dib: bool, transient_read_err: bool, byte_len: usize) -> Self {
         Self {
             byte_len,
+            png_limit: HISTORY_PNG_LIMIT,
             slot: std::sync::Mutex::new(RawSlot::Raw(RawPayload {
                 cands,
                 attempted_dib_fmts,
@@ -2527,7 +2559,7 @@ fn open_clipboard_for_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized)) 
     false
 }
 
-fn read_raw_clip_image_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized)) -> ReadRawOutcome {
+fn read_raw_clip_image_seq(seq: u32, png_limit: usize, still_valid: &(impl Fn() -> bool + ?Sized)) -> ReadRawOutcome {
     use windows::Win32::System::DataExchange::*;
     if seq == 0 || !still_valid() || is_self_clip_seq(seq) || clip_seq() != seq {
         return ReadRawOutcome::TransientMiss;
@@ -2549,7 +2581,9 @@ fn read_raw_clip_image_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized))
             for fmt in png_fmts {
                 if fmt == 0 { continue; }
                 if IsClipboardFormatAvailable(fmt).is_ok() {
-                    match read_clip_bytes_ex(fmt, CLIP_IMG_RAW_PNG_CAP) {
+                    // PNG 与 image/png 常为同一份原图，限制候选总量，避免双份大图驻留。
+                    let used: usize = cands.iter().map(RawImgCand::capacity).sum();
+                    match read_clip_bytes_ex(fmt, png_limit.saturating_sub(used)) {
                         ReadClipBytes::Data(mut b) => {
                             if let Some(len) = png_length(&b) {
                                 b.truncate(len);
@@ -2582,13 +2616,15 @@ fn read_raw_clip_image_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized))
                 ReadRawOutcome::TransientMiss
             } else {
                 let byte_len = cands.iter().map(RawImgCand::capacity).sum();
-                ReadRawOutcome::Data(std::sync::Arc::new(RawClipImgData::new(
+                let mut raw = RawClipImgData::new(
                     cands,
                     dib_res.attempted_fmts,
                     dib_res.omitted_fmts != 0,
                     dib_res.transient_err || transient_png_err,
                     byte_len,
-                )))
+                );
+                raw.png_limit = png_limit;
+                ReadRawOutcome::Data(std::sync::Arc::new(raw))
             }
         };
         let _ = CloseClipboard();
@@ -2638,15 +2674,15 @@ fn read_dib_fallback_seq(seq: u32, skip_fmts: u8, still_valid: &impl Fn() -> boo
     }
 }
 
-fn decode_candidates_in_order_owned(cands: Vec<RawImgCand>) -> Option<ClipImg> {
+fn decode_candidates_in_order_owned(png_limit: usize, cands: Vec<RawImgCand>) -> Option<ClipImg> {
     cands.into_iter().find_map(|c| match c {
         RawImgCand::Png(b) => decode_png_owned(b),
-        RawImgCand::Dib(b) => decode_dib_owned(b),
+        RawImgCand::Dib(b) => decode_dib_owned(b, png_limit),
     })
 }
 
 fn decode_raw_clip_img_with_fallback(seq: u32, raw: &RawClipImgData, still_valid: &impl Fn() -> bool) -> DecodeOutcome {
-    decode_raw_clip_img_with_reader(seq, raw, still_valid, |s, v| read_raw_clip_image_seq(s, v))
+    decode_raw_clip_img_with_reader(seq, raw, still_valid, |s, v| read_raw_clip_image_seq(s, raw.png_limit, v))
 }
 
 fn decode_raw_clip_img_with_reader(
@@ -2714,7 +2750,7 @@ fn decode_raw_clip_img_with_reader(
                             RawSlot::Raw(p) => p,
                             _ => RawPayload { cands: Vec::new(), attempted_dib_fmts: 0, has_omitted_dib: false, transient_read_err: true },
                         };
-                        if let Some(img) = decode_candidates_in_order_owned(fp.cands) {
+                        if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, fp.cands) {
                             DecodeOutcome::Decoded(img)
                         } else if fp.transient_read_err || fp.has_omitted_dib {
                             DecodeOutcome::TransientFail
@@ -2724,7 +2760,7 @@ fn decode_raw_clip_img_with_reader(
                     }
                 }
             }
-        } else if let Some(img) = decode_candidates_in_order_owned(payload.cands) {
+        } else if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, payload.cands) {
             DecodeOutcome::Decoded(img)
         } else if payload.has_omitted_dib {
             let mut tried = payload.attempted_dib_fmts;
@@ -2754,7 +2790,7 @@ fn decode_raw_clip_img_with_reader(
                             RawSlot::Raw(p) => p,
                             _ => continue,
                         };
-                        if let Some(img) = decode_candidates_in_order_owned(cands.cands) {
+                        if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, cands.cands) {
                             final_out = DecodeOutcome::Decoded(img);
                             break;
                         }
@@ -2803,7 +2839,7 @@ pub fn shared_clip_image_for_seq_if(seq: u32, still_valid: impl Fn() -> bool) ->
         seq,
         None,
         &still_valid,
-        || read_raw_clip_image_seq(seq, &still_valid),
+        || read_raw_clip_image_seq(seq, OFFER_PNG_LIMIT, &still_valid),
         |raw| decode_raw_clip_img_with_fallback(seq, raw, &still_valid),
     )
 }
@@ -2821,9 +2857,9 @@ fn shared_clip_image_for_hist_job(
         seq,
         preloaded,
         valid,
-        || read_raw_clip_image_seq(seq, &valid),
+        || read_raw_clip_image_seq(seq, HISTORY_PNG_LIMIT, &valid),
         |raw| decode_raw_clip_img_with_fallback(seq, raw, &valid),
-    )
+    ).filter(ClipImg::fits_history)
 }
 
 struct ClipReadReq {
@@ -2834,6 +2870,7 @@ struct ClipReadReq {
     want_hist: bool,
     want_img: bool,
     want_link: bool,
+    png_limit: usize,
     ui: isize,
 }
 
@@ -2956,13 +2993,14 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
             use windows::Win32::System::{DataExchange::*, Memory::*};
             while let Ok(req) = rx.recv() {
                 if is_self_clip_seq(req.seq) || clip_seq() != req.seq { continue; }
-                if !req.want_link && req.hist_gen != current_clip_hist_gen() { continue; }
+                let text_valid = || req.want_link || req.hist_gen == current_clip_hist_gen();
+                if !text_valid() { continue; }
                 let mut barred = false;
                 let text = if unsafe { IsClipboardFormatAvailable(13) }.is_ok() {
                     unsafe {
                         let mut n = 0;
                         let mut opened = false;
-                        while n < 8 {
+                        while n < 8 && text_valid() {
                             if OpenClipboard(None).is_ok() { opened = true; break; }
                             if clip_seq() != req.seq { break; }
                             n += 1;
@@ -2970,7 +3008,7 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                         }
                         if !opened { continue; }
                         let cur_seq = GetClipboardSequenceNumber();
-                        let res = if cur_seq != req.seq || is_self_clip_seq(cur_seq) {
+                        let res = if !text_valid() || cur_seq != req.seq || is_self_clip_seq(cur_seq) {
                             None
                         } else if clip_barred() {
                             barred = true;
@@ -2998,6 +3036,7 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                     continue;
                 }
                 if let Some(s) = text {
+                    if !text_valid() { continue; }
                     READY_CLIPS.lock().unwrap().push_back(ReadyClip {
                         order: req.order,
                         hist_gen: req.hist_gen,
@@ -3016,9 +3055,9 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                     && has_clip_image_format()
                 {
                     let valid = || req.hist_gen == current_clip_hist_gen() && req.img_gen == current_clip_img_gen();
-                    match acquire_raw_for_seq_with(req.seq, &valid, || read_raw_clip_image_seq(req.seq, &valid)) {
+                    match acquire_raw_for_seq_with(req.seq, &valid, || read_raw_clip_image_seq(req.seq, req.png_limit, &valid)) {
                         AcquireRaw::AlreadyDecoded(img) => {
-                            if valid() {
+                            if valid() && img.fits_history() {
                                 READY_CLIPS.lock().unwrap().push_back(ReadyClip {
                                     order: req.order,
                                     hist_gen: req.hist_gen,
@@ -3064,6 +3103,7 @@ pub fn enqueue_clip_capture(
     want_hist: bool,
     want_img: bool,
     want_link: bool,
+    offer: bool,
     ctl: HWND,
 ) {
     let _ = clip_reader_tx().send(ClipReadReq {
@@ -3074,7 +3114,91 @@ pub fn enqueue_clip_capture(
         want_hist,
         want_img,
         want_link,
+        png_limit: if offer { OFFER_PNG_LIMIT } else { HISTORY_PNG_LIMIT },
         ui: ctl.0 as isize,
+    });
+}
+
+#[derive(Clone, Copy)]
+pub struct PasteTarget {
+    hwnd: isize,
+    pid: u32,
+}
+
+impl PasteTarget {
+    pub fn new(hwnd: isize, pid: u32) -> Option<Self> {
+        (hwnd != 0 && pid != 0 && pid != std::process::id()).then_some(Self { hwnd, pid })
+    }
+    fn matches(self, hwnd: isize, pid: u32) -> bool {
+        self.hwnd == hwnd && self.pid == pid
+    }
+}
+
+fn paste_is_current(expected_seq: u32, seq: u32, generation: u64, current: u64) -> bool {
+    expected_seq != 0 && expected_seq == seq && generation == current
+}
+
+unsafe fn wait_and_paste(target: PasteTarget, expected_seq: u32, my_gen: u64, ui: isize, valid: impl Fn() -> bool) {
+    let current = || valid() && paste_is_current(expected_seq, clip_seq(), my_gen,
+        PASTE_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst));
+    let notify_copied = || {
+        if ui != 0 { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0)); }
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let conflict_mods = [
+        VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL,
+        VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT,
+    ];
+    // 等待 Win / Ctrl / Alt / Shift 全部松开，避免拼出 Win+Ctrl+V 或 Ctrl+Shift+V
+    let mut waited = 0u32;
+    while conflict_mods.into_iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+        if !current() { return; }
+        if waited >= 450 {
+            notify_copied();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        waited += 15;
+    }
+    if !current() { return; }
+    let fg = GetForegroundWindow();
+    if fg.0.is_null()
+        || !IsWindow(Some(fg)).as_bool()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        notify_copied();
+        return;
+    }
+    let fg_pid = crate::taskbar::pid_of(fg);
+    if !target.matches(fg.0 as isize, fg_pid) {
+        notify_copied();
+        return;
+    }
+    if matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        notify_copied();
+        return;
+    }
+    let mark = crate::winkey::MARK;
+    let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: mark, ..Default::default() } },
+    };
+    let v = [mk(VK_LCONTROL, false), mk(VK_V, false), mk(VK_V, true), mk(VK_LCONTROL, true)];
+    if !current() || GetForegroundWindow() != fg { return; }
+    let sent = SendInput(&v, size_of::<INPUT>() as i32);
+    if sent != v.len() as u32 {
+        // 例如目标窗口为管理员权限被 UIPI 拒绝时，提示「已复制」方便用户手动粘贴
+        notify_copied();
+    }
+}
+
+/// 等全部冲突修饰键松开、剪贴板版本未变化且前台仍是原目标窗口时，发送带记号的 Ctrl+V 自动粘贴
+pub fn send_paste_to(target: PasteTarget, expected_seq: u32, ctl: HWND) {
+    let my_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || unsafe {
+        wait_and_paste(target, expected_seq, my_gen, ui, || true);
     });
 }
 
@@ -4502,7 +4626,7 @@ mod prog_tests {
         let mut zero_alpha = bgra.clone();
         for px in zero_alpha.as_chunks_mut::<4>().0 { px[3] = 0; }
         let dib = bgra_to_dib(32, 16, &zero_alpha).expect("dib build");
-        let img2 = decode_dib_owned(dib).expect("dib decode");
+        let img2 = decode_dib_owned(dib, HISTORY_PNG_LIMIT).expect("dib decode");
         assert_eq!((img2.w, img2.h), (32, 16));
         assert_eq!(img2.hash, img1.hash);
         assert!(img2.thumb_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
@@ -4747,6 +4871,16 @@ mod prog_tests {
         assert_eq!(retry_dec.hash, 31);
         clear_shared_clip_image_cache();
 
+        // 必须等第二个线程确实登记为等待者后再释放读取线程。固定休眠在高负载下会错过交接。
+        let wait_for_reader = |seq: u32| {
+            let start = std::time::Instant::now();
+            while !SEQ_IMG_CACHE.0.lock().unwrap().iter().any(|(s, state)|
+                *s == seq && matches!(state, SeqImgState::Reading(_, n) if *n > 0))
+            {
+                assert!(start.elapsed().as_secs() < 5, "no waiter for clipboard sequence {seq}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
         // 情况 D：Reading 阶段 leader 失效时，已注册的 valid waiter 通过 Handoff 接管原始字节且不重读；双失效不残留缓存
         let h_valid = Arc::new(AtomicBool::new(true));
         let h_entered = Arc::new(Barrier::new(2));
@@ -4769,7 +4903,7 @@ mod prog_tests {
                 ReadRawOutcome::TransientMiss
             })
         });
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        wait_for_reader(seq + 3);
         h_valid.store(false, Ordering::SeqCst);
         h_release.wait();
         assert!(matches!(th1.join().unwrap(), AcquireRaw::CancelledOrTransient));
@@ -4800,7 +4934,7 @@ mod prog_tests {
                 ReadRawOutcome::TransientMiss
             })
         });
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        wait_for_reader(seq + 4);
         d2_release.wait();
         let leader_raw = match td1.join().unwrap() {
             AcquireRaw::Raw(r) => r,
@@ -4837,15 +4971,15 @@ mod prog_tests {
 
         // 情况 F：bump_clip_hist_gen 与 clear_clip_img_tasks 均作废 COPY_IMG_GEN、CLIP_IMG_HIST_GEN 并清空 FAILED_CLIP_IMG
         let gen0 = COPY_IMG_GEN.load(Ordering::SeqCst);
-        let old_hist = current_clip_hist_gen();
         let old_img = current_clip_img_gen();
-        *FAILED_CLIP_IMG.lock().unwrap() = Some((old_hist, old_img, Arc::new(vec![1, 2, 3])));
+        let failure = || FailedClipImg { copy_gen: gen0, post_seq: clip_seq(), png: Arc::new(vec![1, 2, 3]) };
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
         let _ = bump_clip_hist_gen();
         assert_ne!(COPY_IMG_GEN.load(Ordering::SeqCst), gen0);
         assert_ne!(current_clip_img_gen(), old_img);
         assert!(take_failed_clip_img().is_none());
-        // 模拟旧代次的失败回写晚到
-        *FAILED_CLIP_IMG.lock().unwrap() = Some((old_hist, old_img, Arc::new(vec![4, 5, 6])));
+        // 清空后迟到的失败通知
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
         assert!(take_failed_clip_img().is_none());
         // 仅关闭图片记录开关（clear_clip_img_tasks）不改文字历史代次，但作废在途图片采集代次
         let hist_before = current_clip_hist_gen();
@@ -4912,7 +5046,7 @@ mod prog_tests {
         let valid_dib = bgra_to_dib(4, 4, &px).expect("valid dib");
 
         // 1) 伪 PNG 回退到有效 image/png
-        let got_png = decode_candidates_in_order_owned(vec![
+        let got_png = decode_candidates_in_order_owned(HISTORY_PNG_LIMIT, vec![
             RawImgCand::Png(stub_png.clone()),
             RawImgCand::Png(valid_png.clone()),
         ]).expect("fallback to valid png");
@@ -4925,7 +5059,7 @@ mod prog_tests {
             if idx < corrupt_idat.len() { corrupt_idat[idx] ^= 0xFF; }
         }
         assert!(png_looks_decodable(&corrupt_idat));
-        let got_dib = decode_candidates_in_order_owned(vec![
+        let got_dib = decode_candidates_in_order_owned(HISTORY_PNG_LIMIT, vec![
             RawImgCand::Png(stub_png),
             RawImgCand::Png(corrupt_idat),
             RawImgCand::Dib(valid_dib),
@@ -4988,7 +5122,7 @@ mod prog_tests {
             }
         }
         let dib = bgra_to_dib(w, h, &grad).expect("4k dib");
-        let from_dib = decode_dib_owned(dib).expect("4k dib decode");
+        let from_dib = decode_dib_owned(dib, HISTORY_PNG_LIMIT).expect("4k dib decode");
         assert_eq!((from_dib.w, from_dib.h), (w, h));
         assert_eq!((from_dib.thumb_w, from_dib.thumb_h), (256, 135));
         let (dw, dh, out_dib) = decode_png_to_dib(from_dib.png.as_slice()).expect("4k dib copy-back");
@@ -5026,5 +5160,77 @@ mod prog_tests {
         assert_eq!((pw, ph), (w, h));
         assert_eq!(i32::from_le_bytes(out_dib2[4..8].try_into().unwrap()), w as i32);
         assert_eq!(i32::from_le_bytes(out_dib2[8..12].try_into().unwrap()), h as i32);
+    }
+
+    #[test]
+    fn pending_paste_requires_original_target_and_written_sequence() {
+        assert!(PasteTarget::new(0, 1).is_none());
+        assert!(PasteTarget::new(7, std::process::id()).is_none());
+        let target = PasteTarget::new(7, 123).unwrap();
+        assert!(target.matches(7, 123));
+        assert!(!target.matches(8, 123));
+        assert!(!target.matches(7, 124));
+        assert!(paste_is_current(81, 81, 3, 3));
+        assert!(!paste_is_current(81, 82, 3, 3));
+        assert!(!paste_is_current(81, 81, 3, 4));
+        assert!(!paste_is_current(0, 0, 3, 3));
+    }
+
+    #[test]
+    fn old_image_failure_cannot_replace_a_new_copy() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let failure = || FailedClipImg {
+            copy_gen: COPY_IMG_GEN.load(SeqCst),
+            post_seq: clip_seq(),
+            png: std::sync::Arc::new(vec![42]),
+        };
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
+        COPY_IMG_GEN.fetch_add(1, SeqCst);
+        assert!(take_failed_clip_img().is_none());
+        let mut external = failure();
+        external.post_seq = external.post_seq.wrapping_add(42);
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(external);
+        assert!(take_failed_clip_img().is_none());
+    }
+
+    #[test]
+    fn large_screenshot_is_offered_but_not_saved_to_history() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let (w, h) = (4096u32, 2160u32);
+        let mut dib = vec![0u8; 40 + (w * h * 4) as usize];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&w.to_le_bytes());
+        dib[8..12].copy_from_slice(&h.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for px in dib[40..].chunks_exact_mut(4) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            px.copy_from_slice(&(state as u32).to_le_bytes());
+            px[3] = 255;
+        }
+        let mut raw = RawClipImgData::new(vec![RawImgCand::Dib(dib)], 0, false, false, 0);
+        raw.png_limit = OFFER_PNG_LIMIT;
+        let DecodeOutcome::Decoded(img) = decode_raw_clip_img_with_fallback(1, &raw, &|| true) else {
+            panic!("large DIB must still be available for the screenshot offer");
+        };
+        assert_eq!((img.w, img.h), (w, h));
+        assert!(img.png.len() > HISTORY_PNG_LIMIT);
+        assert!(!img.fits_history());
+        let png = decode_png_owned(img.png.as_ref().clone()).expect("large PNG offer");
+        assert!(!png.fits_history());
+    }
+
+    #[test]
+    fn self_clip_seq_recorded_only_for_winv_writeback() {
+        let prev = LAST_SELF_CLIP_SEQ.swap(0, std::sync::atomic::Ordering::SeqCst);
+        record_self_clip_seq(0x1234_5678, false);
+        assert!(!is_self_clip_seq(0x1234_5678));
+        record_self_clip_seq(0x1234_5679, true);
+        assert!(is_self_clip_seq(0x1234_5679));
+        LAST_SELF_CLIP_SEQ.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 }

@@ -151,6 +151,8 @@ impl App {
         self.island_popup(m);
     }
     pub(super) fn island_popup(&mut self, m: Vec<popup::Mi>) {
+        // 灵动岛自身的导航/右键菜单先结束剪贴板接管，但保留展开态以继续切页
+        self.end_clips_session_keep_open();
         let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. - 100.;
         let at = if self.cfg.low() {
             popup::At::Point(x, 44.)
@@ -426,7 +428,7 @@ impl Resources {
         g: &Gfx,
         owner: Option<&plugin::Plugin>,
         frame: Option<&plugin::Frame>,
-        clip_page: &[Clip],
+        clip_page: &[Option<&ClipImage>],
     ) {
         let allow = owner.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| {
@@ -463,8 +465,7 @@ impl Resources {
             self.clips.clear();
         } else {
             let mut next = Vec::with_capacity(clip_page.len());
-            for c in clip_page {
-                let Some(img) = &c.image else { continue };
+            for img in clip_page.iter().flatten() {
                 if let Some(pos) = self.clips.iter().position(|(id, _)| *id == img.id) {
                     next.push(self.clips.swap_remove(pos));
                 } else if let Some(b) = g.bitmap_wh(img.thumb_w, img.thumb_h, &img.thumb_px) {
@@ -486,7 +487,7 @@ impl Resources {
         radius: f32,
         scale: f32,
         logos: &[Logo],
-        clip_page: &[Clip],
+        clip_page: &[Option<&ClipImage>],
         beats: impl Fn(&Gfx, R),
         pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
     ) {
@@ -529,7 +530,7 @@ impl Resources {
                 }
             }
             Clipboard(n) if a == A::Clips && owner.may("clipboard") => {
-                if let Some(img) = clip_page.get(n).and_then(|c| c.image.as_ref()) {
+                if let Some(img) = clip_page.get(n).copied().flatten() {
                     if let Some((_, b)) = self.clips.iter().find(|(id, _)| *id == img.id) {
                         g.image_cover(b, q, radius);
                         return;

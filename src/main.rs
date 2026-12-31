@@ -186,6 +186,7 @@ pub const NOTE_CLIP_PREVIEW: usize = 88;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
+pub const WM_WINV: u32 = WM_APP + 22;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -205,6 +206,8 @@ pub enum Ev {
     AltTabStep(isize, u64, bool),
     AltTabUp(u64),
     AltTabCancel(u64),
+    WinVOpen(usize),
+    WinVKey(usize),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -315,9 +318,9 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             emit(Ev::PrefsWindow(id, cmd));
         }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => { fx::sync_focus(); emit(Ev::Blur(id)); }
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
-        WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
+        WM_ACTIVATE => { fx::sync_focus(); let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
         WM_NCHITTEST if popup::see_through(id, x, y) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => {
@@ -365,6 +368,11 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 winkey::finish_alttab_event();
             }
         }
+        WM_WINV => match wp.0 {
+            winkey::WINV_MSG_OPEN => emit(Ev::WinVOpen(lp.0 as usize)),
+            winkey::WINV_MSG_KEY => emit(Ev::WinVKey(lp.0 as usize)),
+            _ => {}
+        },
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),

@@ -50,7 +50,7 @@ const JOB_PAGE: usize = 5;
 const CLIP_MAX: usize = 20;
 const PIN_MAX: usize = 10;
 const CLIP_LIFE: u64 = 8 * 3600;
-const CLIP_IMG_BUDGET: usize = 24 << 20;
+const CLIP_IMG_BUDGET: usize = tasks::HISTORY_PNG_LIMIT;
 const CLIP_IMG_HARD_CAP: usize = 48 << 20;
 /// 排着队的提示过了这么久（秒）就不再弹
 const STALE: u64 = 10;
@@ -165,14 +165,21 @@ fn push_clip(v: &mut Vec<Clip>, mut c: Clip) {
     v.insert(at, c);
     v.truncate(CLIP_MAX);
     let img_total = |v: &[Clip]| v.iter().filter_map(|x| x.image.as_ref().map(|i| i.png.len())).sum::<usize>();
+    // 取消固定会改变显示顺序，不能用列表位置代替捕获时间。
+    let oldest = |items: &[Clip], include_pins: bool| {
+        items.iter().enumerate()
+            .filter(|(_, x)| (include_pins || !x.pin) && x.image.is_some() && x.id != new_id)
+            .min_by_key(|(_, x)| x.order)
+            .map(|(index, _)| index)
+    };
     // 超过软预算时优先淘汰最旧的未固定图片（保留刚刚新复制的那一张）
     while img_total(v) > CLIP_IMG_BUDGET {
-        let Some(drop_idx) = v.iter().rposition(|x| !x.pin && x.image.is_some() && x.id != new_id) else { break };
+        let Some(drop_idx) = oldest(v, false) else { break };
         v.remove(drop_idx);
     }
     // 若大量固定大图仍突破硬上限，兜底淘汰最旧的非当前固定图片以防内存无界增长
     while img_total(v) > CLIP_IMG_HARD_CAP {
-        let Some(drop_idx) = v.iter().rposition(|x| x.image.is_some() && x.id != new_id) else { break };
+        let Some(drop_idx) = oldest(v, true) else { break };
         v.remove(drop_idx);
     }
 }
@@ -183,6 +190,60 @@ fn fmt_bytes(n: usize) -> String {
     } else {
         format!("{} KB", (n / 1024).max(1))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinVPendingPick {
+    Slot(usize),
+    ClipId(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipPageSnapshot {
+    rev: u64,
+    ids: [u64; CLIP_PAGE],
+    count: usize,
+}
+
+impl ClipPageSnapshot {
+    fn images(self, clips: &[Clip]) -> [Option<&ClipImage>; CLIP_PAGE] {
+        self.ids.map(|id| {
+            if id == 0 { return None; }
+            clips.iter().find(|c| c.id == id)?.image.as_ref()
+        })
+    }
+}
+
+fn push_clip_snapshot(snaps: &mut std::collections::VecDeque<ClipPageSnapshot>, snap: ClipPageSnapshot) {
+    // 同一个已发布的画面只允许绑定一份条目快照。
+    if snaps.back().is_some_and(|b| b.rev == snap.rev) { return; }
+    snaps.push_back(snap);
+    while snaps.len() > 8 {
+        snaps.pop_front();
+    }
+}
+
+fn snapshot_for_rev(snaps: &std::collections::VecDeque<ClipPageSnapshot>, rev: u64) -> Option<ClipPageSnapshot> {
+    snaps.iter().rev().find(|s| s.rev == rev).copied()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibleClipsState {
+    NotYetRendered,
+    Rendered(ClipPageSnapshot),
+    UnknownFrame,
+}
+
+fn pending_pick_for_slot(visible: VisibleClipsState, slot: usize) -> Option<WinVPendingPick> {
+    match visible {
+        VisibleClipsState::Rendered(vis) if slot < vis.count => Some(WinVPendingPick::ClipId(vis.ids[slot])),
+        VisibleClipsState::Rendered(_) | VisibleClipsState::UnknownFrame => None,
+        VisibleClipsState::NotYetRendered => Some(WinVPendingPick::Slot(slot)),
+    }
+}
+
+fn win_v_allowed(enabled: bool, conflict: bool, any_full: bool) -> bool {
+    enabled && !conflict && !any_full
 }
 
 /// 与窗口无关的状态：换材质、换缩放重建窗口时不丢
@@ -196,7 +257,7 @@ pub struct Isle {
     watch: Option<(f32, Option<Instant>)>,
     jobs: Vec<Job>,
     pub shelf: Vec<String>,
-    /// 最近复制的文字，只在内存里，退出即消失
+    /// 最近复制的文字和图片，只在内存里，退出即消失
     pub clips: Vec<Clip>,
     /// 看到列表的第几页，换页签时回到开头
     leaf: usize,
@@ -208,6 +269,21 @@ pub struct Isle {
     again: Option<ClipRetry>,
     /// 全屏/游戏期间暂存的纯图片剪贴板序号：(seq, order, hist_gen, img_gen)
     pending_clip_img: Option<(u32, u64, u64, u64)>,
+    /// 当前是否由 Win+V 呼出（选条自动粘贴、点岛外或 Esc 收起）
+    pub win_v_mode: bool,
+    /// 按下 Win+V 时的原前台窗口句柄与进程号
+    pub win_v_target: isize,
+    pub win_v_target_pid: u32,
+    /// 打开剪贴板页（Win+V 或普通 :clipboard）瞬间的前台窗口句柄，用于跨/同进程失焦校验
+    pub clips_fg: isize,
+    /// 按 island_rev 绑定的当页剪贴板条目 ID 快照队列（供异步帧返回前锁定可见条目）
+    clip_snapshots: std::collections::VecDeque<ClipPageSnapshot>,
+    /// 最近一次真正绘制到屏幕上的剪贴板帧快照（独立于有界队列，不被后续刷新挤出）
+    rendered_clips: Option<ClipPageSnapshot>,
+    /// 本次展开周期内是否已经真正成功上屏过一次剪贴板帧（区分首帧未绘与快照缺失）
+    clips_presented: bool,
+    /// Win+V 展开动画或新帧返回前已拦截的数字键请求（有可见旧帧时锁定条目 ID，首帧前缓冲槽位）
+    win_v_pending_pick: Option<WinVPendingPick>,
     /// 已经有倒计时，又想开一个这么久的（秒）：等主人决定
     ask: Option<u32>,
     /// 自定义倒计时的分钟数，0 是还没调过
@@ -328,6 +404,11 @@ impl Island {
     pub fn seek_fraction(&self) -> Option<f32> {
         Some(seek_at(self.drag?, self.mouse?.0))
     }
+    // 截图提示可以从 flash 移到展开页底部的 tip，只有正在进行的手势需要避让。
+    fn busy_for_clips(&self) -> bool {
+        self.over.is_some() || self.slide.is_some() || self.drag.is_some()
+    }
+
     pub(crate) fn busy_for_offer(&self) -> bool {
         self.key || self.slide.is_some() || self.over.is_some() || self.drag.is_some() || self.grab.is_some()
     }
@@ -611,7 +692,7 @@ impl App {
     }
     /// 只读取当前提供者的功能开关和外观。
     pub(crate) fn feat(&self, k: &str) -> bool { self.plugins.isle().and_then(|p| p.ext.island.as_ref()).is_some_and(|i| i.enabled(k)) }
-    pub(crate) fn hist_img_on(&self) -> bool { self.feat("hist") && self.feat("hist_img") }
+    pub(crate) fn hist_img_on(&self) -> bool { self.feat("hist_img") && self.isle_clips_available() }
     pub(crate) fn defer_clip_img_capture(&self) -> bool { self.game.active || self.any_full() }
 
     /// 当前的活动，重要的在前；末尾总有一个工具页
@@ -919,9 +1000,17 @@ impl App {
             self.isle.again = None;
             self.isle.pending_clip_img = None;
             self.isle_preview_hide();
+            self.invalidate_clip_hits();
+            self.isle.clip_snapshots.clear();
+            self.isle.rendered_clips = None;
+            self.isle.clips_presented = false;
+            crate::winkey::clear_winv_snapshot();
+            crate::winkey::clear_winv_captures();
+            self.isle.win_v_pending_pick = None;
             self.isle.notes = Default::default();
             self.isle.ask = None;
             self.isle.leaf = 0;
+            self.close_win_v_clips();
             if let Some(i) = &mut self.island {
                 i.acts.clear();
                 i.requested = None;
@@ -965,6 +1054,14 @@ impl App {
             self.isle.again = None;
             self.isle.pending_clip_img = None;
             self.isle_preview_hide();
+            self.invalidate_clip_hits();
+            self.isle.clip_snapshots.clear();
+            self.isle.rendered_clips = None;
+            self.isle.clips_presented = false;
+            crate::winkey::clear_winv_snapshot();
+            crate::winkey::clear_winv_captures();
+            self.isle.win_v_pending_pick = None;
+            self.close_win_v_clips();
         } else if !self.hist_img_on() {
             let n = self.isle.clips.len();
             self.isle.clips.retain(|c| c.image.is_none());
@@ -974,7 +1071,10 @@ impl App {
             self.isle.pending_clip_img = None;
             tasks::clear_clip_img_tasks();
             if !self.cfg.isle_shots { tasks::clear_shared_clip_image_cache(); }
-            if self.isle.clips.len() != n { self.isle_preview_hide(); }
+            if self.isle.clips.len() != n {
+                self.invalidate_clip_hits();
+                self.isle_preview_hide();
+            }
         }
         if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); self.isle_mic_back(); }
@@ -984,6 +1084,310 @@ impl App {
         self.isle.context = if want { self.island_context() } else { Default::default() };
         self.island_update();
         if want && self.full && self.cfg.isle_fullscreen { self.isle_top(); }
+        self.sync_win_v_hook();
+    }
+
+    /// Win+V 剪贴板会话是否可用（要求场景模式 + 非空 JS + 插件权限与状态健康）
+    pub fn island_winv_ready(&self) -> bool {
+        // 任一显示器全屏都让系统处理，钩子另行检查刷新间隙内刚进入全屏的前台窗口。
+        win_v_allowed(self.cfg.win_v, self.win_v_conflict, self.any_full())
+            && self.island.is_some()
+            && self.isle_clips_available()
+            && self.isle_option("scene") == "1"
+            && self.plugins.isle().is_some_and(|p| p.may("island") && !p.js.is_empty() && !p.needs_island_update() && p.err.is_empty())
+    }
+
+    /// 岛内菜单关闭后，若未固定且非 Win+V 会话且鼠标不在岛上，重新启动离开收起定时器
+    pub(crate) fn rearm_island_leave(&mut self) {
+        if !self.isle.keep && !self.isle.win_v_mode {
+            if let Some(leave) = self.island.as_ref().filter(|i| i.open && i.mouse.is_none()).map(|i| i.motion.leave) {
+                self.timer(T_ISLE, leave);
+            }
+        }
+    }
+
+    /// 清除已经失效的剪贴板列表命中区，避免重绘失败后旧坐标点击误操作新数组索引
+    fn invalidate_clip_hits(&mut self) {
+        if let Some(i) = &mut self.island {
+            i.hits.retain(|h| !matches!(h.1, Do::Clip(_) | Do::ClipDo(_) | Do::ClipPin(_) | Do::ClipDel(_)));
+        }
+    }
+
+    /// 同步 Win+V 全局钩子：仅在钩子实际激活且无状态变化时跳过；若 SetWindowsHookExW 失败不误缓存 true
+    pub fn sync_win_v_hook(&mut self) {
+        if self.away() { return self.home(|a| a.sync_win_v_hook()); }
+        let want = !cfg!(feature = "shot") && self.island_winv_ready();
+        if want == self.win_v_hook_on && (!want || crate::winkey::is_win_v_active()) { return; }
+        let applied = crate::winkey::set_win_v(want, false);
+        self.win_v_hook_on = want && applied;
+    }
+
+    /// 同步 Win+V 展开态：失去可用性时先收起活动会话；切页/收起时清理监听并在仍展开时补回离开计时
+    pub(crate) fn sync_winv_open_state(&mut self) {
+        let open = self.island.as_ref().is_some_and(|i| i.open);
+        let ready = open && self.island_winv_ready();
+        if self.isle.win_v_mode && open && !ready {
+            self.collapse_clips_session();
+            return;
+        }
+        let on_clips = open && ready && self.stage().0 == A::Clips;
+        if !on_clips {
+            self.isle.win_v_pending_pick = None;
+            self.isle.clip_snapshots.clear();
+            self.isle.rendered_clips = None;
+            self.isle.clips_presented = false;
+            crate::winkey::clear_winv_snapshot();
+            self.isle.clips_fg = 0;
+            if self.isle.win_v_mode {
+                self.isle.win_v_mode = false;
+                self.isle.win_v_target = 0;
+                self.isle.win_v_target_pid = 0;
+                tasks::cancel_pending_paste();
+                crate::winkey::clear_winv_captures();
+                self.sync_quiet_watch();
+                if open { self.rearm_island_leave(); }
+            }
+        }
+        crate::winkey::set_winv_open(self.isle.win_v_mode && on_clips);
+    }
+
+    pub(crate) fn open_win_v_clips_with_target(&mut self, hook_target: Option<(isize, u32)>) {
+        if self.away() { return self.home(|a| a.open_win_v_clips_with_target(hook_target)); }
+        if !self.island_winv_ready() {
+            crate::winkey::cancel_winv_opening();
+            crate::winkey::clear_winv_captures();
+            return;
+        }
+        if self.island.as_ref().is_some_and(Island::busy_for_clips) {
+            crate::winkey::cancel_winv_opening();
+            crate::winkey::clear_winv_captures();
+            return;
+        }
+        let already_on_clips = self.island.as_ref().is_some_and(|i| i.open) && self.stage().0 == A::Clips;
+        tasks::cancel_pending_paste();
+        // 先关闭其他已获焦弹窗（如应用启动器），再按钩子快照确定粘贴目标
+        self.each(|a| a.close_pop());
+        let (cur_fg, cur_pid) = match hook_target {
+            Some((fg, pid)) if fg != 0 && pid == std::process::id() => {
+                // 钩子触发时焦点在本进程弹窗上：关闭弹窗后重采底层应用窗口
+                let nf = unsafe { GetForegroundWindow() }.0 as isize;
+                let np = if nf != 0 { crate::taskbar::pid_of(tasks::hw(nf)) } else { 0 };
+                (nf, np)
+            }
+            Some((fg, pid)) => {
+                // 严格锁定钩子按键瞬间的前台目标（无有效目标则置 0，仅复制不误粘贴到切换后的应用 B）
+                (fg, pid)
+            }
+            None => {
+                let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                let pid = if fg != 0 { crate::taskbar::pid_of(tasks::hw(fg)) } else { 0 };
+                (fg, pid)
+            }
+        };
+        self.isle.win_v_mode = true;
+        self.isle.clips_fg = cur_fg;
+        self.isle.win_v_target = cur_fg;
+        self.isle.win_v_target_pid = cur_pid;
+        self.isle.win_v_pending_pick = None;
+        if already_on_clips {
+            // 原地从普通入口切到 Win+V 时保留当前仍在屏的快照，防止新帧返回前误按第 1 页槽位选条
+            if let Some(vis) = self.isle.rendered_clips {
+                self.isle.clip_snapshots.retain(|s| s.rev == vis.rev);
+            } else {
+                self.isle.clip_snapshots.clear();
+            }
+        } else {
+            self.isle.rendered_clips = None;
+            self.isle.clips_presented = false;
+            self.isle.clip_snapshots.clear();
+            crate::winkey::clear_winv_snapshot();
+        }
+        (self.isle.page, self.isle.leaf) = (Some(A::Clips), 0);
+        if let Some(i) = &mut self.island {
+            if let Some(flash) = i.flash.take() { i.tip = Some(flash); }
+            (i.open, i.peek) = (true, false);
+        }
+        self.untimer(T_ISLE);
+        crate::winkey::set_winv_open(true);
+        self.sync_quiet_watch();
+        self.island_update();
+        self.anim();
+        self.isle_show();
+    }
+
+    /// 按 Win+V 切换灵动岛剪贴板展开/收起；按消息携带的 req_id 精确消费并校验代际
+    pub fn toggle_win_v_clips(&mut self, req_id: usize) {
+        if self.away() { return self.home(|a| a.toggle_win_v_clips(req_id)); }
+        let Some(req) = crate::winkey::take_winv_open_req(req_id) else { return };
+        if !self.cfg.win_v || req.gen != crate::winkey::current_winv_open_gen() { return; }
+        if !self.island_winv_ready() {
+            self.close_win_v_clips();
+            self.sync_win_v_hook();
+            return;
+        }
+        if req.toggle_close {
+            self.close_win_v_clips();
+        } else {
+            let already = self.isle.win_v_mode && self.island.as_ref().is_some_and(|i| i.open) && self.stage().0 == A::Clips;
+            if already {
+                self.close_win_v_clips();
+            } else {
+                self.open_win_v_clips_with_target(Some((req.fg_hwnd, req.fg_pid)));
+            }
+        }
+    }
+
+    /// 结束 Win+V 会话但保持灵动岛展开（供岛自身导航菜单与右键菜单使用）
+    pub(crate) fn end_clips_session_keep_open(&mut self) {
+        if self.away() { return self.home(|a| a.end_clips_session_keep_open()); }
+        if !self.isle.win_v_mode { return; }
+        self.isle.win_v_mode = false;
+        self.isle.clips_fg = 0;
+        self.isle.win_v_target = 0;
+        self.isle.win_v_target_pid = 0;
+        self.isle.win_v_pending_pick = None;
+        self.isle.rendered_clips = None;
+        self.isle.clips_presented = false;
+        tasks::cancel_pending_paste();
+        crate::winkey::cancel_winv_opening();
+        crate::winkey::clear_winv_snapshot();
+        crate::winkey::clear_winv_captures();
+        crate::winkey::set_winv_open(false);
+        self.sync_quiet_watch();
+    }
+
+    fn collapse_clips_session(&mut self) {
+        self.isle.win_v_mode = false;
+        self.isle.clips_fg = 0;
+        self.isle.win_v_target = 0;
+        self.isle.win_v_target_pid = 0;
+        self.isle.win_v_pending_pick = None;
+        self.isle.rendered_clips = None;
+        self.isle.clips_presented = false;
+        self.isle.clip_snapshots.clear();
+        crate::winkey::cancel_winv_opening();
+        crate::winkey::clear_winv_snapshot();
+        crate::winkey::clear_winv_captures();
+        crate::winkey::set_winv_open(false);
+        if let Some(i) = &mut self.island {
+            (i.open, i.mouse) = (false, None);
+            if i.key || i.inbox.active() || i.offering() { i.flash = i.tip.take(); }
+        }
+        if !self.isle.keep {
+            self.isle.page = None;
+            self.isle.leaf = 0;
+        }
+        self.untimer(T_ISLE);
+        self.sync_quiet_watch();
+        self.island_update();
+        self.anim();
+    }
+
+    /// 收起由 Win+V 呼出的灵动岛剪贴板；即使会话尚未建立也同步取消 300ms 展开窗口与排队打开请求
+    pub fn close_win_v_clips(&mut self) {
+        if self.away() { return self.home(|a| a.close_win_v_clips()); }
+        crate::winkey::cancel_winv_opening();
+        crate::winkey::clear_winv_captures();
+        if !self.isle.win_v_mode { return; }
+        self.collapse_clips_session();
+    }
+
+    fn visible_clips_state(&self) -> VisibleClipsState {
+        if let Some(snap) = self.isle.rendered_clips {
+            return VisibleClipsState::Rendered(snap);
+        }
+        if self.isle.clips_presented {
+            VisibleClipsState::UnknownFrame
+        } else {
+            VisibleClipsState::NotYetRendered
+        }
+    }
+
+    fn win_v_pick_ready(&self) -> bool {
+        if !self.isle.win_v_mode
+            || !self.island_winv_ready()
+            || !self.island.as_ref().is_some_and(|i| i.open && !i.moving())
+            || self.stage().0 != A::Clips
+        {
+            return false;
+        }
+        let rev = self.plugins.island_rev;
+        self.plugins.island_frame().is_some_and(|f| f.rev == rev && (!f.body.is_empty() || !f.layers.is_empty()))
+            && self.isle.rendered_clips.is_some_and(|s| s.rev == rev)
+            && self.isle.clip_snapshots.back().is_some_and(|s| s.rev == rev)
+    }
+
+    pub(crate) fn flush_win_v_pending_pick(&mut self) {
+        if !self.win_v_pick_ready() { return; }
+        let Some(pending) = self.isle.win_v_pending_pick.take() else { return };
+        match pending {
+            WinVPendingPick::Slot(slot) => self.pick_win_v_clip_slot(slot),
+            WinVPendingPick::ClipId(want_id) => {
+                if let Some(k) = self.isle.clips.iter().position(|c| c.id == want_id) {
+                    self.isle_do(Do::Clip(k));
+                }
+            }
+        }
+    }
+
+    fn pick_win_v_clip_slot(&mut self, slot: usize) {
+        if !self.isle.win_v_mode || !self.island_winv_ready() || self.stage().0 != A::Clips {
+            return;
+        }
+        if self.isle.win_v_pending_pick.is_some() { return; }
+        if !self.win_v_pick_ready() {
+            self.isle.win_v_pending_pick = pending_pick_for_slot(self.visible_clips_state(), slot);
+            return;
+        }
+        self.isle.win_v_pending_pick = None;
+        let rev = self.plugins.island_rev;
+        let Some(snap) = self.isle.rendered_clips.filter(|s| s.rev == rev)
+            .or_else(|| snapshot_for_rev(&self.isle.clip_snapshots, rev))
+        else { return };
+        if slot >= snap.count { return; }
+        let want_id = snap.ids[slot];
+        if let Some(k) = self.isle.clips.iter().position(|c| c.id == want_id) {
+            self.isle_do(Do::Clip(k));
+        }
+    }
+
+    /// 处理由 WM_WINV 精确 ID 投递的数字快选与翻页事件（旧代次或已取消的消息不会出队新捕获）
+    pub fn handle_win_v_key(&mut self, cid: usize) {
+        if self.away() { return self.home(|a| a.handle_win_v_key(cid)); }
+        let Some(ev) = crate::winkey::take_winv_key_event(cid) else { return };
+        match ev {
+            crate::winkey::WinVKeyEvent::Pick { slot, capture } => self.pick_win_v_clip_captured(slot, capture),
+            crate::winkey::WinVKeyEvent::Page { next } => self.leaf_win_v_clips(next),
+        }
+    }
+
+    fn pick_win_v_clip_captured(&mut self, slot: usize, captured: crate::winkey::WinVKeyCapture) {
+        if !self.isle.win_v_mode || !self.island_winv_ready() || self.stage().0 != A::Clips {
+            return;
+        }
+        if self.isle.win_v_pending_pick.is_some() {
+            return;
+        }
+        match captured {
+            crate::winkey::WinVKeyCapture::OutOfRange => {}
+            crate::winkey::WinVKeyCapture::ClipId(want_id) => {
+                if !self.win_v_pick_ready() {
+                    self.isle.win_v_pending_pick = Some(WinVPendingPick::ClipId(want_id));
+                    return;
+                }
+                if let Some(k) = self.isle.clips.iter().position(|c| c.id == want_id) {
+                    self.isle_do(Do::Clip(k));
+                }
+            }
+            crate::winkey::WinVKeyCapture::NotRendered => self.pick_win_v_clip_slot(slot),
+        }
+    }
+
+    /// Win+V 展开态按左右键翻页
+    pub fn leaf_win_v_clips(&mut self, next: bool) {
+        if self.away() { return self.home(|a| a.leaf_win_v_clips(next)); }
+        if !self.isle.win_v_mode || !self.island_winv_ready() || !self.island.as_ref().is_some_and(|i| i.open) || self.stage().0 != A::Clips { return; }
+        self.isle_do(Do::Leaf(next));
     }
 
     #[cfg(feature = "shot")]
@@ -1175,6 +1579,8 @@ impl App {
         if self.island.is_none() { return; }
         if self.full {
             self.isle_preview_hide();
+            self.close_win_v_clips();
+            self.sync_win_v_hook();
             self.reset_notices();
             self.untimer(T_ISLE);
             if !self.cfg.isle_fullscreen {
@@ -1190,6 +1596,7 @@ impl App {
             self.island_update();
             self.isle_top();
         } else {
+            self.sync_win_v_hook();
             self.isle.context = self.island_context();
             self.island_update();
             self.isle_top();
@@ -1237,6 +1644,20 @@ impl App {
             let surface = self.provider_surface(page, i.open);
             self.plugins.publish_island(&focus,i.open,if i.open {(bw,big)} else {compact},surface);
         }
+        if page == A::Clips && self.island.as_ref().is_some_and(|i| i.open)
+            && self.isle_option("scene") == "1"
+            && self.plugins.isle().is_some_and(|p| p.may("island") && !p.js.is_empty())
+        {
+            let (range, _, _) = smart::leaf(self.isle.clips.len(), CLIP_PAGE, self.isle.leaf);
+            let mut ids = [0u64; CLIP_PAGE];
+            let mut count = 0usize;
+            for k in range {
+                if let Some(item) = self.isle.clips.get(k) {
+                    if count < CLIP_PAGE { ids[count] = item.id; count += 1; }
+                }
+            }
+            push_clip_snapshot(&mut self.isle.clip_snapshots, ClipPageSnapshot { rev: self.plugins.island_rev, ids, count });
+        }
         if let Some(i) = &mut self.island {
             if i.pending_layout.is_some() {
                 if i.flash.is_none() && !calm && self.plugins.island_frame().is_none()
@@ -1281,6 +1702,7 @@ impl App {
         i.line_motion |= i.to == line_box;
 
         if c.is_none() { i.open = false; }
+        let open_now = i.open;
         // 首次出现从中间一点展开
         if i.cur.0 == 0.0 && i.to.0 > 0.0 { i.cur = (i.to.1, i.to.1); }
         if calm {
@@ -1308,7 +1730,11 @@ impl App {
         // 正在动的时候只是换了内容：计时接着走，否则这一段时间就凭空丢了，看着像顿了一下
         if !going { i.last = None; }
         // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
-        if !i.moving() { self.island_draw(); }
+        let moving_now = i.moving();
+        if !moving_now { self.island_draw(); }
+        if !open_now || self.isle.win_v_mode { self.sync_winv_open_state(); }
+        self.sync_win_v_hook();
+        if !moving_now { self.flush_win_v_pending_pick(); }
         self.sync_hover_clip_preview();
         if self.island_gap() != was { self.draw_bar(); }
     }
@@ -1370,7 +1796,7 @@ impl App {
     }
     /// 异步将图片 1:1 写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
     fn isle_copy_image(&mut self, png: std::sync::Arc<Vec<u8>>) {
-        tasks::copy_image_async(png, self.ctl);
+        tasks::copy_image_async(png, self.ctl, None);
     }
     /// 后台图片写回剪贴板失败后，在界面线程弹出可重试提示
     pub fn isle_clip_copy_failed(&mut self) {
@@ -1388,12 +1814,18 @@ impl App {
         if let Some(at) = self.island.as_ref().and_then(|i| i.pending_layout) {
             if at.elapsed().as_millis() < 40 && self.plugins.island_frame().is_none() { return; }
             self.island_update();
-            if !self.island.as_ref().is_some_and(Island::moving) { return; }
+            if !self.island.as_ref().is_some_and(Island::moving) {
+                self.flush_win_v_pending_pick();
+                return;
+            }
         }
         if let Some(i) = &mut self.island {
             i.step(self.cfg.motion());
         }
         self.island_draw();
+        if !self.island.as_ref().is_some_and(Island::moving) {
+            self.flush_win_v_pending_pick();
+        }
         #[cfg(feature = "shot")]
         FRAMES.lock().unwrap().push(t.elapsed().as_secs_f32() * 1000.0);
     }
@@ -1452,9 +1884,15 @@ impl App {
             let n = self.isle.clips.len();
             self.isle.clips.retain(|c| c.pin || c.at.elapsed().as_secs() < CLIP_LIFE);
             if self.isle.clips.len() != n {
-                self.sync_hover_clip_preview();
+                self.invalidate_clip_hits();
                 self.island_update();
                 self.sync_hover_clip_preview();
+            }
+        }
+        if self.isle.win_v_mode && !crate::quiet::fresh() {
+            let cur_fg = unsafe { GetForegroundWindow() }.0 as isize;
+            if cur_fg != 0 && cur_fg != self.isle.clips_fg {
+                self.close_win_v_clips();
             }
         }
     }
@@ -1520,7 +1958,7 @@ impl App {
         {
             return;
         }
-        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, false, true, false, self.ctl);
+        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, false, true, false, self.cfg.isle_shots && !self.cfg.dnd, self.ctl);
     }
     /// 剪贴板更新：仅做非阻塞格式检查后交由后台线程读取文字或解码图片，与 5 秒截图预览按序号共享解码结果；
     /// 游戏/全屏期间不立即做大图转码，仅记录纯图片序号待退出后补捕。
@@ -1540,13 +1978,13 @@ impl App {
         if defer_img {
             let has_text = unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(13) }.is_ok();
             if has_text {
-                tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, false, want_link, self.ctl);
+                tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, false, want_link, false, self.ctl);
             } else {
                 self.isle.pending_clip_img = Some((seq, order, hist_gen, img_gen));
             }
             return;
         }
-        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, want_img, want_link, self.ctl);
+        tasks::enqueue_clip_capture(seq, order, hist_gen, img_gen, want_hist, want_img, want_link, self.cfg.isle_shots && !self.cfg.dnd, self.ctl);
     }
     /// 后台剪贴板文字读取或图片解码完成，按捕获顺序和代次安全回 UI 线程入库
     pub fn isle_clip_img_ready(&mut self) {
@@ -1581,7 +2019,7 @@ impl App {
             }
         }
         if changed {
-            self.sync_hover_clip_preview();
+            self.invalidate_clip_hits();
             if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
             self.sync_hover_clip_preview();
         }
@@ -1708,24 +2146,31 @@ impl App {
         self.feat("hist") && self.plugins.isle().is_some_and(|p| p.may("clipboard"))
     }
     /// 全局热键不接管 Win+V，也不自动启用历史。给鼠标移入面板留出时间。
-    pub(crate) fn toggle_isle_clips(&mut self) {
-        if self.full || !self.isle_clips_available() { return; }
-        let Some(i) = &mut self.island else { return };
-        if i.over.is_some() || i.slide.is_some() || i.drag.is_some() || i.offering() { return; }
+    pub(crate) fn toggle_isle_clips(&mut self) -> bool {
+        if self.full || !self.isle_clips_available() { return false; }
+        let Some(i) = &mut self.island else { return false };
+        if i.busy_for_clips() { return false; }
         if i.open && self.isle.page == Some(A::Clips) {
+            if self.isle.win_v_mode {
+                self.isle.keep = false;
+                self.collapse_clips_session();
+                return true;
+            }
             i.open = false;
             self.isle.keep = false;
             self.isle.page = None;
             self.isle.leaf = 0;
-            if i.key || i.inbox.active() { i.flash = i.tip.take(); }
+            if i.key || i.inbox.active() || i.offering() { i.flash = i.tip.take(); }
             self.untimer(T_ISLE);
             self.island_update();
-            return self.anim();
+            self.anim();
+            return true;
         }
         if let Some(flash) = i.flash.take() { i.tip = Some(flash); }
         self.open_island_page(A::Clips);
         self.isle_top();
         self.timer(T_ISLE, 5000);
+        true
     }
 
     fn open_island_page(&mut self, page: A) {
@@ -1772,12 +2217,22 @@ impl App {
             Do::Watch => { let p = s.passed(); s.watch = Some(match s.watch { None => (0.0, Some(Instant::now())), Some((_, Some(_))) => (p.unwrap_or(0.0), None), Some((a, None)) => (a, Some(Instant::now())) }); }
             Do::WatchStop => s.watch = None,
             Do::Browse => return self.browse_island(),
-            Do::Page(a) | Do::Side(a) => { (s.page, s.leaf) = (Some(a), 0); self.isle_preview_hide(); self.isle_show(); }
+            Do::Page(a) | Do::Side(a) => {
+                (s.page, s.leaf, s.win_v_pending_pick) = (Some(a), 0, None);
+                if a != A::Clips {
+                    s.clip_snapshots.clear();
+                    s.rendered_clips = None;
+                }
+                self.isle_preview_hide();
+                self.isle_show();
+                self.sync_winv_open_state();
+            }
             Do::Leaf(next) => {
                 let (n, per) = match self.stage().0 { A::Shelf => (self.isle.shelf.len(), SHELF_PAGE), A::Clips => (self.isle.clips.len(), CLIP_PAGE), _ => (self.isle.jobs.len() + self.isle.past.len(), JOB_PAGE) };
                 let (_, at, all) = smart::leaf(n, per, self.isle.leaf);
                 self.isle.leaf = if next { (at + 1).min(all - 1) } else { at.saturating_sub(1) };
                 self.isle_preview_hide();
+                self.isle.win_v_pending_pick = None;
             }
             Do::Lead(a) => {
                 let k = self.act_key(a);
@@ -1885,9 +2340,29 @@ impl App {
                     None => ClipRetry::Text(c.text.clone()),
                 }) else { return };
                 self.isle_preview_hide();
+                self.isle.again = None;
+                let win_v = self.isle.win_v_mode;
+                let paste = if win_v && self.cfg.win_v_paste && unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } >= 0 {
+                    tasks::PasteTarget::new(self.isle.win_v_target, self.isle.win_v_target_pid)
+                } else { None };
                 return match item {
+                    ClipRetry::Image(png) => {
+                        if win_v { self.close_win_v_clips(); }
+                        tasks::copy_image_async(png, self.ctl, paste);
+                    }
+                    ClipRetry::Text(t) if win_v => {
+                        let Some(seq) = tasks::copy_text_seq(&t) else {
+                            self.isle.again = Some(ClipRetry::Text(t));
+                            return self.isle_failed(Do::Again);
+                        };
+                        self.close_win_v_clips();
+                        if let Some(target) = paste {
+                            tasks::send_paste_to(target, seq, self.ctl);
+                        } else {
+                            self.say(0xE8C8, GREEN, t!("island.copied"), "");
+                        }
+                    }
                     ClipRetry::Text(t) => self.isle_copy(t, t!("island.copied")),
-                    ClipRetry::Image(png) => self.isle_copy_image(png),
                 };
             }
             Do::ClipDo(k) => {
@@ -1907,9 +2382,10 @@ impl App {
                 c.pin ^= true;
                 let at = if c.pin { 0 } else { pins - 1 };
                 s.clips.insert(at, c);
+                self.invalidate_clip_hits();
                 self.isle_preview_hide();
             },
-            Do::ClipDel(k) => if k < s.clips.len() { s.clips.remove(k); s.again = None; self.isle_preview_hide(); },
+            Do::ClipDel(k) => if k < s.clips.len() { s.clips.remove(k); s.again = None; self.invalidate_clip_hits(); self.isle_preview_hide(); },
             Do::Again => {
                 match s.again.take() {
                     Some(ClipRetry::Text(t)) => self.isle_copy(t, t!("island.copied")),
@@ -1918,7 +2394,7 @@ impl App {
                 }
                 return;
             }
-            Do::ClearClips => { tasks::bump_clip_hist_gen(); s.clips.clear(); s.again = None; self.isle_preview_hide(); },
+            Do::ClearClips => { tasks::bump_clip_hist_gen(); s.clips.clear(); s.again = None; self.invalidate_clip_hits(); self.isle_preview_hide(); },
             Do::Shot => { self.offer_save(false); return; }
             Do::Go => {
                 let keep = s.keep;
@@ -2013,13 +2489,14 @@ impl App {
         let logos: Vec<_> = if act==A::Notes && provider.is_some_and(|p|p.may("notifications")) {
             self.isle.notes.1.iter().take(6).map(|(n,_)|self.island_logo(n)).collect()
         } else { vec![] };
-        let clip_range = if act == A::Clips { smart::leaf(self.isle.clips.len(), CLIP_PAGE, self.isle.leaf).0 } else { 0..0 };
         let (hh, y) = (self.isle_h(), self.isle_y());
         let bar_bold = self.cfg.bar_bold;
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
         let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
         let calm = !self.fx_ok();
+        let clips_scene_ready = self.isle_option("scene") == "1"
+            && provider.is_some_and(|p| p.may("island") && !p.js.is_empty() && !p.needs_island_update() && p.err.is_empty());
         let Some(i) = &mut self.island else { return };
         if !i.moving() || full || i.flash.is_some() { i.outgoing = None; }
         if full || i.flash.is_some() { i.motion_layer = None; }
@@ -2033,6 +2510,12 @@ impl App {
         let frame = if big { expanded } else { small };
         let shell = frame.map(|f| &f.shell);
         let interactive = big && i.open && frame.is_some_and(|f|f.rev==self.plugins.island_rev);
+        let clips_frame_expected = big && i.open && act == A::Clips && clips_scene_ready;
+        let painted_clips_rev = if clips_frame_expected {
+            frame.filter(|f| !f.body.is_empty() || !f.layers.is_empty()).map(|f| f.rev)
+        } else {
+            None
+        };
 
         if (full && !full_line) || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             i.go = motion::Fade::new();
@@ -2113,7 +2596,12 @@ impl App {
             _ => frame.and_then(|f| f.radius).map_or(rad, |n| n.min(r.h/2.0))
         };
         let mut neck = 7.0 + 9.0 * p;
-        let clip_page = &st.clips[clip_range];
+        // JS 回帧前可能仍在画上一页，缩略图和数字键必须指向同一份快照。
+        let clip_snapshot = painted_clips_rev.and_then(|rev| {
+            snapshot_for_rev(&st.clip_snapshots, rev).or_else(|| st.rendered_clips.filter(|s| s.rev == rev))
+        });
+        let images = clip_snapshot.map(|snap| snap.images(&st.clips));
+        let clip_page = images.as_ref().map_or(&[][..], |images| &images[..]);
         i.resources.refresh(g,provider,frame,clip_page);
         let resources = &i.resources;
         let (white, dim, faint) = (rgba(0xFFFFFF, 1.0), rgba(0xFFFFFF, 0.6), rgba(0xFFFFFF, 0.18));
@@ -2244,7 +2732,7 @@ impl App {
         let cache = !crate::raster::active() && big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
-        i.surf.draw(g, |g| {
+        let presented = i.surf.try_draw_in(g, 255, None, |g| {
             let rad = shape.h / 2.0 * (1.0 - shoulder) + rad.min(shape.h / 2.0) * shoulder;
             let notch = notch && !capsule;
             if k < 1.0 {
@@ -2536,7 +3024,7 @@ impl App {
             }
         });
         if i.moving() && (!i.open || !interactive) { hits.clear(); acts.clear(); }
-        (i.hits, i.acts) = (hits, acts);
+        if presented { (i.hits, i.acts) = (hits, acts); }
         // Keep the meter subscription while resizing. The overlay itself is suppressed by beat_tick.
         if !i.moving() {
             let changed = i.eq.is_some() != eq.get().is_some();
@@ -2548,6 +3036,25 @@ impl App {
         // 仅重画当前演唱行的进度，复用页面底图，不触发 JS、Dock 或顶栏刷新。
         if words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false) {
             self.timer(T_WORDS, 33);
+        }
+        if presented {
+            if painted_clips_rev.is_some() {
+                self.isle.rendered_clips = clip_snapshot;
+                self.isle.clips_presented = true;
+            } else if clips_frame_expected {
+                self.isle.rendered_clips = None;
+            } else {
+                self.isle.rendered_clips = None;
+                self.isle.clips_presented = false;
+            }
+            if let Some(snap) = self.isle.rendered_clips {
+                crate::winkey::set_winv_snapshot(snap.ids, snap.count);
+            } else if clips_frame_expected && self.isle.clips_presented {
+                // 已呈现过的剪贴板场景退化为空帧或未知快照时发布 0 条有效快照，使钩子捕获 OutOfRange 而非 NotRendered，避免盲粘新帧
+                crate::winkey::set_winv_snapshot([0; 6], 0);
+            } else {
+                crate::winkey::clear_winv_snapshot();
+            }
         }
         self.sync_hover_clip_preview();
     }
@@ -2703,8 +3210,9 @@ impl App {
         // 尺寸变化时系统会误报离开，以光标实际位置为准
         let p = behavior::cursor();
         let s = &i.surf;
-        // 固定展开；或者设成点击才展开
-        if i.open && (self.isle.keep || i.drag.is_some() || i.slide.is_some()) { return; }
+        // 固定展开、Win+V 会话态、菜单打开或正在拖动滑块时不自动因鼠标离开而收起
+        if i.open && (self.isle.keep || self.isle.win_v_mode || i.drag.is_some() || i.slide.is_some()
+            || matches!(self.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. }))) { return; }
         let over = i.mouse.is_some() || ((i.open || i.peek) && p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h);
         if !i.open && press == 2 {
             // Enter once per visit. Only an explicit click can open a preview.
@@ -2945,6 +3453,22 @@ mod tests {
                 thumb_px: std::sync::Arc::new(vec![0u8; 16 * 12 * 4]),
             })
         };
+        // 两张同尺寸图片顺序改变时，旧画面仍显示原图。已移除的图片不替换为新条目。
+        let a = mk(11, 10, 1);
+        let b = mk(12, 10, 2);
+        let page = ClipPageSnapshot { rev: 7, ids: [a.id, b.id, 0, 0, 0, 0], count: 2 };
+        let mut reordered = vec![b, a];
+        assert_eq!(page.images(&reordered)[0].unwrap().hash, 11);
+        reordered.pop();
+        assert!(page.images(&reordered)[0].is_none());
+
+        // 较早的 A 取消固定后在 B 前面，超预算仍优先淘汰 A。
+        let mut unpinned = vec![mk(1, 13 << 20, 1), mk(2, 13 << 20, 2)];
+        push_clip(&mut unpinned, Clip::new("after".into()));
+        assert_eq!(unpinned.len(), 2);
+        assert_eq!(unpinned[1].image.as_ref().unwrap().hash, 2);
+        drop(unpinned);
+
         let mut v = vec![];
         push_clip(&mut v, mk(1, 10 << 20, 1));
         v[0].pin = true;
@@ -3028,6 +3552,60 @@ mod tests {
         );
         let opts2 = opt_in.ext.island.as_ref().unwrap();
         assert!(opts2.enabled("hist") && opts2.enabled("hist_img"));
+    }
+
+    #[test]
+    fn win_v_respects_explicit_hotkeys_and_fullscreen() {
+        assert!(win_v_allowed(true, false, false));
+        assert!(!win_v_allowed(false, false, false));
+        assert!(!win_v_allowed(true, true, false));
+        assert!(!win_v_allowed(true, false, true));
+    }
+
+    #[test]
+    fn win_v_pending_pick_locks_visible_frame_clip_id() {
+        let mut snaps = std::collections::VecDeque::new();
+        let rev10 = ClipPageSnapshot { rev: 10, ids: [101, 102, 0, 0, 0, 0], count: 2 };
+        push_clip_snapshot(&mut snaps, rev10);
+        push_clip_snapshot(&mut snaps, ClipPageSnapshot { rev: 11, ids: [999, 101, 102, 0, 0, 0], count: 3 });
+        // 旧帧 rev=10 仍在屏时按 1，应锁定该帧条目 ID 101 而非新帧槽位 0 (999)
+        assert_eq!(pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 0), Some(WinVPendingPick::ClipId(101)));
+        assert_eq!(pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 2), None);
+        // 已有帧在屏但快照不可用时必须放弃，不能盲选新帧槽位
+        assert_eq!(pending_pick_for_slot(VisibleClipsState::UnknownFrame, 0), None);
+        // 首帧尚未到达时缓冲槽位号
+        assert_eq!(pending_pick_for_slot(VisibleClipsState::NotYetRendered, 1), Some(WinVPendingPick::Slot(1)));
+        // 队列超过 8 帧后旧快照被淘汰，但独立保存的 rendered_clips 仍锁定条目 101
+        for rev in 12..=20 {
+            push_clip_snapshot(&mut snaps, ClipPageSnapshot { rev, ids: [rev, 0, 0, 0, 0, 0], count: 1 });
+        }
+        assert_eq!(snaps.len(), 8);
+        assert_eq!(snapshot_for_rev(&snaps, 10), None);
+        assert_eq!(pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 0), Some(WinVPendingPick::ClipId(101)));
+        assert_eq!(snapshot_for_rev(&snaps, 20).map(|s| s.ids[0]), Some(20));
+        // 延迟回帧 + 新条目插队回归：rev=10 在屏仍为 [A=101, B=102]，新复制 C=202 插入首位后产生 rev=21；
+        // 按下数字 1 时锁定的 pending 必须命中条目 A (101) 在新数组里的索引 1，绝不粘贴新插入的 C (202)
+        let clips_after_insert = [202u64, 101u64, 102u64];
+        let picked = pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 0);
+        assert_eq!(picked, Some(WinVPendingPick::ClipId(101)));
+        let idx = match picked {
+            Some(WinVPendingPick::ClipId(want)) => clips_after_insert.iter().position(|id| *id == want),
+            _ => None,
+        };
+        assert_eq!(idx, Some(1));
+        // 延迟回帧期间连按两键或后续越界键不得覆盖或清空首个已接受的 pending 选择
+        let mut pending: Option<WinVPendingPick> = None;
+        if pending.is_none() {
+            pending = pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 0);
+        }
+        assert_eq!(pending, Some(WinVPendingPick::ClipId(101)));
+        if pending.is_none() {
+            pending = pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 1);
+        }
+        if pending.is_none() {
+            pending = pending_pick_for_slot(VisibleClipsState::Rendered(rev10), 5);
+        }
+        assert_eq!(pending, Some(WinVPendingPick::ClipId(101)));
     }
 }
 
