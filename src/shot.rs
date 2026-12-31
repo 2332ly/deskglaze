@@ -182,7 +182,16 @@ pub fn run() {
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);
-                    for (name, net, battery) in [("wifi", sys::Net::Wifi, (82, false)), ("wired", sys::Net::Wired, (46, true)), ("offline", sys::Net::Off, (9, false))] {
+                    for (name, net, battery) in [
+                        ("wifi", sys::Net::Wifi, (82, false)),
+                        ("wired", sys::Net::Wired, (46, true)),
+                        ("offline", sys::Net::Off, (9, false)),
+                        ("charge-empty", sys::Net::Wifi, (0, true)),
+                        ("charge-half", sys::Net::Wifi, (50, true)),
+                        ("charge-80", sys::Net::Wifi, (80, true)),
+                        ("charge-full", sys::Net::Wifi, (100, true)),
+                        ("unplugged-80", sys::Net::Wifi, (80, false)),
+                    ] {
                         a.st.net = net;
                         a.st.battery = Some(battery);
                         a.cfg.st_percent = true;
