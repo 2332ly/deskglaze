@@ -20,6 +20,7 @@ mod center;
 mod config;
 mod dav;
 mod desk;
+mod display_power;
 mod dist;
 mod dock;
 mod drop;
@@ -228,6 +229,7 @@ pub enum Ev {
     /// 前台窗口动了。true：最大化、最小化、进出全屏，或换了前台
     Shape(bool),
     Display,
+    DisplayOff(bool),
     Theme,
     /// 系统的文本大小可能变了
     Text,
@@ -383,6 +385,12 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_DEVICECHANGE if APP_CTL.get()==Some(&(h.0 as isize))=>match wp.0 {
             0x8000=>emit(Ev::Note(NOTE_ATTACH)),0x8004=>emit(Ev::Note(NOTE_DETACH)),_=>{}
         },
+        WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize => {
+            if APP_CTL.get() == Some(&(h.0 as isize)) {
+                if let Some(off) = display_power::parse_off(lp) { emit(Ev::DisplayOff(off)); }
+            }
+            return LRESULT(1);
+        }
         WM_POWERBROADCAST => {
             if APP_CTL.get()==Some(&(h.0 as isize)){
                 match wp.0 {4=>emit(Ev::Note(NOTE_SUSPEND)),18=>emit(Ev::Note(NOTE_RESUME)),_=>{}}
@@ -588,10 +596,13 @@ unsafe fn run() -> windows::core::Result<()> {
 
     #[allow(unreachable_code)]
     let mut m = MSG::default();
+    let _display_watch = display_power::watch(ctl);
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
             if !pump_frame(&mut m) { return Ok(()); }
+            // 这一轮消息里可能刚收到关屏通知。
+            if display_power::off() { continue; }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

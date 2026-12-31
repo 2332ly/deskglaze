@@ -1465,10 +1465,12 @@ impl App {
             self.sync_clip_watch();
             self.anim();
         }
-        let seen = if self.plugins.counting() { self.plug_seen() } else { [false; 3] };
+        // 熄屏时保留脚本预约的 wake，只暂停显示倒计时和面板的定时刷新。
+        let visible = !display_power::off();
+        let seen = if visible && self.plugins.counting() { self.plug_seen() } else { [false; 3] };
         let c = self.plugins.count(seen);
         // 灵动岛正展开着某个插件：算出它面板里的变量，有变量的过一会儿再算
-        let page = self.isle_plug().and_then(|id| self.plugins.view(&id));
+        let page = if visible { self.isle_plug().and_then(|id| self.plugins.view(&id)) } else { None };
         if i || c[2] || page.is_some() { self.island_update(); }
         if b || c[0] {
             self.draw_bars();
@@ -1511,13 +1513,14 @@ impl App {
         if self.away() { return self.home(|a| a.anim()); }
         let bar = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full);
         let isle = self.island.as_ref().filter(|i| i.visible() && i.flash.is_none());
-        let (playing, saver) = (media::playing(), sys::saver());
+        let screen_on = !display_power::off();
+        let (playing, saver) = (screen_on && media::playing(), sys::saver());
         // 全屏只给用户主动唤出的岛采样。收为细线时 eq 已清空，不唤醒后台插件。
         let visible = playing && !saver && isle.is_some_and(|i| !self.full || self.cfg.isle_fullscreen && i.expanded_or_preview())
             && self.isle_hears();
         let on_island = visible && isle.is_some_and(|i| i.eq.is_some() && i.surf.shown.get());
         let run = live_meter(playing, saver, self.full, self.game.game_first, bar.is_some(), on_island);
-        let meter=!self.game.game_first && !self.full && self.plugins.watching("spectrum") && !saver;
+        let meter=screen_on && !self.game.game_first && !self.full && self.plugins.watching("spectrum") && !saver;
         if meter!=self.plugins.meter.is_some(){
             if meter {self.timer(T_PLUGIN_METER,67);} else {
                 self.untimer(T_PLUGIN_METER);
@@ -1986,7 +1989,7 @@ impl App {
     }
     /// 让「不确定」的进度条动起来：只在有应用在忙、并且看得见时才计时
     fn busy_tick(&mut self) {
-        let on = !self.all_full() && !sys::saver() && { let t = tray::TASKS.lock().unwrap(); self.wins.iter().any(|w| t.get(&w.hwnd).is_some_and(|t| t.state == 1)) };
+        let on = !display_power::off() && !self.all_full() && !sys::saver() && { let t = tray::TASKS.lock().unwrap(); self.wins.iter().any(|w| t.get(&w.hwnd).is_some_and(|t| t.state == 1)) };
         if on != self.busy {
             self.busy = on;
             if on { self.timer(T_BUSY, 66); } else { self.untimer(T_BUSY); }
@@ -2331,9 +2334,25 @@ impl App {
         }
     }
 
-    /// 动画和预览共用全局资源。任一屏全屏时，撤下动画监听并通知动画线程释放捕获会话。
+    /// 关屏后仍处理系统消息和倒计时。亮屏时合并补画，按当前全屏、录屏等状态恢复捕获。
+    fn display_changed(&mut self, off: bool) {
+        if !display_power::set_off(off) { return; }
+        self.sync_capture(true);
+        self.publish_displays();
+        self.busy_tick();
+        self.plug_tick();
+        if !off {
+            self.dirty_docks();
+            self.dirty_bars();
+            self.island_update();
+            self.dirty();
+        }
+        self.anim();
+    }
+
+    /// 动画和预览共用全局资源。关屏或任一屏全屏时，撤下动画监听并通知动画线程释放捕获会话。
     /// 每次都重算暂停条件，覆盖启动时已全屏、同一窗口切换全屏及断开副屏。
-    fn sync_capture(&mut self, settings_changed: bool) {
+    fn sync_capture(&mut self, force: bool) {
         let (main, rest) = (self.full_win, &self.rest);
         let was = self.game.game_first;
         // 在全屏游戏上主动唤出面板时，界面临时可见，仍要让出 CPU。
@@ -2343,12 +2362,12 @@ impl App {
             self.publish_displays();
             self.anim();
         }
-        if settings_changed || game_changed || self.capture_paused.is_none() {
+        if force || game_changed || self.capture_paused.is_none() {
             notify::preview::watch(&self.cfg, !self.game.active);
         }
         let remote = crate::compat::sync_remote(self.cfg.remote_mode, &self.wins);
-        let paused = remote || self.cfg.pause_capture(self.game.active, self.any_full());
-        if self.capture_paused.replace(paused) == Some(paused) && !settings_changed { return; }
+        let paused = display_power::off() || remote || self.cfg.pause_capture(self.game.active, self.any_full());
+        if self.capture_paused.replace(paused) == Some(paused) && !force { return; }
         tasks::pause_shots(paused);
         crate::watch_windows(&self.cfg, !paused);
         fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
@@ -2412,7 +2431,7 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool { self.beating || self.lively() }
+    pub fn animating(&self) -> bool { !display_power::off() && (self.beating || self.lively()) }
     /// 只有音柱在跳，而且还没到画下一次的时候：主循环接着等，不用每个显示帧都走一遍
     pub fn beat_rests(&self) -> bool { !self.beat_due() && !self.lively() }
     fn beat_due(&self) -> bool {
@@ -2679,7 +2698,7 @@ impl App {
             }
             Ev::FullScreen => self.dirty(),
             Ev::TaskbarState => self.timer(T_RESERVE, 500),
-            Ev::Timer(T_BUSY) => self.busy_draw(),
+            Ev::Timer(T_BUSY) => if !display_power::off() { self.busy_draw(); },
             // 换输入法没有通知，问一次要 2 毫秒：动过键盘鼠标、停下手才问，一直在动就每秒一次，没人用时不问；
             // 顺带复用该 250ms 节拍在有近期输入时补检边缘感应条（覆盖拖拽松手与远程绝对定位跳变）
             Ev::Timer(T_TIPS) => {
@@ -2835,7 +2854,7 @@ impl App {
             Ev::Timer(T_LOAD) => {
                 self.untimer(T_LOAD);
                 // 面板还在淡入淡出时不重画：那一下要十几毫秒，会让动画顿一下。先保证跟手
-                if self.fades().any(|p| p.fading()) { return self.timer(T_LOAD, 40); }
+                if !display_power::off() && self.fades().any(|p| p.fading()) { return self.timer(T_LOAD, 40); }
                 self.on_pop(|a| if a.pop.is_some() { a.draw_pop(); });
             }
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
@@ -2871,7 +2890,7 @@ impl App {
             Ev::Timer(T_ICONS) => {
                 self.untimer(T_ICONS);
                 // 面板还在淡入：重画一次要十几毫秒，夹在动画中间就是一顿。等它开完再补图标
-                if self.fades().any(|p| matches!(p.kind, Kind::Apps) && p.fading()) { return self.timer(T_ICONS, 40); }
+                if !display_power::off() && self.fades().any(|p| matches!(p.kind, Kind::Apps) && p.fading()) { return self.timer(T_ICONS, 40); }
                 self.icons_due = false;
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); });
             }
@@ -2886,6 +2905,7 @@ impl App {
             Ev::AltTabUp(sid) => self.switcher_commit_any(sid),
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
+            Ev::DisplayOff(off) => self.display_changed(off),
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
                 look(&mut self.g, &self.cfg, &mut []);
@@ -3494,7 +3514,7 @@ impl App {
         on.as_bool()
     }
     fn motion_available(&self) -> bool {
-        !taskbar::safe_graphics() && !self.game.active && !self.any_full() && !sys::saver()
+        !display_power::off() && !taskbar::safe_graphics() && !self.game.active && !self.any_full() && !sys::saver()
     }
     pub(crate) fn island_motion_ok(&self) -> bool {
         self.cfg.isle_motion && self.motion_available()

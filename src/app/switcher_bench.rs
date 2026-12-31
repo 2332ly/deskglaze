@@ -163,6 +163,37 @@ fn init_bench() -> (App, [HWND; 3]) {
 }
 
 #[test]
+#[ignore = "uses hidden Windows fixtures and process-wide display state, run in a separate test process"]
+fn display_power_pauses_frames_and_respects_capture_settings_on_wake() {
+    let (mut a, controls) = init_bench();
+    let watch = crate::display_power::watch(a.ctl).expect("register session display notifications");
+    // Exercise the real event handler without installing hooks or changing monitor power.
+    a.cfg.genie = false;
+    a.cfg.wobble = false;
+    a.cfg.game_mode = false;
+    a.dock.dirty = true;
+    assert!(a.animating());
+    a.handle(Ev::DisplayOff(true));
+    assert_eq!(a.capture_paused, Some(true));
+    assert!(!a.animating() && !a.fx_ok());
+    a.dock.dirty = false;
+    a.bar.dirty = false;
+    a.handle(Ev::DisplayOff(true));
+    assert!(!a.dock.dirty && !a.bar.dirty);
+    a.handle(Ev::DisplayOff(false));
+    assert!(a.animating() && a.dock.dirty && a.bar.dirty);
+    assert_eq!(a.capture_paused, Some(false));
+    a.handle(Ev::DisplayOff(true));
+    a.cfg.recording_mode = true;
+    a.handle(Ev::DisplayOff(false));
+    assert!(a.animating());
+    assert_eq!(a.capture_paused, Some(true));
+    drop(watch);
+    drop(a);
+    for h in controls { unsafe { let _ = DestroyWindow(h); } }
+}
+
+#[test]
 #[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
 fn dock_and_switcher_request_dwm_even_with_cached_frames() {
     let (mut a, controls) = init_bench();

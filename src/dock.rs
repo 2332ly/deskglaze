@@ -957,6 +957,7 @@ impl App {
     }
 
     pub fn draw_dock(&mut self) {
+        if crate::display_power::off() { return; }
         self.dock.dirty = false;
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }

@@ -435,7 +435,8 @@ impl App {
         let layout = Layout {
             screens: self.spots().map(|(id,p)| Display {
                 tag: crate::view::tag(id), mon: p.mon, rect: [p.rect.left,p.rect.top,p.rect.right,p.rect.bottom],
-                scale: p.scale, hz: p.hz, full: p.full,
+                // 只让渲染进程沿用全屏时的隐藏逻辑，插件的全屏事件仍取真实状态。
+                scale: p.scale, hz: p.hz, full: p.full || crate::display_power::off(),
             }).collect(),
             opts: self.cfg.o, tones: self.cfg.tones, dark: self.g.dark, tall: self.slot_tall(),
             game_first: self.game.game_first,

@@ -1460,6 +1460,7 @@ impl App {
     pub fn draw_toast(&mut self) {
         if self.away() { return self.home(|a| a.draw_toast()); }
         let Some(mut p) = self.toast.take() else { return };
+        p.stale = false;
         self.render(&mut p);
         self.toast = Some(p);
     }
@@ -1608,6 +1609,8 @@ impl App {
 
     fn render(&self, p: &mut Popup) {
         if p.min { return; }
+        // 消息和定时器仍可更新内容，合并到亮屏后的首帧再画。
+        if crate::display_power::off() { p.stale = true; return; }
         p.hover_only = false;
         // 加载中的图标共用一次系统动画检查。
         if matches!(p.kind, Kind::Apps) { self.glide.still.set(!self.fx_ok()); }

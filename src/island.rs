@@ -1551,6 +1551,7 @@ impl App {
     // ---------- 绘制 ----------
 
     pub fn island_draw(&mut self) {
+        if crate::display_power::off() { return; }
         if self.away() { return self.home(|a| a.island_draw()); }
         let full = self.full && !(self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(Island::expanded_or_preview));
         let full_line = full && (self.cfg.isle_fullscreen || behavior::auto_avoid(self.isle_opt("avoid")));

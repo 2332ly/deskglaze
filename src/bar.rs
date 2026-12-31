@@ -497,6 +497,7 @@ impl App {
     }
 
     pub fn draw_bar(&mut self) {
+        if crate::display_power::off() { return; }
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
         if self.full {
