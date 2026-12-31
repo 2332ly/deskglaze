@@ -378,6 +378,11 @@ pub(crate) fn roaming() -> Option<PathBuf> {
 }
 pub use players::player_id;
 
+/// 媒体线程已从 AppsFolder 解析过的路径。绘制和点击时不在 UI 线程重新查询 Shell。
+pub fn session_exe(app: &str) -> Option<String> {
+    LIST.lock().unwrap().iter().find(|entry| entry.app.eq_ignore_ascii_case(app))?.exe.clone()
+}
+
 fn priority(playing: bool, current: bool, cover: bool, skip: bool) -> (bool, bool, bool, bool) {
     (playing, current, cover, skip)
 }

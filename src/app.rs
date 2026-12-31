@@ -1667,7 +1667,7 @@ impl App {
         self.arts_sync();
         self.sync_dock();
         self.plug_sync();
-        if n.isle_shots != old.isle_shots { self.island_sync(); }
+        if n.isle_shot_secs != old.isle_shot_secs { self.island_sync(); }
         if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers || n.isle_dark_scope != old.isle_dark_scope { self.island_update(); }
         let layer_look = |c: &Config| (
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),

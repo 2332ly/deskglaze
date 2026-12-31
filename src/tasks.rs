@@ -1040,28 +1040,36 @@ fn read_link(path: &str) -> Option<Link> {
     }
 }
 
-/// 固定项 → 归组键。目标是 Java / Python 时要看参数才知道是哪个程序
+#[cfg(test)]
 pub fn pin_key(t: &str, args: &str) -> String {
-    prog(t, &split_args(args)).map(|p| p.key).unwrap_or_else(|| target_key(t))
+    pin_identity(t, args).0
+}
+
+/// 归组键及开始菜单或快捷方式声明的应用 ID。Java / Python 还要根据参数识别程序。
+pub fn pin_identity(t: &str, args: &str) -> (String, String) {
+    prog(t, &split_args(args)).map(|p| (p.key, String::new())).unwrap_or_else(|| target_identity(t))
 }
 
 /// 固定项目标 → 归组键
-pub fn target_key(t: &str) -> String {
+pub fn target_key(t: &str) -> String { target_identity(t).0 }
+
+fn target_identity(t: &str) -> (String, String) {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
-        if a.contains('!') { return a.to_lowercase(); }
-        if let Some(p) = appsfolder_exe(t) { return steady(&p).to_lowercase(); }
-        return a.to_lowercase();
+        if a.contains('!') { return (a.to_lowercase(), a.into()); }
+        if let Some(p) = appsfolder_exe(t) { return (steady(&p).to_lowercase(), a.into()); }
+        return (a.to_lowercase(), a.into());
     }
     if t.to_lowercase().ends_with(".lnk") {
         if let Some(Link { exe, id, args, .. }) = read_link(t) {
             if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
-                return format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase();
+                return (format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase(), id);
             }
-            return prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
+            let key = prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
+            return (key, id);
         }
     }
-    steady(t).to_lowercase()
+    (steady(t).to_lowercase(), String::new())
 }
 
 fn shell_string(it: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {

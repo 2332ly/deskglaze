@@ -427,6 +427,8 @@ pub struct Plugin {
     pub anim: bool,
     /// 顶栏上把两个空格隔开的两段叠成两行小字
     pub stack: bool,
+    /// 顶栏文字的独立字号。未指定时按顶栏设置排版。
+    pub bar_font: Option<f32>,
     pub cover: bool,
     pub cover_wheel: bool,
     pub cover_player: bool,
@@ -522,12 +524,15 @@ impl Plugin {
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
         let field_limit = if p.is_provider() { 48 } else { 32 };
-        for f in lines().filter(|l| l.0 == "set").filter_map(|l| field(l.1)) {
+        // 旧版不识别 bar_font_set，继续显示原有设置，不会多出无效的字号控件。
+        for f in lines().filter(|l| matches!(l.0, "set" | "bar_font_set")).filter_map(|l| field(l.1)) {
             if p.fields.len() == field_limit { break; }
             if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
         }
         // set.en 按键名替换同一项，没写的保持原样
-        for (_, v) in lines().filter(|l| l.0.strip_prefix("set.") == Some(code)) { if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } } }
+        for (_, v) in lines().filter(|l| matches!(l.0.split_once('.'), Some(("set" | "bar_font_set", lang)) if lang == code)) {
+            if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } }
+        }
         // def=键:默认值，允许 choice 按强弱自然排序而不必把默认项放第一个；旧版主程序会自动忽略
         for (_, v) in lines().filter(|l| l.0 == "def") {
             if let Some((k, val)) = v.split_once(':') {
@@ -600,7 +605,8 @@ impl Plugin {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
             (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "def" | "when" | "about" | "note" | "news")) {
+        let mut auto_font = false;
+        for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "bar_font_set" | "def" | "when" | "about" | "note" | "news")) {
             let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
             let v = expand_fields(v, &vals);
             let v = v.trim();
@@ -632,6 +638,8 @@ impl Plugin {
                 "color" => p.color = hex(v),
                 "anim" => p.anim = v == "bars" || v == "1",
                 "stack" => p.stack = v == "1",
+                "bar_font" => p.bar_font = (8..=22).contains(&n).then_some(n as f32),
+                "bar_font_auto" => auto_font = v == "1",
                 "cover" => p.cover = v == "1",
                 "cover_wheel" => p.cover_wheel = v == "1",
                 "cover_player" => p.cover_player = v == "1",
@@ -675,6 +683,7 @@ impl Plugin {
                 if v.contains(token) { f.writable = false; }
             }
         }
+        if auto_font { p.bar_font = None; }
         // 自己带了颜色的，不跟随配色方案和壁纸
         let has = |p: &Plugin, k: &str| p.looks.iter().any(|l| l.0 == k);
         if (has(&p, "dark") || has(&p, "light")) && !has(&p, "palette") { p.looks.push(("palette".into(), "0".into())); }
@@ -2068,6 +2077,22 @@ mod tests {
         hide.cover_hide = false;
         assert!(hide.dock_visible(false));
     }
+    #[test]
+    fn menu_bar_font_uses_plugin_settings_and_can_follow_the_bar() {
+        let src = "stack=1\nbar_font_auto={@follow}\nbar_font={@size}\nbar_font_set=follow | 跟随 | switch 1\nbar_font_set.en=follow | Follow | switch 1\nbar_font_set=size | Size | slider 8 22 1 13 px\nwhen=size:follow=0";
+        let en = Plugin::parse_in("en", "net", PathBuf::new(), src.into(), &[]);
+        assert_eq!(en.fields[0].name, "Follow");
+        assert!(!en.field_shown(&en.fields[1], |_| None));
+        let parse = |sets: &[_]| Plugin::parse("net", PathBuf::new(), src.into(), sets);
+        assert!(parse(&[]).bar_font.is_none());
+        let p = parse(&[("net".into(), "follow".into(), "0".into()), ("net".into(), "size".into(), "15".into())]);
+        assert_eq!(p.bar_font, Some(15.));
+        assert_eq!(p.rows("↓12  ↑34"), Some(("↓12", "↑34")));
+        for bad in ["7", "23", "NaN", "-1"] {
+            assert!(Plugin::test_parse("net", &format!("bar_font={bad}")).bar_font.is_none());
+        }
+    }
+
     #[test]
     fn manifest() {
         let p = Plugin::parse("x", "C:\\p".into(), "\u{feff}name=名\nrun=a.exe\nevery=1\nmemory=9999\nmenu=目录 | open=\"{dir}\\z\"\n#text=no".into(), &[]);

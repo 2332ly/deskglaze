@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pin {
     pub name: String,
+    /// Dock 上的自定义显示名，不改变启动参数或应用身份。
+    pub alias: String,
     pub target: String,
     pub args: String,
     /// 工作目录，空时沿用快捷方式或程序的默认目录
@@ -151,11 +153,12 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_shots = false, isle_timers = true, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
+        divider_width = 13.0, 4.0, 64.0; dock_visible = 100.0, 30.0, 100.0;
         hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
@@ -172,7 +175,7 @@ opts! {
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3;
+        render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
     }
 }
 
@@ -458,6 +461,7 @@ impl Config {
                 continue;
             }
             match k {
+                "isle_shots" => c.isle_shot_secs = if v == "1" { 5 } else { 0 },
                 "dock_dot_color" => {
                     let rgb = v.strip_prefix('#').unwrap_or(v);
                     if rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -519,9 +523,10 @@ impl Config {
                         let icon = p.next().unwrap_or_default();
                         let group = p.next().unwrap_or_default().trim().into();
                         let cwd = p.next().unwrap_or_default();
-                        c.pins.push(Pin { name, target, args: p.next().unwrap_or(args), icon, group, cwd });
+                        c.pins.push(Pin { name, alias: String::new(), target, args: p.next().unwrap_or(args), icon, group, cwd });
                     }
                 }
+                "pin_alias" => if let Some(pin) = c.pins.last_mut() { pin.alias = v.chars().take(64).collect(); },
                 _ => {}
             }
         }
@@ -583,6 +588,8 @@ impl Config {
             if dir { s += &format!("|{}", f(&p.cwd)); }
             if tail { s += &format!("|{}", p.args.replace(['\n', '\r'], " ")); }
             s.push('\n');
+            // 独立一行，兼容旧版参数中可包含任意数量的竖线。
+            if !p.alias.is_empty() { s += &format!("pin_alias={}\n", p.alias.replace(['\n', '\r'], " ")); }
         }
         s
     }
@@ -917,11 +924,15 @@ mod tests {
     #[test]
     fn interaction_preferences_round_trip() {
         let old = Config::parse("");
-        assert!(!old.float_islands && !old.isle_shots && old.bar_keep.is_empty());
+        assert!(!old.float_islands && old.isle_shot_secs == 0 && old.bar_keep.is_empty());
         assert_eq!(old.motion_style, 0);
         let c = Config::parse("isle_shots=1\nfloat_islands=1\nmotion_style=2\nbar_keep=a\nbar_keep=a\nbar_keep=b");
         let saved = Config::parse(&c.text());
-        assert!(saved.float_islands && saved.isle_shots);
+        assert!(saved.float_islands && saved.isle_shot_secs == 5);
+        for secs in 0..=5 {
+            let c = Config::parse(&format!("isle_shot_secs={secs}"));
+            assert_eq!(Config::parse(&c.text()).isle_shot_secs, secs);
+        }
         assert_eq!(saved.motion_style, 2);
         assert_eq!(saved.bar_keep, ["a", "b"]);
     }

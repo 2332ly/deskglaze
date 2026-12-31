@@ -1789,6 +1789,7 @@ impl App {
             r.head(t!("set.dock.dimensions"));
             r.slide(t!("set.icon.size"), "icon", pixels);
             r.slide(t!("set.icon.gap"), "gap", pixels);
+            r.slide(t!("set.divider.width"), "divider_width", pixels);
             r.slide(t!("set.dock.min"), "dock_w", |v| if v == 0.0 { t!("set.auto").into() } else { format!("{v:.0}%") });
             r.slide(t!("set.dock.extra"), "dock_h", pixels);
             r.slide(t!("set.radius"), "radius", |v| pc(v * 2.0));
@@ -1812,7 +1813,13 @@ impl App {
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
-            } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
+            } else {
+                r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float"));
+                if self.cfg.dock_float {
+                    r.slide(t!("set.dock.visible"), "dock_visible", |v| format!("{v:.0}%"));
+                    r.note(t!("set.dock.visible.sub"));
+                }
+            }
             r.head(t!("set.actions"));
             r.switch(t!("set.dock.lock"), t!("set.dock.lock.sub"), self.cfg.dock_lock, Act::Toggle("dock_lock"));
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
@@ -3248,7 +3255,8 @@ impl App {
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
             r.switch(t!("set.isle.fullscreen"), t!("set.isle.fullscreen.sub"), self.cfg.isle_fullscreen, Act::Toggle("isle_fullscreen"));
             r.switch(t!("set.isle.motion"), t!("set.isle.motion.sub"), self.cfg.isle_motion, Act::Toggle("isle_motion"));
-            r.switch(t!("set.isle.shots"), t!("set.isle.shots.sub"), self.cfg.isle_shots, Act::Toggle("isle_shots"));
+            r.dropdown(t!("set.isle.shots"), "isle_shot_secs", &["set.off", "set.sec.1", "set.sec.2", "set.sec.3", "set.sec.4", "set.sec.5"]);
+            r.note(t!("set.isle.shots.sub"));
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");

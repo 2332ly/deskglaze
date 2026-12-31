@@ -454,6 +454,27 @@ pub(crate) fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
     })
 }
 
+// 角标和点击必须认出同一个来源。桌面应用的媒体标识可能既不是进程名也不是窗口 AUMID。
+struct PlayerSource { app: String, path: Option<String> }
+
+impl PlayerSource {
+    fn current() -> Option<Self> {
+        let app = media::get(|n| n.app.clone()).filter(|s| !s.is_empty())?;
+        Some(Self { path: media::session_exe(&app), app })
+    }
+
+    fn matches(&self, exe: &str, id: &str) -> bool {
+        same_app(&self.app, exe, id) || self.path.as_ref().is_some_and(|p| {
+            !p.is_empty() && (p.eq_ignore_ascii_case(exe) || p.eq_ignore_ascii_case(id))
+        })
+    }
+
+    fn matches_item(&self, it: &crate::dock::Item) -> bool {
+        it.k == crate::dock::K::App && (self.matches(&it.target, &it.key)
+            || it.pinned && same_app(&self.app, &it.key, &it.pin_id))
+    }
+}
+
 /// QQ 音乐关闭主窗口后，后台进程仍会留下暂停的系统会话。最小化的窗口仍在 wins 里。
 pub(crate) fn player_visible(app: &str, playing: bool, wins: &[tasks::Win]) -> bool {
     let qq = |name: &str| media::player_id(name) == "qqmusic";
@@ -777,7 +798,7 @@ impl App {
     /// 原生窗口跟随可用的提供者；切换提供者时保留活动和交互状态。
     pub(crate) fn sync_clip_watch(&self) {
         thread_local! { static CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-        let clip = (self.cfg.isle_shots && self.island.is_some()) || self.feat("clip") || self.feat("hist")
+        let clip = (self.cfg.isle_shot_secs > 0 && self.island.is_some()) || self.feat("clip") || self.feat("hist")
             || self.plugins.watching("clipboard.changed");
         if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
     }
@@ -818,7 +839,7 @@ impl App {
         }
         if want != self.island.is_some() { self.island = if want { Island::new(self.scale).ok() } else { None }; }
         // 关闭截图预览时释放图片，保留其他功能需要的剪贴板监听。
-        if !want || !self.cfg.isle_shots {
+        if !want || self.cfg.isle_shot_secs == 0 {
             self.offer = Default::default();
             self.untimer(crate::capture_offer::TIMER);
             if self.island.as_ref().is_some_and(Island::offering) {
@@ -1509,29 +1530,33 @@ impl App {
 
     /// 只从当前会话匹配本机已有的应用，插件仅指定图标位置。
     fn player_icon(&self) -> Option<ID2D1Bitmap> {
-        let app = media::get(|n| n.app.clone()).filter(|s| !s.is_empty())?;
-        if let Some(w) = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)) {
+        let source = PlayerSource::current()?;
+        if let Some(w) = self.wins.iter().find(|w| source.matches(&w.exe, &w.aumid)) {
             return self.icons.get(&w.key, &w.exe, w.hwnd, 48);
         }
-        let target = crate::dock::flat(&self.dock.items).find(|it| same_app(&app, &it.target, &it.key))
+        let target = crate::dock::flat(&self.dock.items).find(|it| source.matches_item(it))
             .map(|it| it.target.clone())
-            .or_else(|| tray::live_entries().into_iter().find(|(exe,id)| same_app(&app,exe,id)).map(|t| t.0))
-            .unwrap_or_else(|| format!("shell:AppsFolder\\{app}"));
+            .or_else(|| tray::live_entries().into_iter().find(|(exe,id)| source.matches(exe,id)).map(|t| t.0))
+            .unwrap_or_else(|| format!("shell:AppsFolder\\{}", source.app));
         self.icons.get(&target, &target, 0, 48)
     }
 
     /// 切到正在播放的应用；它收在托盘里时重新打开
     pub(crate) fn show_player(&mut self) -> bool {
-        let Some(app) = media::get(|n| n.app.to_lowercase()).filter(|a| !a.is_empty()) else { return false };
-        if let Some(h) = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| w.hwnd) { self.win_show(h); return true; }
-        if let Some((exe,_)) = tray::live_entries().into_iter().find(|(exe,id)| same_app(&app,exe,id)) {
+        let Some(source) = PlayerSource::current() else { return false };
+        if let Some(h) = self.wins.iter().find(|w| source.matches(&w.exe, &w.aumid)).map(|w| w.hwnd) { self.win_show(h); return true; }
+        if let Some((exe,_)) = tray::live_entries().into_iter().find(|(exe,id)| source.matches(exe,id)) {
             if let Some((h,uid)) = tray::target_for(&exe) { self.dock_wake(exe,h,uid); return true; }
         }
-        if app.contains('!') { tasks::launch(&format!("shell:AppsFolder\\{app}"), ""); return true; }
-        let it = crate::dock::flat(&self.dock.items).find(|i| same_app(&app, &i.target, &i.key)).cloned();
-        let Some(it) = it else { return false };
-        self.start_app(&it);
-        true
+        if source.app.contains('!') { tasks::launch(&format!("shell:AppsFolder\\{}", source.app), ""); return true; }
+        let it = crate::dock::flat(&self.dock.items).find(|i| source.matches_item(i)).cloned();
+        if let Some(it) = it { self.start_app(&it); return true; }
+        // 未接管托盘时也可唤起已注册的弥音。只用本地已知 ID，不执行会话提供的路径。
+        if media::player_id(&source.app) == "melune-desktop" && tasks::aumid_exe("com.xhd2005.puretone").is_some() {
+            tasks::launch(r"shell:AppsFolder\com.xhd2005.puretone", "");
+            return true;
+        }
+        false
     }
 
     /// 自检：([主活动, 小圆点…], 音乐条之外的页签, 能点的元素)
@@ -1742,7 +1767,6 @@ impl App {
                 }
                 if v.source == plugin::Resource::MediaSource && matches!(a, A::Music(_)) && owner.may("media") {
                     if let Some(icon) = &player_icon {
-                        g.fill(q.inset(-2.), q.w / 2. + 2., rgba(0x151519, 0.94));
                         g.image_round(icon, q, q.w / 4.);
                     }
                     return;
@@ -2485,6 +2509,11 @@ mod hush_tests {
     }
     #[test]
     fn matches_players() {
+        let source = PlayerSource { app: "org.example.player".into(), path: Some(r"C:\Sound\One.exe".into()) };
+        assert!(source.matches(r"c:\sound\ONE.exe", ""));
+        assert!(!source.matches(r"D:\One.exe", ""));
+        assert!(same_app("com.xhd2005.puretone", r"C:\Apps\Melune\melune-desktop.exe", ""));
+        assert!(!same_app("melune", "other-melune-desktop.exe", ""));
         let qq = r"C:\Program Files\QQMusic\QQMusic.exe";
         let soda = r"D:\Apps\Soda Music\4.0.0\SodaMusic.exe";
         assert!(same_app("汽水音乐", soda, ""));

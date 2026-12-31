@@ -403,7 +403,7 @@ impl App {
     }
 
     pub fn offer_begin(&mut self) {
-        if !self.cfg.isle_shots || self.island.is_none() || self.cfg.dnd {
+        if self.cfg.isle_shot_secs == 0 || self.island.is_none() || self.cfg.dnd {
             return;
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
@@ -436,9 +436,9 @@ impl App {
         let queued = self.offer.queued.take().filter(|(seq, expires)| {
             Instant::now() < *expires && *seq == unsafe { GetClipboardSequenceNumber() }
         });
-        if self.full || self.cfg.dnd || self.island.is_none() || !self.cfg.isle_shots {
+        if self.full || self.cfg.dnd || self.island.is_none() || self.cfg.isle_shot_secs == 0 {
             self.offer = Default::default();
-            if self.full && !self.cfg.dnd && self.island.is_some() && self.cfg.isle_shots {
+            if self.full && !self.cfg.dnd && self.island.is_some() && self.cfg.isle_shot_secs > 0 {
                 self.offer.queued = queued;
             }
             if self.island.as_ref().is_some_and(|i| i.offering()) {
@@ -490,7 +490,7 @@ impl App {
                         }
                     }
                     self.offer.current = Some(pic);
-                    self.offer.until = Some(Instant::now() + Duration::from_secs(5));
+                    self.offer.until = Some(Instant::now() + Duration::from_secs(self.cfg.isle_shot_secs.into()));
                     self.island_flash(Flash::Msg(
                         0xE722,
                         0x579EFF,

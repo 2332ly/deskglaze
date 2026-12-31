@@ -51,6 +51,7 @@ impl App {
                 v["musicDisplay"] = json!(self.isle_option("music"));
                 v["title"] = json!(n.title.chars().take(120).collect::<String>());
                 v["artist"] = json!(n.artist.chars().take(120).collect::<String>());
+                if n.tone != 0 { v["tone"] = json!(format!("#{:06X}", n.tone)); }
                 v["lyric"] = json!(n
                     .lyric()
                     .0

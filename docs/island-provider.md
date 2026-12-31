@@ -10,7 +10,7 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 | `opt_press` | 0 悬停展开，1 点击展开，2 悬停细线预览、点击展开。旧提供者的点击模式仍可悬停细线展开。 |
 | `opt_avoid` | 0 保持原样，1 在灵动岛所在屏幕全屏或前台窗口与岛重叠时收为细线，2 同时让鼠标穿透，按住 Shift 一秒可恢复交互。普通最大化本身不触发避让。全屏时两种模式的细线均不拦截输入。 |
 | `opt_line_width`、`opt_line_height` | 细线的笔画长度和粗细，分别限制在 32–480 和 1–12 个逻辑像素。宿主另留感应区，全屏时仍然穿透。 |
-| `opt_line_style`、`opt_line_alpha` | `auto` 保留插件的细线绘制，全屏时使用宿主的默认线条。`black`、`glass`、`accent`、`cover` 分别用纯黑、半透明、强调色和封面色，统一由宿主绘制。没有媒体权限或封面色时回退到强调色。不透明度为 0–100，留空沿用样式默认值。 |
+| `opt_line_style`、`opt_line_alpha` | `auto` 保留插件的细线绘制，全屏时使用宿主的默认线条。`gray`、`black`、`glass`、`accent`、`cover` 分别用灰白、纯黑、半透明、强调色和封面色，统一由宿主绘制。没有媒体权限或封面色时回退到强调色。不透明度为 0–100，留空沿用样式默认值。 |
 | `opt_music` | 传入音乐显示选项。`{lyric}` 按歌名和歌手分行测量，为歌词预留稳定宽度。`{title}` 只按歌名测量。 |
 | `opt_cover_player` | 设为 1 时，收起的音乐活动中点击 `media.art` 区域可切回播放器。需要 `media` 权限。 |
 | `opt_avoid_apps` | 逗号分隔的可执行文件名，匹配时也收为细线。需要 `window` 权限。 |
@@ -27,7 +27,7 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 ### 细线、音乐和音量
 
 - 自动细线使用 `surface.sensor.w` 和 `h` 布局。两侧各预留 10 个逻辑像素，按 `stroke` 指定的粗细居中绘制。`opacity` 是 0–1 的不透明度，空值表示使用默认样式。
-- 收起时音乐槽位提供 `title`、`artist`、`lyric` 和宿主测量时使用的 `musicDisplay`（来自 `opt_music`）。旧版宿主缺少 `musicDisplay` 时可回退到插件设置。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
+- 收起时音乐槽位提供 `title`、`artist`、`lyric`、可选的封面色 `tone` 和宿主测量时使用的 `musicDisplay`（来自 `opt_music`）。旧版宿主缺少 `musicDisplay` 时可回退到插件设置。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
 - 音乐页的 `data.muted` 需要 `audio` 权限。音量页的 `data.liveVolume` 为真时可用 `audio.volume` 和 `audio.percent` 原生图层显示实时进度和百分比。图层坐标相对整个岛，`volume` 点击区相对内容区。旧宿主继续使用 `data.volume` 绘制。
 - 使用独立配置启用新版插件后，设为 `avoid=0`，打开封面和跳动动画，运行 `deskglaze --shot islemusic isleaudio` 可检查封面点击区、静音图标、音柱和音量拖动。自检模拟音乐和静音通知，拖动时临时断开真实音频端点，不更改系统音量。
 
@@ -54,4 +54,4 @@ AirPods 和 Beats 的分项读数来自近距离的 BLE 被动广播，精度为
 
 在独立配置中分别启用官方岛或环轨岛并设置 `note=1`、`note_time=manual`、`note_mode=stack` 和 `note_count=1`。执行 `target\debug\deskglaze.exe --shot islealerts`，检查日志中的 `islealerts ok` 和通知堆叠、通知页、耳机提示、音量页截图。此场景使用模拟消息和电量，真机仍需验证开盖、单耳使用、断连和重新连接。
 
-在同一份测试配置中启用 `isle_shots=1`，执行 `target\debug\deskglaze.exe --shot islealerts:shot`。测试用合成图片打断一条手动关闭的通知，等待预览结束，再检查原来的通知能否关闭、通知页能否打开。`stack-shot-island.bmp` 和 `stack-resumed-island.bmp` 分别记录截图预览和恢复后的消息。
+在同一份测试配置中启用 `isle_shot_secs=5`，执行 `target\debug\deskglaze.exe --shot islealerts:shot`。测试用合成图片打断一条手动关闭的通知，等待预览结束，再检查原来的通知能否关闭、通知页能否打开。`stack-shot-island.bmp` 和 `stack-resumed-island.bmp` 分别记录截图预览和恢复后的消息。

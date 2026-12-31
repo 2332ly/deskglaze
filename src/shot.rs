@@ -1915,10 +1915,11 @@ pub fn run() {
             }
             "pinfake" => { with(|a| { a.cfg.pins = ["notepad", "calc", "mspaint", "cmd"].map(|n| config::Pin { name: n.into(), target: format!("C:\\Windows\\System32\\{n}.exe"), ..Default::default() }).to_vec(); a.sync_dock(); a.draw_bar(); }); pump(200); }
             // 用实际右键菜单打开第一个固定应用的启动设置，配合 type、uikey 和 save 检查编辑及回读。
-            "launchsettings" => {
+            "launchsettings" | "renamepin" => {
                 with(|a| {
                     let act = dock::flat(&a.dock.items).filter(|it| it.k == dock::K::App && it.pinned)
-                        .flat_map(|it| a.item_menu(it)).map(|mi| mi.act).find(|act| matches!(act, popup::Act::EditLaunch(_)));
+                        .flat_map(|it| a.item_menu(it)).map(|mi| mi.act).find(|act| matches!((k, act),
+                            ("launchsettings", popup::Act::EditLaunch(_)) | ("renamepin", popup::Act::RenamePin(_))));
                     if let Some(act) = act { a.run(act); }
                 });
                 pump(300);
@@ -2124,11 +2125,18 @@ pub fn run() {
                         a.st.vol = Some((0.6, muted));
                         a.island_flash(island::Flash::Volume(0.6, muted));
                     });
-                    pump(250);
+                    // 插件异步生成音乐页，等本次静音图标出现再取图，避免负载高时读到上一帧。
+                    let code = if muted { 0xE74F } else { 0xE767 };
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut ready = false;
+                    while !ready && Instant::now() < deadline {
+                        pump(50);
+                        with(|a| ready = a.plugins.island_frame().is_some_and(|f| f.body.iter()
+                            .any(|o| matches!(o, canvas::Op::Icon(_, c, _) if *c == code))));
+                    }
+                    assert!(ready, "music page did not display mute state {muted}");
                     with(|a| {
                         let f = a.plugins.island_frame().unwrap();
-                        let code = if muted { 0xE74F } else { 0xE767 };
-                        assert!(f.body.iter().any(|o| matches!(o, canvas::Op::Icon(_, c, _) if *c == code)));
                         assert!(f.layers.iter().any(|l| l.source == plugin::Resource::MediaSource));
                         a.island.as_mut().unwrap().live = false;
                         a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1., 0.45][i % 5]);

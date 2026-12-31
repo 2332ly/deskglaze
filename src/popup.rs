@@ -64,7 +64,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
-    EditLaunch(Box<Pin>), LaunchField(launch::Field), LaunchSave, LaunchReset, LaunchCancel,
+    EditLaunch(Box<Pin>), RenamePin(Box<Pin>), LaunchField(launch::Field), LaunchSave, LaunchReset, LaunchCancel,
     LaunchPin(String, String, String),
     Guide(crate::settings::onboarding::Action),
     Donors(crate::settings::DonorAction),
@@ -854,13 +854,14 @@ impl App {
                 };
                 push(t!("menu.recent"), rec);
                 push(t!("menu.tasks"), tk);
-                let open = (it.tray && it.use_tray_click()).then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::DockWake(it.key.clone(), h, u))
+                let open = (it.tray && it.use_tray_click()).then(|| tray::target_for(it.tray_key())).flatten().map(|(h, u)| Act::DockWake(it.tray_key().to_owned(), h, u))
                     .unwrap_or_else(|| it.launch_act());
                 if it.can_open() {
                     v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
-                    if it.can_edit_launch(&exe) {
-                        if let Some(pin) = self.cfg.pins.iter().find(|p| it.matches_pin(p)) {
+                    if let Some(pin) = self.cfg.pins.iter().find(|p| it.pinned && it.matches_pin(p)) {
+                        v.push(mi(t!("dock.rename"), Act::RenamePin(Box::new(pin.clone()))));
+                        if it.can_edit_launch(&exe) {
                             v.push(mi(t!("launch.settings"), Act::EditLaunch(Box::new(pin.clone()))));
                         }
                     }
@@ -2980,7 +2981,7 @@ impl App {
                 *x = (n * 100.0).round() / 100.0;
                 (self.g.alpha, self.g.blur) = (self.cfg.alpha, self.cfg.blur);
                 // 只改 Dock 的尺寸：顶栏不受影响
-                if matches!(*k, "icon" | "gap" | "dock_w" | "dock_h" | "margin" | "radius" | "mag_scale") {
+                if matches!(*k, "icon" | "gap" | "divider_width" | "dock_visible" | "dock_w" | "dock_h" | "margin" | "radius" | "mag_scale") {
                     self.relay_dock = true;
                     return self.row_soon(k);
                 }
@@ -3661,6 +3662,7 @@ impl App {
             Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
             Act::LaunchPin(t, args, cwd) => { self.leave = self.sub.is_some(); tasks::launch_pin(&t, &args, &cwd); }
             Act::EditLaunch(pin) => self.open(Kind::LaunchSettings(Box::new(launch::Draft::new(*pin))), At::Center),
+            Act::RenamePin(pin) => self.open(Kind::LaunchSettings(Box::new(launch::Draft::rename(*pin))), At::Center),
             Act::App(t) => { self.leave = self.sub.is_some(); tasks::launch(&t, "") }
             Act::NoteDel(i) => notify::send(notify::Cmd::Remove(i)),
             Act::NoteDelMany(v) => notify::send(notify::Cmd::RemoveMany(v)),
@@ -4505,6 +4507,7 @@ pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Ve
         mi(t!("menu.magnify"), Act::Toggle("magnify")).check(cfg.magnify),
         mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide),
         mi(t!("set.dock.lock"), Act::Toggle("dock_lock")).check(cfg.dock_lock),
+        mi(t!("menu.dock.running"), Act::Toggle("show_running")).check(cfg.show_running),
         if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
     if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
@@ -4742,6 +4745,7 @@ mod tests {
         assert_eq!(dock[1].text, "自动隐藏 Dock");
         assert!(matches!(dock[1].act, Act::Toggle("autohide")));
         assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("dock_lock"))));
+        assert!(dock.iter().any(|i| matches!(i.act, Act::Toggle("show_running"))));
         assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
 
         // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」

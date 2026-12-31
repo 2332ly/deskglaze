@@ -311,7 +311,14 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
 }
 
 /// 叠成两行时的字号：两行都要放进顶栏
-fn small(f: f32, bh: f32) -> f32 { (f - 3.0).min(bh / 2.0 - 3.5).max(8.0) }
+// 测量和绘制必须用相同字号，双行给上下两行各留出行距。
+fn plugin_font(size: Option<f32>, bar: f32, height: f32, stacked: bool) -> f32 {
+    if stacked {
+        size.unwrap_or(bar - 3.0).min(height / 2.0 - 3.5).max(8.0)
+    } else {
+        size.unwrap_or(bar).min(height - 4.0)
+    }
+}
 /// 上方右角留给最大化窗口的标题栏按钮。所有坐标都用虚拟桌面的物理像素。
 fn bar_sensor_at(a: RECT, screen: RECT, low: bool, scale: f32) -> (i32, i32, i32, i32) {
     let end = if low { a.right } else { a.right.min(screen.right - (150.0 * scale).round() as i32) };
@@ -441,11 +448,11 @@ impl App {
         if p.bar.box_w > 0.0 {
             return Some(Piece { w: (p.bar.box_w + 8.0).min(328.0), hit: Hit::Plug(i), d: D::Plug(i) });
         }
-        let f = c.bar_font;
+        let f = plugin_font(p.bar_font, c.bar_font, c.bar_h, false);
         let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
         let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, c.bar_bold), |(a, b)| {
-            let s = small(f, c.bar_h);
+            let s = plugin_font(p.bar_font, c.bar_font, c.bar_h, true);
             g.width(a, s, c.bar_bold).max(g.width(b, s, c.bar_bold))
         });
         // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
@@ -852,11 +859,14 @@ impl App {
                             if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
                             let tw = r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 };
                             if let Some((a, b)) = plugins[*i].rows(&l.text) {
-                                let s = small(f, bh);
+                                let s = plugin_font(plugins[*i].bar_font, f, bh, true);
                                 let h = s + 2.5;
                                 g.text(a, R::new(x, mid - h, tw, h), s, c.bar_bold, Al::L, col);
                                 g.text(b, R::new(x, mid, tw, h), s, c.bar_bold, Al::L, col);
-                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, c.bar_bold, Al::L, col); }
+                            } else {
+                                let size = plugin_font(plugins[*i].bar_font, f, bh, false);
+                                g.text(&l.text, R::new(x, y, tw, bh), size, c.bar_bold, Al::L, col);
+                            }
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {
@@ -1611,6 +1621,15 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_font_respects_bar_and_row_height() {
+        use super::plugin_font;
+        assert_eq!(plugin_font(None, 13., 30., false), 13.);
+        assert_eq!(plugin_font(None, 13., 30., true), 10.);
+        assert_eq!(plugin_font(Some(16.), 13., 40., true), 16.);
+        assert_eq!(plugin_font(Some(16.), 13., 30., true), 11.5);
+        assert_eq!(plugin_font(Some(22.), 13., 24., false), 20.);
+    }
     #[test]
     fn ime_separate_targets() {
         let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);
