@@ -3066,16 +3066,34 @@ pub fn run() {
                 save("stars");
             }
             // 打开控制中心；center:插件标识 再点一下它，center:插件标识/40 把滑块拖到 40%
-            "center" => {
+            // centerpanel:插件标识 点卡片正文，验证面板沿用入口锚点（悬浮插件除外）。
+            "center" | "centerpanel" => {
                 with(|a| if !matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Control, .. })) { a.command(":control", ""); });
                 pump(500);
                 let (id, to) = v.split_once('/').map_or((v, None), |(a, b)| (a, b.parse::<f32>().ok()));
                 let mut q = None;
-                with(|a| if let Some(p) = &a.pop { q = p.find(&|x| matches!(x, popup::Act::PlugCtl(k) | popup::Act::CtlSlide(k) if k == id)).map(|r| (p.surf.hwnd.0 as isize, r, a.scale)); });
+                let mut anchor = None;
+                with(|a| if let Some(p) = &a.pop {
+                    anchor = Some(p.at);
+                    q = p.find(&|x| if k == "centerpanel" {
+                        matches!(x, popup::Act::PlugPanel(key, _) if key == id)
+                    } else {
+                        matches!(x, popup::Act::PlugCtl(key) | popup::Act::CtlSlide(key) if key == id)
+                    }).map(|r| (p.surf.hwnd.0 as isize, r, a.scale));
+                });
                 if let Some((h, r, s)) = q.filter(|_| !id.is_empty()) {
                     let (x, y) = (((r.x + 13.0 + (r.w - 26.0) * to.unwrap_or(50.0) / 100.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32);
                     emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
                     pump(500);
+                }
+                if k == "centerpanel" {
+                    with(|a| {
+                        assert_eq!(a.panel_id().as_deref(), Some(id));
+                        let float = a.plugins.list.iter().any(|p| p.id == id && p.panel_float);
+                        let at = a.pop.as_ref().unwrap().at;
+                        assert_eq!(at, if float { popup::At::Spot } else { anchor.unwrap() });
+                        say(format!("centerpanel {id} ok {at:?}"));
+                    });
                 }
                 with(|a| say(format!("控制中心 {v}：找到={} 内容={:?}", q.is_some(), a.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.ctl.as_ref()).map(|c| (c.text.clone(), c.value.clone(), c.on)))));
             }

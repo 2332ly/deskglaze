@@ -18,6 +18,17 @@ pub const RADIO_WIDTH: f32 = 330.0;
 thread_local! { static SPACE_ATE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) }; }
 pub(crate) fn clear_space_ate() { SPACE_ATE.with(|b| b.set(None)); }
 
+/// 控制中心卡片沿用当前弹窗的锚点。有开关或自定义动作时，图标执行它，卡片其余区域打开面板。
+fn control_plugin_actions(p: &plugin::Plugin, at: At) -> (Act, Option<Act>) {
+    if p.panel != "custom" { return (Act::PlugCtl(p.id.clone()), None); }
+    let panel = Act::PlugPanel(p.id.clone(), if p.panel_float { At::Spot } else { at });
+    if p.ctl.as_ref().is_some_and(|c| !c.act.is_empty() || c.on.is_some()) {
+        (Act::PlugCtl(p.id.clone()), Some(panel))
+    } else {
+        (panel, None)
+    }
+}
+
 /// 控制中心里占整行的插件：写了 value 的是滑块，其余是一张可以点的卡片；返回占用高度
 fn plug_card(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, q: &crate::plugin::Plugin, (name, ic, a): (&str, u32, &Act), r: R) -> f32 {
     let e = q.ctl.as_ref();
@@ -78,7 +89,7 @@ pub enum Act {
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), DotColor(Option<u32>), PickDotColor, Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 在指定逻辑坐标处打开插件自定义面板 */ PlugPanel(String, f32, f32), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, Reload,
+    Plug(String), PlugRun(String), KeepOnBar(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 插件右键级联子菜单 */ PlugSub(Vec<Mi>), /** 按入口锚点打开插件自定义面板 */ PlugPanel(String, At), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, PickPlayer, ResetPlayer, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -2181,10 +2192,10 @@ impl App {
             let name = name.as_str();
             // 插件：内容由它自己给，没给就用顶栏上的文字
             let plug = id.strip_prefix('@').and_then(|id| self.plugins.list.iter().find(|p| p.id == id));
-            let own = plug.map(|p| {
-                let ic = p.ctl.as_ref().map(|c| c.icon).filter(|i| *i != 0).unwrap_or(ic);
-                let open = p.panel == "custom" && p.ctl.as_ref().is_none_or(|c| c.act.is_empty() && c.on.is_none());
-                (p, ic, if open { Act::Launch(format!(":plugin:{}", p.id), String::new()) } else { Act::PlugCtl(p.id.clone()) })
+            let own = plug.map(|q| {
+                let ic = q.ctl.as_ref().map(|c| c.icon).filter(|i| *i != 0).unwrap_or(ic);
+                let (action, more) = control_plugin_actions(q, p.at);
+                (q, ic, action, more)
             });
             if k != kind { if kind != 9 { flush(&mut y, kind, n); } (kind, n) = (k, 0); }
             match k {
@@ -2192,7 +2203,7 @@ impl App {
                     let r = R::new(x0 + (n % 2) as f32 * (cw / 2.0 + 4.0), y + (n / 2) as f32 * 60.0, cw / 2.0 - 4.0, 52.0);
                     n += 1;
                     let label_w = r.w - if id == "wifi" { 70.0 } else { 54.0 };
-                    let (s, ic, on, a): (String, u32, bool, Act) = if let Some((p, ic, a)) = &own { (p.ctl.as_ref().map_or(&p.bar.text, |c| &c.text).clone(), *ic, p.ctl.as_ref().is_some_and(|c| c.on == Some(true)), a.clone()) } else { match id {
+                    let (s, ic, on, a): (String, u32, bool, Act) = if let Some((p, ic, a, _)) = &own { (p.ctl.as_ref().map_or(&p.bar.text, |c| &c.text).clone(), *ic, p.ctl.as_ref().is_some_and(|c| c.on == Some(true)), a.clone()) } else { match id {
                         "wifi" => {
                             let on = inf.wifi == Some(true);
                             let label = inf.ssid.as_deref().unwrap_or_else(|| if on { net } else { st(inf.wifi) });
@@ -2207,7 +2218,7 @@ impl App {
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     } };
                     // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者
-                    let more = match id { _ if own.is_some() => own.as_ref().filter(|o| o.0.panel == "custom" && matches!(o.2, Act::PlugCtl(_))).map(|o| Act::Launch(format!(":plugin:{}", o.0.id), String::new())), "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(Act::Bluetooth(crate::bluetooth::Do::Open)), _ => None };
+                    let more = match id { _ if own.is_some() => own.and_then(|o| o.3), "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(Act::Bluetooth(crate::bluetooth::Do::Open)), _ => None };
                     let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
                     let at = more.is_some() && dot.has(mx, my);
                     g.fill(r, g.soft(14.0), g.card());
@@ -2243,7 +2254,7 @@ impl App {
                 }
                 _ => {
                     let r = R::new(x0, y, cw, 0.0);
-                    if let Some((q, ic, a)) = &own {
+                    if let Some((q, ic, a, _)) = &own {
                         y += plug_card(g, p, hits, q, (name, *ic, a), r);
                         continue;
                     }
@@ -3398,7 +3409,14 @@ impl App {
             Act::NoteOpen(i, ..) if crate::update::own_note(*i) => return self.update_open(*i),
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::PlugSub(_) => { self.cascade_current(&a, false); return; }
-            Act::PlugPanel(id, x, y) => { let (id, x, y) = (id.clone(), *x, *y); self.close_pop(); self.open_panel(&id, At::Point(x, y)); return; }
+            Act::PlugPanel(id, at) => {
+                if matches!(&self.pop, Some(Popup { kind: Kind::Control, .. })) { self.step_out(); }
+                self.close_pop();
+                if self.plugins.list.iter().any(|p| p.id == *id && p.on && p.panel == "custom") {
+                    self.open_panel(id, *at);
+                }
+                return;
+            }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {
                 let id = id.clone();
@@ -4582,7 +4600,7 @@ fn layer_plugin_menu_for(p: &crate::plugin::Plugin, x: f32, y: f32) -> Vec<Mi> {
     let mut v = plugin_menu_body(p);
     if p.panel == "custom" || p.has_prefs() {
         v.push(sep());
-        if p.panel == "custom" { v.push(mi(t!("menu.plugin.panel"), Act::PlugPanel(p.id.clone(), x, y))); }
+        if p.panel == "custom" { v.push(mi(t!("menu.plugin.panel"), Act::PlugPanel(p.id.clone(), At::Point(x, y)))); }
         if p.has_prefs() { v.push(mi(t!("menu.plugin.settings"), Act::PlugPage(p.id.clone()))); }
     }
     v
@@ -4962,6 +4980,27 @@ mod tests {
         assert!(!is_recent_system_note(&loc, now));
     }
     #[test]
+    fn control_cards_keep_their_anchor_and_separate_icon_actions() {
+        let mut p = plugin::Plugin::test_parse("theme", "js=main.js\npanel=custom\n");
+        let at = At::BelowRight(719.5);
+        let check = |a| assert!(matches!(a, Act::PlugPanel(id, anchor) if id == "theme" && anchor == at));
+        let (card, more) = control_plugin_actions(&p, at);
+        check(card);
+        assert!(more.is_none());
+
+        for state in ["row Day | check=0", "row Day | act=toggle"] {
+            p.ctl = crate::panel::el(state);
+            let (icon, card) = control_plugin_actions(&p, at);
+            assert!(matches!(icon, Act::PlugCtl(id) if id == "theme"));
+            check(card.unwrap());
+        }
+        p.ctl = None;
+        p.panel_float = true;
+        assert!(matches!(control_plugin_actions(&p, at), (Act::PlugPanel(_, At::Spot), None)));
+        p.panel.clear();
+        assert!(matches!(control_plugin_actions(&p, at), (Act::PlugCtl(_), None)));
+    }
+    #[test]
     fn layer_plugin_menu_omits_refresh_and_disable_and_supports_submenu() {
         let mut p = crate::plugin::Plugin::test_parse("pet", "name=桌面宠物\njs=main.js\npanel=custom\nset=speed | 速度 | slider 1 5 1 2\n");
         let crate::live::What::Out(o) = crate::live::parse(r#"{"t":"out","id":"pet","menu":[{"text":"速度","items":[{"text":"慢","act":"s:1","check":true},{"text":"快","act":"s:2","check":false}]},{"text":"静坐","act":"sit","check":true}]}"#).unwrap().what else { panic!() };
@@ -4970,7 +5009,7 @@ mod tests {
         let layer = layer_plugin_menu_for(&p, 320.0, 240.0);
         // 桌面图层右键不包含停用（Act::Plug）与刷新（Act::PlugRun）
         assert!(!layer.iter().any(|m| matches!(m.act, Act::Plug(_) | Act::PlugRun(_))));
-        assert!(layer.iter().any(|m| matches!(&m.act, Act::PlugPanel(id, x, y) if id == "pet" && *x == 320.0 && *y == 240.0)));
+        assert!(layer.iter().any(|m| matches!(&m.act, Act::PlugPanel(id, At::Point(320., 240.)) if id == "pet")));
         assert!(layer.iter().any(|m| matches!(&m.act, Act::PlugPage(id) if id == "pet")));
         let sub = layer.iter().find(|m| m.text == "速度").unwrap();
         assert_eq!(sub.hint, "›");
