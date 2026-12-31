@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-30",
+  "updated_at": "2026-12-31",
   "donations": [
     {
       "id": 1,
@@ -28,6 +28,13 @@
       "amount": 600,
       "date": "2026-12-30",
       "message": "DeskGlaze 加油"
+    },
+    {
+      "id": 5,
+      "name": "大飞侠",
+      "amount": 1000,
+      "date": "2026-12-31",
+      "message": "我是蜡笔小新，创作不易，祝火"
     }
   ]
 }
