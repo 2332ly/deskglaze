@@ -45,6 +45,11 @@ const MEMORY: usize = 32 << 20;
 const STACK: usize = 256 << 10;
 /// 一次回调连同它引出的 Promise 最多跑这么久
 const TURN: Duration = Duration::from_secs(2);
+/// 时间到了，但插件进程优先级低，电脑忙时可能一直没轮到它。按线程真正用掉的 CPU 时间
+/// （100 纳秒一格）还剩多久；None 是真的跑满了
+fn turn_left(used: u64) -> Option<Duration> {
+    TURN.checked_sub(Duration::from_nanos(used.saturating_mul(100))).filter(|d| !d.is_zero()).map(|d| d.max(Duration::from_millis(20)))
+}
 /// 连着超时几次就停掉，避免持续占用 CPU
 const STRIKES: u8 = 3;
 /// 一次发给主程序的单项内容、存的数据、联网发送和收到的内容各自的上限
@@ -627,7 +632,7 @@ type Share = Rc<RefCell<Shared>>;
 fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
-struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
+struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, /** 这一轮开始时线程用掉的 CPU 时间 */ cpu: Rc<Cell<u64>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
 
 /// 停用、重新载入、超时停掉、子进程退出都会走到这里：没写完的数据写下去
 impl Drop for Plug { fn drop(&mut self) { if let Ok(mut s) = self.s.try_borrow_mut() { s.close_web(); s.save(true); } } }
@@ -657,8 +662,15 @@ impl Plug {
         let rt = Runtime::new_with_alloc(Capped { used: 0, full: full.clone() }).map_err(bad)?;
         rt.set_max_stack_size(STACK);
         let (end, hit) = (Rc::new(Cell::new(Instant::now() + TURN)), Rc::new(Cell::new(false)));
-        let (e, h) = (end.clone(), hit.clone());
-        rt.set_interrupt_handler(Some(Box::new(move || { let late = Instant::now() > e.get(); if late { h.set(true); } late })));
+        let cpu = Rc::new(Cell::new(platform::cpu_time()));
+        let (e, h, from) = (end.clone(), hit.clone(), cpu.clone());
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let now = Instant::now();
+            if now <= e.get() { return false; }
+            if let Some(more) = turn_left(platform::cpu_time().saturating_sub(from.get())) { e.set(now + more); return false; }
+            h.set(true);
+            true
+        })));
         let s: Share = Rc::new(RefCell::new(s));
         let q = s.clone();
         // 先报没人处理、随后又接上了的，去掉
@@ -679,7 +691,7 @@ impl Plug {
             };
             make().catch(&c).map_err(|e| e.to_string())
         })?;
-        let mut p = Plug { event, fire, done, ctx, rt, s, end, hit, full, strikes: 0, again: false, gen };
+        let mut p = Plug { event, fire, done, ctx, rt, s, end, cpu, hit, full, strikes: 0, again: false, gen };
         let name = file.to_string();
         // 顶层可以直接写 await；出错时变成没人处理的 Promise，和别的错误一样报出来
         p.turn(move |c, _| c.eval_with_options::<Value, _>(src, named(&name, true)).map(|_| ()));
@@ -690,6 +702,7 @@ impl Plug {
         let start=Instant::now();
         let cpu=self.s.borrow().metrics.sampling().then(platform::cpu_time);
         self.end.set(start + TURN);
+        self.cpu.set(platform::cpu_time());
         self.hit.set(false);
         self.full.set(false);
         let mut errs: Vec<String> = vec![];
@@ -1783,6 +1796,14 @@ mod tests {
         assert_eq!(t.send(&go("a")), "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":9,\"draw\":[\"a\",\"b\"]}}\n{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":null}");
         t.load("b", src, "");
         assert!(t.send(&go("b")).contains("permissions=layer"));
+    }
+    #[test]
+    fn waiting_for_cpu_is_not_a_timeout() {
+        let sec = 10_000_000;
+        // 一直没轮到、只跑了一半：接着跑；真的用满才停
+        assert_eq!((turn_left(0), turn_left(sec)), (Some(TURN), Some(Duration::from_secs(1))));
+        assert_eq!(turn_left(2 * sec - 1), Some(Duration::from_millis(20)));
+        assert_eq!((turn_left(2 * sec), turn_left(u64::MAX)), (None, None));
     }
     #[test]
     fn pokes() {
