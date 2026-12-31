@@ -153,7 +153,7 @@ Bar plugins can declare a short label and priority with `desk.bar({text:'Buildin
 
 Share your work in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 
-[API 11 guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md#api-11) · [TypeScript definitions](../sdk/deskglaze.d.ts)
+[API 12 spectrum, canvas and subscriptions](plugin-api-12.md#api-12-quick-start) · [API 11 guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md#api-11) · [TypeScript definitions](../sdk/deskglaze.d.ts)
 
 **[Plugin developer handbook](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)** · [简体中文](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)
 

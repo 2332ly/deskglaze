@@ -143,6 +143,11 @@ fn bare(app: &str) -> String {
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
+// 会话结束时 NOW 会被清空。即使中间的清空消息被合并，新会话也不能复用旧封面编号。
+fn next_cover_rev() -> u64 {
+    static REV: AtomicU64 = AtomicU64::new(1);
+    REV.fetch_add(1, Relaxed)
+}
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 /// 所有 SMTC 会话的快照，供窗口预览按应用各自匹配；只由后台媒体线程刷新
 #[derive(Clone)]
@@ -643,14 +648,13 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
         }
         let mut n = Now { app: "cloudmusic.exe".into(), title, artist, playing, dur: s.dur, pos: s.pos, at: Some(Instant::now()), local: Some(source), ..Default::default() };
         if let Some(old) = now.as_ref() {
-            n.rev = old.rev;
             if !fresh { n.lyrics = old.lyrics.clone(); n.words = old.words.clone(); n.lyrics_pending = old.lyrics_pending; }
         }
         n
     };
     n.cover = n.local.as_ref().and_then(|(_, _, f)| f.as_ref()).and_then(|f| crate::tasks::image_icon(f.to_str()?, 128));
     n.tone = n.cover.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
-    n.rev += 1;
+    n.rev = next_cover_rev();
     *song = key;
     if fresh { n.lyrics_pending = start_lyrics(&n, song, tx); }
     {
@@ -674,7 +678,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     let app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     let mut n = NOW.lock().unwrap().clone().unwrap_or_default();
     // 换了播放器就从头来：新的可能什么都不报，不能留着上一个的歌名和封面
-    if n.app != app || n.local.is_some() { n = Now { rev: n.rev + 1, app, ..Default::default() }; }
+    if n.app != app || n.local.is_some() { n = Now { rev: next_cover_rev(), app, ..Default::default() }; }
     // 按上一次的状态推算到此刻的进度：播放器没有新的上报时接着用它
     let (here, mut moved) = (n.position(), false);
     let was_playing = n.playing;
@@ -753,7 +757,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                             n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
                             n.cover = c;
                             n.cover_hash = if n.cover.is_some() { h } else { 0 };
-                            n.rev += 1;
+                            n.rev = next_cover_rev();
                         }
                     }
                 }
@@ -761,7 +765,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                     n.tone = 0;
                     n.cover = None;
                     n.cover_hash = 0;
-                    n.rev += 1;
+                    n.rev = next_cover_rev();
                 }
                 None => {}
             }
@@ -788,7 +792,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                 n.title = label(&n.app);
                 if !std::mem::replace(&mut n.plain, true) && n.cover.is_none() {
                     n.cover = crate::tasks::shell_icon(&target_of(&n.app), 128);
-                    n.rev += 1;
+                    n.rev = next_cover_rev();
                 }
             }
             Stand::Wait(d) => due = Some(now + d),

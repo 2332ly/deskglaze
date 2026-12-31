@@ -151,7 +151,7 @@ menu=任务管理器 | open=taskmgr.exe
 
 JS 顶栏插件可用 `desk.bar({text:'构建中 42%', compactText:'42%', icon:'E916', priority:75})` 声明短文字和优先级。优先级范围为 0 到 100，默认 50，越低越早收起。
 
-[API 11 开发指南](plugin-api-11.md) · [TypeScript 类型](../sdk/deskglaze.d.ts)
+[API 12 频谱、画布与状态订阅](plugin-api-12.md) · [API 11 开发指南](plugin-api-11.md) · [TypeScript 类型](../sdk/deskglaze.d.ts)
 
 **[插件开发手册](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)** · [English](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)　从第一个插件开始，按需查阅灵动岛、原生接口、桌面图层、托盘插槽、调试与发布。
 

@@ -46,6 +46,7 @@ struct Pending {
     patches: Vec<Put>,
     canvases: Vec<crate::raster::Request>,
     commands: Vec<(String, String)>,
+    cover_cmd: Option<String>,
     stop: bool,
 }
 struct Mail {
@@ -165,6 +166,9 @@ impl Renderer {
             let mut q = self.mail.pending.lock().unwrap();
             if name == "@layout" {
                 q.layout = serde_json::from_str(data).ok();
+            } else if name == "@cover" {
+                // 封面可在渲染线程懒启动前到达，单独保留最新一份以免丢失
+                q.cover_cmd = Some(data.into());
             } else if self.start.is_none() && q.commands.len() < 64 {
                 q.commands.push((name.into(), data.into()));
             }
@@ -212,6 +216,7 @@ impl Scene {
             .collect();
         if before != self.cfg.render && self.g.revive(self.cfg.render).is_ok() {
             self.icons.clear();
+            self.cover_bmp = None;
             self.layer_reset_device();
         }
         crate::app::look(&mut self.g, &self.cfg, &mut self.layers);
@@ -241,6 +246,28 @@ impl Scene {
             "@redraw" => {
                 self.wall(ctl);
                 self.layer_redraw();
+            }
+            "@cover" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    let rev = v["rev"].as_u64().unwrap_or(0);
+                    let sz = v["size"].as_u64().unwrap_or(0) as u32;
+                    let b64 = v["b64"].as_str().unwrap_or_default();
+                    let next = if rev == 0 || sz == 0 || sz > 256 || b64.is_empty() {
+                        None
+                    } else {
+                        let expect = (sz as usize) * (sz as usize) * 4;
+                        crate::jshost::b64_decode(b64, expect).ok().filter(|px| px.len() == expect).map(|px| (rev, sz, px))
+                    };
+                    if self.cover_px.as_ref().map(|c| c.0) != next.as_ref().map(|c| c.0) {
+                        self.cover_px = next;
+                        self.cover_bmp = None;
+                        let mut any = false;
+                        for l in &mut self.layers {
+                            if canvas::uses_cover(&l.draw) { l.dirty = true; any = true; }
+                        }
+                        if any { self.layer_draw(); }
+                    }
+                }
             }
             "@pick" => {
                 if let Ok((name, active)) = serde_json::from_str::<(String, bool)>(data) {
@@ -480,6 +507,8 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         },
         layer_due: false,
         layer_schedule: Default::default(),
+        cover_px: None,
+        cover_bmp: None,
     };
     scene.layout(initial, ctl);
     let mut windows = vec![];
@@ -510,6 +539,9 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         }
         if let Some(layout) = pending.layout {
             scene.layout(layout, ctl);
+        }
+        if let Some(cover) = pending.cover_cmd {
+            scene.control("@cover", &cover, ctl);
         }
         for (id, items) in pending.peers {
             if items.is_empty() {
@@ -548,6 +580,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if scene.g.lost.get() {
             scene.g.revive(scene.cfg.render)?;
             scene.icons.clear();
+            scene.cover_bmp = None;
             scene.layer_reset_device();
             scene.layer_redraw();
         }
@@ -562,6 +595,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             let idle = scene.layers.is_empty() && canvases.is_empty() && last_canvas.is_none();
             if idle {
                 scene.icons.clear();
+                scene.cover_bmp = None;
             } else {
                 scene.icons.pics_trim(&[], false);
             }

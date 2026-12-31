@@ -87,6 +87,9 @@ const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 fn live_meter(playing: bool, saver: bool, full: bool, game_first: bool, bar: bool, island: bool) -> bool {
     playing && !saver && (island || (!full && !game_first && bar))
 }
+fn plugin_audio_paused(screen_on: bool, saver: bool, full: bool, game_first: bool) -> bool {
+    !screen_on || saver || full || game_first
+}
 pub const T_UPDATE: usize = 40;
 pub const T_CALDAV: usize = 51;
 const T_UI_BOOST: usize = 52;
@@ -1557,7 +1560,8 @@ impl App {
             && self.isle_hears();
         let on_island = visible && isle.is_some_and(|i| i.eq.is_some() && i.surf.shown.get());
         let run = live_meter(playing, saver, self.full, self.game.game_first, bar.is_some(), on_island);
-        let meter=screen_on && !self.game.game_first && !self.full && self.plugins.watching("spectrum") && !saver;
+        let paused = plugin_audio_paused(screen_on, saver, self.full, self.game.game_first);
+        let meter = !paused && self.plugins.watching("spectrum");
         if meter!=self.plugins.meter.is_some(){
             if meter {self.timer(T_PLUGIN_METER,67);} else {
                 self.untimer(T_PLUGIN_METER);
@@ -1566,6 +1570,8 @@ impl App {
             self.plugins.meter=meter.then_some([u16::MAX;5]);
         }
         crate::beat::want(run || meter, self.game.game_first);
+        let hidden = self.occluded_audio_plugins();
+        crate::beat::want_fft(self.plugins.audio_req(self.hz, &hidden, paused), self.ctl.0 as isize);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
@@ -2420,9 +2426,11 @@ impl App {
         if !display_power::set_off(off) { return; }
         self.sync_capture(true);
         self.publish_displays();
+        self.layer_tick();
         self.busy_tick();
         self.plug_tick();
         if !off {
+            self.plugins.media_progress(None, true);
             self.dirty_docks();
             self.dirty_bars();
             self.island_update();
@@ -2836,6 +2844,7 @@ impl App {
                 if !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
                 notify::poll();
                 self.isle_second();
+                self.plugins.media_progress(None, false);
                 self.plugins.sound_policy(self.full||self.cfg.dnd);
                 if self.plugins.full.replace(self.full).is_some_and(|old|old!=self.full) {
                     self.plugins.signal("fullscreen.changed",if self.full{"true"}else{"false"});
@@ -3517,6 +3526,14 @@ impl App {
             NOTE_ATTACH=>{self.refresh_headsets(); self.plugins.signal("device.connected","{}");}
             NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}
             NOTE_SHELF => self.isle_gone(),
+            NOTE_AUDIO => {
+                if let Some(spec) = crate::beat::take_spectrum() {
+                    if !plugin_audio_paused(!display_power::off(), sys::saver(), self.full, self.game.game_first) {
+                        self.plugins.spectrum_detail(&spec);
+                    }
+                    crate::beat::recycle_spectrum(spec);
+                }
+            }
             NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl, |hidden| {
                 if self.cfg.remember_icons() {
                     self.untimer(T_DESK_VISIBILITY);
@@ -3931,6 +3948,14 @@ mod tests {
             assert!(!super::live_meter(false, false, full, true, false, true));
         }
         assert!(super::live_meter(true, false, false, false, true, false));
+    }
+    #[test]
+    fn both_plugin_meters_stop_when_display_turns_off() {
+        assert!(!super::plugin_audio_paused(true, false, false, false));
+        assert!(super::plugin_audio_paused(false, false, false, false));
+        assert!(super::plugin_audio_paused(true, true, false, false));
+        assert!(super::plugin_audio_paused(true, false, true, false));
+        assert!(super::plugin_audio_paused(true, false, false, true));
     }
     #[test]
     fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
