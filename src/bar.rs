@@ -1,6 +1,7 @@
 //! 顶栏
 mod adaptive;
 mod floating;
+mod tray_tip;
 use crate::app::App;
 use crate::dock::K;
 use crate::gfx::*;
@@ -26,7 +27,7 @@ impl Hit {
 }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
-pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
+pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool, tray_owner: Option<(u32, u64)> }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TrayFrom { Bar, Pop }
@@ -114,7 +115,7 @@ pub struct Bar {
     tasks: Vec<String>, flow: bool,
     departures: std::cell::RefCell<crate::gfx::Departures>,
     /// 鼠标正停在哪个托盘图标上
-    pub on_tray: Option<(isize, u32)>,
+    on_tray: Option<tray_tip::Hover>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
     pub plate: bool,
     /// 自动隐藏时鼠标是否正在顶栏/边缘感应区上
@@ -506,7 +507,11 @@ impl App {
     pub fn draw_bar(&mut self) {
         if crate::display_power::off() { return; }
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
+        if self.full || !self.cfg.bar_on() || self.bar.hidden() {
+            self.tray_hover(TrayFrom::Bar, None);
+            self.bar.carry = None;
+            self.bar.sweep.set(vec![], (0, 0), 1.0);
+        }
         if self.full {
             if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
             self.place_slot(None);
@@ -933,6 +938,7 @@ impl App {
         // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
         if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
+        self.sync_tray_tip(TrayFrom::Bar);
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if self.bar.flow && !self.bar.go.sliding() { self.bar.flow = false; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
@@ -958,6 +964,7 @@ impl App {
     }
 
     pub fn bar_down(&mut self, b: u8, x: i32, y: i32, dbl: bool) {
+        self.tray_hover(TrayFrom::Bar, None);
         self.home(|a| a.close_win_v_clips());
         let hit = self.bar_hit(x, y);
         if b == 0 && !dbl && self.cfg.tray_drag && !self.away() {
@@ -975,11 +982,11 @@ impl App {
                 self.dock.armed = false;
                 self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             }
-            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
+            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false, tray_owner: None });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
                 self.close_pop();
-                self.tray_send(hw, u, b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down });
+                self.tray_send(hw, u, b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down }, None);
             }
             return;
         }
@@ -997,9 +1004,15 @@ impl App {
             self.bar.hover = self.bar_hit(x, y);
             return self.draw_bar();
         }
-        // 移到别处再松开：取消
-        if d.b != b || self.bar_hit(x, y).as_ref() != Some(&d.hit) { return; }
-        if let Hit::Tray(hw, u) = d.hit { self.tray_send(hw, u, b, tray::Phase::Up); } else { self.bar_click(b, x, y); }
+        if d.b != b { return; }
+        let hit = self.bar_hit(x, y);
+        // 右键按住时，影子锁屏可能重新登记。只允许同一进程实例的新图标接收松开。
+        if d.tray_owner.is_none() && hit.as_ref() != Some(&d.hit) { return; }
+        if let Some(Hit::Tray(hw, u)) = hit {
+            self.tray_send(hw, u, b, tray::Phase::Up, d.tray_owner);
+        } else if d.tray_owner.is_none() {
+            self.bar_click(b, x, y);
+        }
     }
     /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
     pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
@@ -1167,33 +1180,19 @@ impl App {
 
     /// 从托盘面板里点：鼠标已经松开，按下和松开一起补上
     pub fn tray_click(&mut self, hw: isize, uid: u32, btn: u8) {
-        self.tray_send(hw, uid, btn, tray::Phase::Down);
-        self.tray_send(hw, uid, btn, tray::Phase::Up);
+        self.tray_send(hw, uid, btn, tray::Phase::Down, None);
+        self.tray_send(hw, uid, btn, tray::Phase::Up, None);
     }
-    /// 鼠标在顶栏上移动或离开（None）：把悬停转告托盘应用
-    pub fn tray_hover(&mut self, h: Option<&Hit>) {
-        let now = match h { Some(Hit::Tray(a, b)) => Some((*a, *b)), _ => None };
-        let was = std::mem::replace(&mut self.bar.on_tray, now);
-        if now.is_none() && was.is_none() { return; }
-        if now != was {
-            self.untimer(crate::app::T_TIP);
-            if let Some(k) = was { self.tray_tell(k, tray::Hover::Leave); }
-            if now.is_some() { self.timer(crate::app::T_TIP, 400); }
-        }
-        if let Some(k) = now { self.tray_tell(k, tray::Hover::Move); }
-    }
-    pub fn tray_tell(&self, k: (isize, u32), what: tray::Hover) {
-        let i = tray::ICONS.lock().unwrap().iter().find(|i| (i.hwnd, i.uid) == k).cloned();
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
-        if let Some(i) = i { tray::hover(&i, what, p.x, p.y); }
-    }
-    fn tray_send(&mut self, hw: isize, uid: u32, btn: u8, ph: tray::Phase) {
-        if btn == 1 { self.tray_at = Some(std::time::Instant::now()); crate::fx::hush(); }
+    fn tray_send(&mut self, hw: isize, uid: u32, btn: u8, ph: tray::Phase, owner: Option<(u32, u64)>) {
         let i = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid).cloned();
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
+        if owner.is_some() && i.menu_owner() != owner { return; }
+        if btn == 1 { self.tray_at = Some(std::time::Instant::now()); crate::fx::hush(); }
+        if btn == 1 && matches!(ph, tray::Phase::Down) {
+            if let Some(hold) = &mut self.bar.hold { hold.tray_owner = i.menu_owner(); }
+        }
         if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) && self.cfg.genie_tray {
             if let Some(w) = crate::fx::visible_main(hw) {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -1224,6 +1223,7 @@ impl App {
             } else if btn == 0 && !i.exe.is_empty() {
                 match self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(&i.exe)).map(|w| w.hwnd) {
                     Some(h) => self.win_show(h),
+                    None if i.shadow_lock() => {} // 无回调时不能再启动一个锁屏进程
                     None if i.aumid.contains('!') => tasks::launch(&format!("shell:AppsFolder\\{}", i.aumid), ""),
                     // 有的托盘程序只管图标，界面是另一个程序，再启动它没有用，还可能被它的自我保护拒绝（火绒就是）
                     None => tasks::open_tray_app(i.exe.clone()),
@@ -1326,8 +1326,6 @@ impl App {
         }
         if started {
             self.bar.hover = None;
-            self.tray_hover(None);
-            self.untimer(crate::app::T_TIP);
             self.untimer(crate::app::T_HOVER);
         }
         let (drop, over_more) = {

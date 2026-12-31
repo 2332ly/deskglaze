@@ -40,6 +40,7 @@ const LEAST: (f32, f32) = (716.0, 420.0);
 const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
+pub const CLOCK_FORMAT: &str = "#clock_format";
 use crate::lang::tr;
 const TABS: [(&str, u32, u32); 14] = [
     ("nav.style", 0xE790, 0xBF5AF2),
@@ -1930,11 +1931,20 @@ impl App {
         if r.sec == 3 {
             r.seen(t!("set.clock"), "");
             let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            let base = self.cfg.clock.replace(":ss", "").replace(" {lunar}", "");
+            let focused = r.focus == Some(CLOCK_FORMAT);
+            let value = r.draft.filter(|_| focused).unwrap_or(&self.cfg.clock);
+            let format = value.trim();
+            let base = format.replace(":ss", "").replace(" {lunar}", "");
             let fs = crate::lang::CLOCKS.map(tr);
             r.tiles(3, &fs.map(|f| fmt_time(f, &t)), fs.iter().position(|f| base == *f), |i| Act::ClockFmt(fs[i]));
             r.shut();
-            r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
+            r.field(t!("set.clock.custom"), value, focused, Act::PlugFocus(CLOCK_FORMAT.into()));
+            r.info(t!("set.clock.preview"), &fmt_time(if format.is_empty() { &self.cfg.clock } else { format }, &t), None);
+            r.note(t!("set.clock.help"));
+            // 非标准秒位（如“ss 秒”）只能在格式框里修改，避免开关误改用户的分隔符。
+            if self.cfg.clock.contains("mm") && !self.cfg.clock.replace("mm:ss", "").contains('s') {
+                r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
+            }
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
             r.note(t!("set.time.note"));
             return;
@@ -4151,6 +4161,17 @@ impl App {
         let draft = p.draft.take();
         p.cursor = input::Cursor::default();
         unsafe { let _ = ImmAssociateContextEx(hwnd, Default::default(), 0); }
+        if k == CLOCK_FORMAT {
+            let format = draft.as_deref().unwrap_or_default().trim();
+            if format.is_empty() || format == self.cfg.clock {
+                self.draw_prefs_now();
+            } else {
+                let old = self.cfg.clone();
+                self.cfg.clock = format.into();
+                self.apply(&old);
+            }
+            return true;
+        }
         if let Some((id, field)) = cal_target(&k) {
             let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
             let mut changed = false;
@@ -4221,6 +4242,15 @@ impl App {
     pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
         let reading = matches!(action, input::Edit::Copy | input::Edit::SelectAll);
+        if p.focus.as_deref() == Some(CLOCK_FORMAT) {
+            let mut value = p.draft.take().unwrap_or_else(|| self.cfg.clock.clone());
+            if let Some(p) = self.prefs_mut() {
+                p.cursor.edit(&mut value, action, 128);
+                value.retain(|c| !c.is_control());
+                p.draft = Some(value);
+            }
+            return self.draw_prefs_now();
+        }
         if let Some((id, field)) = p.focus.as_deref().and_then(cal_target) {
             let mut v = p.draft.clone().unwrap_or_else(|| cal_value(id, field));
             let limit = if field == "url" { 2048 } else { 300 };
@@ -4640,6 +4670,7 @@ fn validate_plug_text_visible(plugins: &[plugin::Plugin], cfg: &Config, id: &str
         .unwrap_or(false)
 }
 fn validate_plug_focus(plugins: &[plugin::Plugin], cfg: &Config, page: &str, store_src: usize, k: &str) -> bool {
+    if k == CLOCK_FORMAT { return page.is_empty(); }
     if k == FIND || k == feedback::FOCUS || crate::dav::mine(k) || cal_target(k).is_some() { return true; }
     if page == crate::store::PAGE { return k == "find" || (k == "url" && store_src == 5); }
     if page.is_empty() || page.starts_with(':') { return false; }

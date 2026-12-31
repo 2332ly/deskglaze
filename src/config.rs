@@ -742,7 +742,7 @@ impl Config {
         if !on { return; }
         self.clock = if self.clock.contains("  ") { self.clock.replacen("  ", " {lunar}  ", 1) } else { format!("{} {{lunar}}", self.clock) };
     }
-    pub fn secs(&self) -> bool { self.clock.contains("ss") }
+    pub fn secs(&self) -> bool { self.clock.contains('s') }
     pub fn set_secs(&mut self, on: bool) {
         self.clock = self.clock.replace(":ss", "");
         if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
@@ -1321,6 +1321,15 @@ mod tests {
         // 只有外观能改
         assert!(LOOKS.iter().all(|k| Opts::default().text_of(k).is_some()));
         assert!(!look_ok("admin", "1") && !look_ok("hide_taskbar", "0") && !look_ok("style", "9") && !look_ok("dark", "red,blue") && look_ok("light", "#FFFFFF, #000000"));
+    }
+    #[test]
+    fn custom_clock_round_trip() {
+        let mut c = Config::parse("");
+        c.clock = "yyyy/MM/dd ddd {lunar}  H:mm:s".into();
+        let saved = Config::parse(&c.text());
+        assert_eq!(saved.clock, c.clock);
+        assert!(saved.secs() && saved.clock_lunar());
+        assert!(!Config::parse("clock=yyyy年MM月dd日").secs());
     }
     #[test]
     fn time() {

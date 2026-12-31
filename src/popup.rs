@@ -971,6 +971,7 @@ impl App {
         let hooks = if quiet { crate::quiet::prepare() } else { None };
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
+            self.tray_hover(crate::bar::TrayFrom::Pop, None);
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
             if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
                 self.panel_forget();
@@ -1126,6 +1127,7 @@ impl App {
 
     pub fn close_pop(&mut self) { self.close_pop_ex(true); }
     pub(crate) fn close_pop_ex(&mut self, restore_fg: bool) {
+        self.tray_hover(crate::bar::TrayFrom::Pop, None);
         if self.cfg.float_islands { self.bar.dirty = true; }
         self.tray_menu = None;
         self.untimer(T_TRAY_MENU);
@@ -1532,6 +1534,7 @@ impl App {
         p.stale = false;
         self.render(&mut p);
         self.pop = Some(p);
+        self.sync_tray_tip(crate::bar::TrayFrom::Pop);
         if let Some(p) = &self.pop { self.ime_follow(p); }
         if self.switcher.draw_failed.take() && matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) {
             self.switcher_handle_draw_failed();
@@ -2456,7 +2459,7 @@ impl App {
             }
             if self.bar_drag(x, y) { return; }
             let n = self.bar_hit(x, y);
-            self.tray_hover(n.as_ref());
+            self.tray_hover(crate::bar::TrayFrom::Bar, match n { Some(Hit::Tray(hw, u)) => Some((hw, u)), _ => None });
             let bar_key = n.as_ref().and_then(|h| self.bar_item(h)).map(|i| self.dock.items[i].key.as_str());
             let unmuted = crate::dock::should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), bar_key, crate::dock::cursor_pt(), true);
             if unmuted { self.dock.hover_mute = None; }
@@ -2564,6 +2567,9 @@ impl App {
         }
         let was_sel = p.sel;
         p.mouse = m;
+        let tray_hit = matches!(p.kind, Kind::Tray).then(|| match p.hit_act() {
+            Some(Act::Tray(hw, u)) => Some((hw, u)), _ => None,
+        });
         // 用方向键选的结果，鼠标真正移动后再清掉
         if !matches!(p.kind, Kind::Settings) && (!is_apps || (m.0 - old.0).abs() > 0.5 || (m.1 - old.1).abs() > 0.5) { p.sel = 0; }
         let cleared_panel_sel = is_panel && was_sel > 0 && p.sel == 0;
@@ -2587,6 +2593,7 @@ impl App {
                 }
             }
         }
+        if let Some(icon) = tray_hit { self.tray_hover(crate::bar::TrayFrom::Pop, icon); }
         if !toast { self.glance_sync(); }
     }
     /// 鼠标换了预览卡片：已经在看完整窗口的直接换，否则停一下才出现。卡片之间的缝隙不算离开
@@ -2632,7 +2639,7 @@ impl App {
             }
             self.bar.hover = None;
             if !self.bar.cursor_over() && !self.dock.cursor_over() { self.dock.hover_mute = None; }
-            self.tray_hover(None);
+            self.tray_hover(crate::bar::TrayFrom::Bar, None);
             if !self.dock.armed && !self.rest.iter().any(|v| v.dock.armed) { self.untimer(T_HOVER); }
             self.timer(T_LEAVE, 220);
             self.draw_bar();
@@ -2640,6 +2647,7 @@ impl App {
             if let Some(p) = &mut self.toast { p.mouse = (-1.0, -1.0); }
             self.timer(T_TOAST, 2500);
         } else if self.is_pop(h) {
+            self.tray_hover(crate::bar::TrayFrom::Pop, None);
             if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) {
                 self.switcher_mouse_leave();
                 return;
@@ -2656,6 +2664,7 @@ impl App {
     }
 
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if self.is_pop(h) { self.tray_hover(crate::bar::TrayFrom::Pop, None); }
         if b == 0 && self.haul_begin(h, x, y) { return; }
         if self.is_pop(h) {
             if !self.pop.as_ref().is_some_and(|p| p.hover_only) { self.pop_now(); }
@@ -3115,6 +3124,10 @@ impl App {
             (VK_BACK | VK_DELETE, Kind::Settings) if editing => self.edit(erase),
             (VK_ESCAPE, Kind::Settings) if !editing && p.page.as_deref().and_then(crate::store::detail_id).is_some() => {
                 self.setting(Act::PlugPage(crate::store::PAGE.into()));
+            }
+            (VK_ESCAPE, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::CLOCK_FORMAT) => {
+                p.draft = None;
+                self.commit();
             }
             (VK_RETURN | VK_ESCAPE, Kind::Settings) => { self.commit(); }
             // 应用面板方向键导航（非起名输入模式）

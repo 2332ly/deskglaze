@@ -67,6 +67,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | App panel → Starred | Right-click apps to star them and drag to reorder. The first two rows sit above your groups. Choose Starred as the default tab and bind Win to open Grid, List, Full screen or Compact list to return to it every time |
 | System → General → macOS names for Chinese | Use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
+| Top bar → Clock | Choose a preset or preview a custom format such as `yyyy/MM/dd ddd HH:mm:ss`. Press Enter to save or Esc to cancel. Separate the date and time with two spaces to show them on two lines when the bar height is at least 40 |
 | Top bar → General → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
 | Plugin center → Installed | Click the switch on the right to enable or disable a plugin. Clicking its name or description leaves the setting unchanged |
 | Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |

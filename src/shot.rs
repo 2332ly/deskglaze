@@ -1544,6 +1544,29 @@ pub fn run() {
                 say(format!("岛在顶栏上面: {above}"));
             }),
             "fit" => with(|a| say(format!("Dock 区域 {:?} 被挡={} 隐藏时机={}", a.dock_area(), a.dock.blocked, a.cfg.hide_when))),
+            "traytip" => {
+                // 配合 trayset 和 open:5 验证顶栏和收起区的文字提示。
+                let mut point = None;
+                with(|a| {
+                    let (surf, r) = if let Some(p) = a.pop.as_ref().filter(|p| matches!(p.kind, popup::Kind::Tray)) {
+                        (&p.surf, p.find(&|act| matches!(act, popup::Act::Tray(..))).unwrap())
+                    } else {
+                        (&a.bar.surf, a.bar.hits.iter().find(|(_, h)| matches!(h, bar::Hit::Tray(..))).unwrap().0)
+                    };
+                    point = Some((surf.hwnd.0 as isize, ((r.x + r.w / 2.) * surf.scale) as i32, ((r.y + r.h / 2.) * surf.scale) as i32));
+                });
+                let (h, x, y) = point.unwrap();
+                emit(Ev::Move(h, x, y));
+                with(|a| assert!(a.tray_tip_surface().is_none()));
+                pump(500);
+                with(|a| {
+                    let tip = a.tray_tip_surface().expect("未显示托盘提示");
+                    tip.save(&out.join(format!("{v}-tip.bmp")));
+                    assert!(tip.w > 0 && tip.h > 0);
+                });
+                emit(Ev::Leave(h));
+                with(|a| assert!(a.tray_tip_surface().is_none()));
+            }
             // 托盘：应用收到的消息必须跟着真实的按下、松开走；随后出现的菜单窗口不做动画
             "trayseq" => unsafe {
                 let h = CreateWindowExW(Default::default(), w!("Static"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
@@ -1568,6 +1591,23 @@ pub fn run() {
                 emit(Ev::Shell(1, id));
                 let mut off = true; with(|a| off = a.no_fx.contains(&id));
                 say(format!("托盘菜单跳过动画={on}；之后的普通窗口跳过={off}；测试窗口像菜单={}", fx::menuish(h)));
+                // 按住期间更换编号仍能右击。若换成另一进程或同一 PID 的新实例，不能误发。
+                for (pid, start, expected) in [(1, 10, "0x205"), (2, 10, ""), (1, 11, "")] {
+                    let change = |uid, pid, start| {
+                        {
+                            let mut icons = tray::ICONS.lock().unwrap();
+                            let i = &mut icons[0];
+                            (i.tip, i.uid, i.seat.pid, i.seat.start) = ("影子锁屏".into(), uid, pid, start);
+                        }
+                        with(|a| a.draw_bar());
+                    };
+                    change(5, 1, 10);
+                    emit(Ev::Down(b, 1, x, y));
+                    let _ = got();
+                    change(6, pid, start);
+                    emit(Ev::Up(b, 1, x, y));
+                    assert_eq!(got(), expected);
+                }
                 let _ = DestroyWindow(h);
             },
             // 拖着文件停在图标上：最小化的两个窗口应先后还原；中途离开就不动。会切换前台窗口，要在隐藏桌面上运行
@@ -2872,6 +2912,27 @@ pub fn run() {
                 to(x, y); run("移上去"); same("移上去");
                 to(x + 220.0, y); run("移到旁边"); same("移到旁边");
                 to(300.0, 60.0); run("移开"); same("移开");
+            }
+            "clockformat" => {
+                with(|a| {
+                    a.open_prefs();
+                    a.in_prefs(|a| a.setting(popup::Act::Tab(302)));
+                });
+                pump(300);
+                with(|a| a.in_prefs(|a| {
+                    let old = a.cfg.clock.clone();
+                    let focus = || popup::Act::PlugFocus(settings::CLOCK_FORMAT.into());
+                    assert!(a.pop.as_ref().unwrap().find(&|act| matches!(act, popup::Act::PlugFocus(k) if k == settings::CLOCK_FORMAT)).is_some());
+                    for (text, key) in [("HH:mm", VK_ESCAPE), ("    ", VK_RETURN), (v, VK_RETURN)] {
+                        a.setting(focus());
+                        a.edit(input::Edit::Replace(text));
+                        assert_eq!(a.cfg.clock, old);
+                        a.pop_key(key.0);
+                    }
+                    assert_eq!(a.cfg.clock, v);
+                    assert_eq!(config::Config::parse(&std::fs::read_to_string(out.join("config.ini")).unwrap()).clock, v);
+                }));
+                pump(300);
             }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(input::Edit::Replace(v)); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }

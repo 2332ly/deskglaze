@@ -2348,6 +2348,7 @@ impl App {
                 a.close_pop();
                 a.bar.mouse = false;
                 a.bar.hover = None;
+                a.tray_hover(crate::bar::TrayFrom::Bar, None);
                 a.bar.surf.show(false);
                 a.bar.sensor.show(false);
                 a.place_slot(None);
@@ -2789,6 +2790,9 @@ impl App {
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
                 self.draw_bars();
+                if self.prefs.as_ref().is_some_and(|p| (p.tab, p.sec) == (2, 3) && !p.min && !p.finding) {
+                    self.prefs_soon();
+                }
             }
             Ev::Timer(T_TRAY_BLINK) => self.update_tray_blink(true),
             Ev::Timer(T_TRAY_LAYOUT) => { self.untimer(T_TRAY_LAYOUT); self.bar.dirty = true; }
@@ -2851,7 +2855,7 @@ impl App {
                 }
             }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
-            Ev::Timer(T_TIP) => { self.untimer(T_TIP); if let Some(k) = self.bar.on_tray { self.tray_tell(k, tray::Hover::Stay); } }
+            Ev::Timer(T_TIP) => { self.untimer(T_TIP); self.each(|a| a.tray_stay()); }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
             Ev::Timer(T_LEAVE) => {
                 self.untimer(T_LEAVE);

@@ -57,6 +57,8 @@ pub struct Icon {
     pub cbmsg: u32,
     pub version: u32,
     pub tip: String,
+    /// v4 默认由应用绘制浮窗，只有声明了 NIF_SHOWTIP 才显示标准文字提示。
+    pub show_tip: bool,
     pub hidden: bool,
     /// 主人在 Windows 设置里选择了「始终显示」
     pub promoted: bool,
@@ -883,7 +885,7 @@ unsafe fn sync_slots(h: HWND) {
 /// 图标列表的副本，绘制时用；known 为真的图标不带像素
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
-        hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
+        hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), show_tip: i.show_tip, hidden: i.hidden, promoted: i.promoted,
         px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, before_blank: None, blink: i.blink, alternate: None, seat: i.seat, since: i.since, wont: i.wont,
     }).collect()
 }
@@ -961,7 +963,7 @@ fn created() -> u32 { static M: std::sync::OnceLock<u32> = std::sync::OnceLock::
 fn face() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for i in ICONS.lock().unwrap().iter() { (i.hwnd, i.uid, i.rev, i.hidden, i.blank, i.promoted, &i.tip, &i.exe).hash(&mut h); }
+    for i in ICONS.lock().unwrap().iter() { (i.hwnd, i.uid, i.rev, i.hidden, i.blank, i.promoted, i.version, i.show_tip, &i.tip, &i.exe).hash(&mut h); }
     h.finish()
 }
 fn tell_ui(what: usize) {
@@ -1246,6 +1248,11 @@ impl Icon {
     fn callback_version(&self) -> u32 {
         if self.version == 0 && self.hotplug() { 4 } else { self.version }
     }
+    fn custom_popup(&self) -> bool { self.callback_version() >= 4 && !self.show_tip }
+    pub fn tooltip(&self) -> Option<&str> {
+        let text = self.tip.trim();
+        (!self.hidden && !self.custom_popup() && !text.is_empty()).then_some(text)
+    }
     // Intel Graphics Software 收到 TaskbarCreated 后可能换窗口或编号重新登记同一个图标。
     // 有回调就不再为补版本重复请求。读不到路径时也可以通过提示文字识别。
     fn intel_graphics(&self) -> bool {
@@ -1255,7 +1262,17 @@ impl Icon {
             || ["Intel Graphics Software", "Intel® Graphics Software", "Intel(R) Graphics Software"]
                 .iter().any(|name| self.tip.trim().eq_ignore_ascii_case(name))
     }
-    fn needs_version(&self) -> bool { self.callback_version() < 3 && !self.intel_graphics() }
+    pub fn shadow_lock(&self) -> bool {
+        let name = self.exe.rsplit('\\').next().unwrap_or_default();
+        ["ShadowLock.exe", "Shadow Lock.exe", "影子锁屏.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+            || self.tip.lines().next().is_some_and(|s| s.trim() == "影子锁屏")
+    }
+    pub fn menu_owner(&self) -> Option<(u32, u64)> {
+        (self.seat.pid != 0 && self.seat.start != 0 && self.shadow_lock()).then_some((self.seat.pid, self.seat.start))
+    }
+    // 这些应用只用一个托盘入口。旧协议本来就可以不声明版本，反复催登记可能制造新图标。
+    fn single_tray(&self) -> bool { self.intel_graphics() || self.shadow_lock() }
+    fn needs_version(&self) -> bool { self.callback_version() < 3 && !self.single_tray() }
     fn wxwork(&self) -> bool { self.exe.rsplit('\\').next().is_some_and(|e| e.eq_ignore_ascii_case("WXWork.exe")) }
 
     fn update_image(&mut self, p: (u32, Vec<u8>), now: Instant) {
@@ -1426,10 +1443,10 @@ fn alternating(b: &mut Option<(Instant, u64, u32)>, old: u64, new: u64, now: Ins
     n == 3
 }
 
-/// 仅合并同一进程的 Intel 托盘图标。其他程序可能有多个独立图标，也可能多开。
-fn intel_slot(l: &[Icon], pid: u32) -> Option<usize> {
+/// 只复用已知单图标应用在同一进程内的座位，普通应用和不同进程仍可分别登记。
+fn single_slot(l: &[Icon], pid: u32) -> Option<usize> {
     if pid == 0 { return None; }
-    l.iter().position(|i| i.seat.pid == pid && i.intel_graphics())
+    l.iter().position(|i| i.seat.pid == pid && i.single_tray())
 }
 
 /// 退出时可能只删了最后一次登记的图标，甚至没有发删除消息。窗口号也可能已被别的进程复用。
@@ -1483,11 +1500,12 @@ fn record(d: &TrayData, confirm_modify: impl FnOnce() -> bool) -> bool {
                 // 等 Explorer 回话时可能重入，不能拿旧更新覆盖刚收到的登记。
                 if missed { return false; }
                 k
-            } else if let Some(k) = intel_slot(&l, new.seat.pid) {
+            } else if let Some(k) = single_slot(&l, new.seat.pid) {
                 // 让最新登记接管原座位；迟到的旧编号更新不能抢走可点击的图标。
                 let old = &mut l[k];
                 if old.cbmsg != 0 && (d.msg == 1 || n.flags & 1 == 0 || n.cbmsg == 0) { return false; }
                 (old.uid, old.guid, old.version, old.since) = (uid, guid, 0, new.since);
+                old.hidden = false;
                 SEATED.store(true, Ordering::Relaxed);
                 k
             } else {
@@ -1504,7 +1522,8 @@ fn record(d: &TrayData, confirm_modify: impl FnOnce() -> bool) -> bool {
             if d.msg == 0 { i.uid = uid; }
             let lit = !i.hidden && !i.blank;
             let old = i.wont.now;
-            if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
+            // 影子锁屏刷新图标时若带了空消息号，保留 ADD 时的右键回调。
+            if n.flags & 1 != 0 && !(d.msg == 1 && n.cbmsg == 0 && i.shadow_lock()) { i.cbmsg = n.cbmsg; }
             if missed && i.cbmsg == 0 { missing_callback = Some(i.seat); }
             if n.flags & 2 != 0 {
                 // 必须立即拷贝像素，应用返回后可能销毁句柄
@@ -1513,6 +1532,7 @@ fn record(d: &TrayData, confirm_modify: impl FnOnce() -> bool) -> bool {
                 if let Some(p) = px { i.update_image(p, Instant::now()); }
             }
             if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
+            if d.msg == 0 || n.flags & (4 | 0x80) != 0 { i.show_tip = n.flags & 0x80 != 0; }
             if n.flags & 8 != 0 && n.state_mask & 1 != 0 {
                 i.hidden = n.state & 1 != 0;
             } else if d.msg == 0 && i.hidden && !i.blank && i.wxwork() {
@@ -1697,7 +1717,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 // 每拍请一个，等它登记完再请下一个；都请过了就放慢
                 let next = LINE.lock().unwrap().pop();
                 match next {
-                    Some(v) => for x in v { let _ = SendNotifyMessageW(HWND(x as _), created(), WPARAM(0), LPARAM(0)); },
+                    Some(v) => for x in v {
+                        // 入队时还缺回调，轮到它时可能已经登记好了。
+                        let pid = crate::taskbar::pid_of(HWND(x as _));
+                        if pid != 0 && pid != std::process::id() && !whole(&ICONS.lock().unwrap(), pid) {
+                            let _ = SendNotifyMessageW(HWND(x as _), created(), WPARAM(0), LPARAM(0));
+                        }
+                    },
                     None => {
                         SetTimer(Some(h), 1, 2500, None);
                         let (pruned, restored) = {
@@ -1966,7 +1992,7 @@ fn audit_buttons(ex: HWND) -> bool {
         }
         // 程序被强行结束后，它的图标还会留在工具栏上，直到鼠标划过
         let pid = crate::taskbar::pid_of(HWND(b.hwnd as _));
-        if pid == 0 || pid == me || (pid == shell && b.uid != HOTPLUG_UID) || known(b.hwnd, b.uid) || intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
+        if pid == 0 || pid == me || (pid == shell && b.uid != HOTPLUG_UID) || known(b.hwnd, b.uid) || single_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
         let Some(exe) = crate::tasks::exe_of(pid).filter(|e| same_file(&b.exe, e)) else { continue };
         let key = (b.hwnd, b.uid, None);
         // 安全删除图标直接复用工具栏的回调，不向 Explorer 发送任务栏重建消息。
@@ -2057,7 +2083,7 @@ fn audit() {
         }
         let mut com = false;
         for (pid, wins) in groups {
-            if intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
+            if single_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
             let Some(exe) = crate::tasks::exe_of(pid) else { continue };
             // 图标编号每次启动都变的程序，历史图标会攒下很多个；每个进程问到这么多次为止
             let budget = std::cell::Cell::new(1024u32);
@@ -2080,9 +2106,11 @@ fn audit() {
                         adopt(h, pid, &exe, p);
                     }
                     w => {
-                        if w == Owe::Ask { OWED.lock().unwrap().push((key, Instant::now())); }
-                        // 同一个程序开了几份时，不知道是哪一份登记的，都请一遍
-                        if p.guid.is_some() { for &x in wins.iter().take(PROBE) { send(x); } } else { send(h); }
+                        if w == Owe::Ask {
+                            OWED.lock().unwrap().push((key, Instant::now()));
+                            // 同一个程序开了几份时，不知道是哪一份登记的，都请一遍
+                            if p.guid.is_some() { for &x in wins.iter().take(PROBE) { send(x); } } else { send(h); }
+                        }
                         again = true;
                     }
                 }
@@ -2113,7 +2141,7 @@ fn take_in(x: Icon, pid: u32, exe: &str, px: Option<(u32, Vec<u8>)>) {
     {
         let mut l = ICONS.lock().unwrap();
         // 查的这会儿它自己来登记了
-        if intel_slot(&l, pid).is_some() { return; }
+        if single_slot(&l, pid).is_some() { return; }
         if l.iter().any(|i| match x.guid { Some(g) => i.guid == Some(g), None => i.hwnd == x.hwnd && i.uid == x.uid }) { return; }
         SEATED.store(true, Ordering::Relaxed);
         sit(&mut l, x, &mut KEPT.lock().unwrap(), Instant::now());
@@ -2151,8 +2179,8 @@ pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
 pub fn hover(i: &Icon, k: Hover, x: i32, y: i32) {
     match k {
         Hover::Move => tell(i, &[WM_MOUSEMOVE], x, y),
-        Hover::Stay if i.callback_version() >= 4 => tell(i, &[WM_USER + 6], x, y),
-        Hover::Leave if i.callback_version() >= 4 => tell(i, &[WM_USER + 7], x, y),
+        Hover::Stay if i.custom_popup() => tell(i, &[WM_USER + 6], x, y),
+        Hover::Leave if i.custom_popup() => tell(i, &[WM_USER + 7], x, y),
         _ => {}
     }
 }
@@ -2261,6 +2289,15 @@ pub mod tests {
     }
     #[test]
     fn intel_reregistration_keeps_one_click_target() {
+        check_reregistration("Intel® Graphics Software", "IntelGraphicsSoftware.exe");
+    }
+    #[test]
+    fn shadow_lock_routes_right_click_to_the_latest_registration() {
+        check_reregistration("影子锁屏", "ShadowLock.exe");
+        assert!(Icon { exe: r"C:\Apps\SHADOWLOCK.EXE".into(), ..Default::default() }.shadow_lock());
+        assert!(!Icon { exe: r"C:\Apps\OtherShadowLock.exe".into(), ..Default::default() }.shadow_lock());
+    }
+    fn check_reregistration(tip: &str, exe: &str) {
         let _one = ONE.lock().unwrap();
         let window = || unsafe {
             CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
@@ -2274,7 +2311,9 @@ pub mod tests {
             if msg == 0 {
                 d.nid.flags = 1 | 2 | 4;
                 d.nid.hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as u32;
-                for (a, b) in d.nid.tip.iter_mut().zip("Intel® Graphics Software".encode_utf16()) { *a = b; }
+                for (a, b) in d.nid.tip.iter_mut().zip(tip.encode_utf16()) { *a = b; }
+            } else if msg == 1 {
+                d.nid.flags = 1;
             }
             record(&d, || true);
         };
@@ -2282,16 +2321,23 @@ pub mod tests {
         send(first, 91, 0, 0x8101);
         let seat = icons()[0].seat;
         assert!(whole(&icons(), pid));
+        assert!(line_up(&[(pid, first.0 as isize)], 0, &icons()).is_empty());
         send(first, 92, 0, 0x8102);
         send(second, 93, 0, 0x8103);
         send(first, 91, 1, 0); // 旧编号迟到的更新和删除
         send(first, 92, 2, 0);
+        if tip == "影子锁屏" { send(second, 93, 1, 0); }
         take_in(Icon { hwnd: first.0 as isize, uid: 91, ..Default::default() },
-            pid, "C:\\IntelGraphicsSoftware.exe", Some((1, vec![255; 4])));
+            pid, &format!("C:\\{exe}"), Some((1, vec![255; 4])));
         let v = icons();
         assert_eq!(v.len(), 1);
         assert!(crate::bar::shown(&v[0]));
         assert_eq!((v[0].seat, v[0].hwnd, v[0].uid, v[0].cbmsg), (seat, second.0 as isize, 93, 0x8103));
+        assert_eq!(single_slot(&v, pid + 1), None);
+        tell(&v[0], &msgs(1, Phase::Up, v[0].callback_version()), 10, 20);
+        let right = queued(second, 0x8103).unwrap();
+        assert_eq!((right.wParam.0, right.lParam.0), (93, WM_RBUTTONUP as isize));
+        assert!(queued(first, 0x8101).is_none() && queued(second, 0x8103).is_none() && queued(second, created()).is_none());
         send(second, 93, 2, 0);
         assert!(icons().is_empty());
         unsafe { let _ = DestroyWindow(first); let _ = DestroyWindow(second); }
@@ -2304,8 +2350,8 @@ pub mod tests {
         let icon = |pid| Icon { hwnd: h.0 as isize, exe: "C:\\Intel\\INTELGRAPHICSSOFTWARE.EXE".into(),
             seat: Seat { pid, ..Default::default() }, ..Default::default() };
         let mut l = vec![icon(pid), icon(pid + 1)];
-        assert_eq!(intel_slot(&l, pid + 1), Some(1));
-        assert_eq!(intel_slot(&[wx(pid, 1), wx(pid, 1)], pid), None);
+        assert_eq!(single_slot(&l, pid + 1), Some(1));
+        assert_eq!(single_slot(&[wx(pid, 1), wx(pid, 1)], pid), None);
         assert!(prune_orphans(&mut l));
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].seat.pid, pid);
@@ -2587,6 +2633,36 @@ pub mod tests {
     fn queued(h: HWND, message: u32) -> Option<MSG> {
         let mut m = MSG::default();
         unsafe { PeekMessageW(&mut m, Some(h), message, message, PM_REMOVE) }.as_bool().then_some(m)
+    }
+    #[test]
+    fn tray_tip_respects_version_and_application_popups() {
+        let _one = ONE.lock().unwrap();
+        let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
+        let send = |msg, flags, tip: &str| {
+            let mut d = tray_message(h, msg, flags);
+            for (a, b) in d.nid.tip.iter_mut().zip(tip.encode_utf16()) { *a = b; }
+            record(&d, || true);
+        };
+        let icon = || snap(|_| true).into_iter().find(|i| i.hwnd == h.0 as isize).unwrap();
+        send(0, 1 | 4, "程序\r\n正在同步");
+        assert_eq!(icon().tooltip(), Some("程序\r\n正在同步"));
+        send(4, 0, "");
+        let i = icon();
+        assert_eq!(i.tooltip(), None);
+        for (what, msg) in [(Hover::Stay, WM_USER + 6), (Hover::Leave, WM_USER + 7)] {
+            hover(&i, what, 22, 33);
+            assert_eq!(queued(h, i.cbmsg).unwrap().lParam.0, (msg | 78 << 16) as isize);
+        }
+        send(1, 4 | 0x80, "已完成");
+        send(1, 2, "");
+        assert_eq!(icon().tooltip(), Some("已完成"));
+        hover(&icon(), Hover::Stay, 22, 33);
+        assert!(queued(h, i.cbmsg).is_none());
+        send(1, 4 | 0x80, "   ");
+        assert_eq!(icon().tooltip(), None);
+        send(2, 0, "");
+        unsafe { let _ = DestroyWindow(h); }
     }
     #[test]
     fn modify_probe_leaves_registration_to_the_app() {
