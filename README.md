@@ -51,9 +51,16 @@
 
 [![DeskGlaze 贡献者头像](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
 
-## Star 与 Fork 趋势
+## Star 趋势
 
-[![DeskGlaze 每日 Star 和 Fork 总数](https://raw.githubusercontent.com/perfree/deskglaze/readme-stats/trends.svg)](https://github.com/perfree/deskglaze/blob/readme-stats/history.csv)
+<p align="center">
+  <a href="https://www.star-history.com/?repos=perfree%2Fdeskglaze&amp;type=date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date" alt="DeskGlaze 在 GitHub 上的 Star 数量变化趋势">
+    </picture>
+  </a>
+</p>
 
 ## 致谢与许可
 

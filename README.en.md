@@ -51,9 +51,16 @@ Thank you to everyone who contributed code, improved the documentation or report
 
 [![DeskGlaze contributors](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
 
-## Stars and forks over time
+## Star history
 
-[![Daily GitHub stars and forks for DeskGlaze](https://raw.githubusercontent.com/perfree/deskglaze/readme-stats/trends.svg)](https://github.com/perfree/deskglaze/blob/readme-stats/history.csv)
+<p align="center">
+  <a href="https://www.star-history.com/?repos=perfree%2Fdeskglaze&amp;type=date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date" alt="GitHub stars for DeskGlaze over time">
+    </picture>
+  </a>
+</p>
 
 ## Credits and license
 
