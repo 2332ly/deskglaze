@@ -1687,7 +1687,8 @@ impl App {
         self.sync_dock();
         self.plug_sync();
         if n.isle_shot_secs != old.isle_shot_secs { self.island_sync(); }
-        if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers || n.isle_dark_scope != old.isle_dark_scope { self.island_update(); }
+        if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers || n.isle_dark_scope != old.isle_dark_scope
+            || n.isle_lyric_progress != old.isle_lyric_progress { self.island_update(); }
         let layer_look = |c: &Config| (
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
@@ -2914,7 +2915,7 @@ impl App {
             Ev::Timer(T_SEEK) => self.seek_tick(),
             Ev::Timer(T_WORDS) => {
                 self.untimer(T_WORDS);
-                if !self.full && self.island.as_ref().is_some_and(|i| i.open && !i.moving() && !i.turning()) {
+                if !self.full && self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none() && !i.moving() && !i.turning()) {
                     self.island_draw();
                 }
             }

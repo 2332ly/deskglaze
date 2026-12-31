@@ -28,6 +28,8 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 - 自动细线使用 `surface.sensor.w` 和 `h` 布局。两侧各预留 10 个逻辑像素，按 `stroke` 指定的粗细居中绘制。`opacity` 是 0–1 的不透明度，空值表示使用默认样式。
 - 收起时音乐槽位提供 `title`、`artist`、`lyric`、可选的封面色 `tone` 和宿主测量时使用的 `musicDisplay`（来自 `opt_music`）。旧版宿主缺少 `musicDisplay` 时可回退到插件设置。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
+- 选择「歌词和歌手（双行）」后，音乐显示下方会出现「歌词滚动与进度高亮」开关。该开关默认关闭，由各灵动岛插件共用。关闭时沿用插件的静态文字，不影响展开音乐页的逐字高亮。
+- `opt_music={lyric}` 时，在收起的音乐槽位中用第一条文字指令 `bold x y w h 12 l fg 歌词` 显示当前 `lyric`，歌手另起一行。开启上述开关后，宿主在该文字框内高亮已唱部分，长句跟随进度向左滚动，歌手行保持不动。有逐字时间时优先使用，普通 LRC 按到下一句的时间匀速推进。末句按歌曲剩余时间估算，时长未知时按 6 秒估算。无歌词时仍由插件绘制歌名。
 - 音乐页的 `data.muted` 需要 `audio` 权限。音量页的 `data.liveVolume` 为真时可用 `audio.volume` 和 `audio.percent` 原生图层显示实时进度和百分比。图层坐标相对整个岛，`volume` 点击区相对内容区。旧宿主继续使用 `data.volume` 绘制。
 - 使用独立配置启用新版插件后，设为 `avoid=0`，打开封面和跳动动画，运行 `deskglaze --shot islemusic isleaudio` 可检查封面点击区、静音图标、音柱和音量拖动。自检模拟音乐和静音通知，拖动时临时断开真实音频端点，不更改系统音量。
 

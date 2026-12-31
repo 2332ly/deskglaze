@@ -310,11 +310,23 @@ impl Now {
         if self.dur > 0.0 { p.clamp(0.0, self.dur) } else { p.max(0.0) }
     }
     pub fn word_progress(&self) -> Option<(&str, usize, usize, f32)> {
+        self.lyric_progress(false)
+    }
+    /// 逐字时间优先。收起的歌词允许把普通 LRC 的整句当成一个连续的高亮区间。
+    pub fn lyric_progress(&self, estimate: bool) -> Option<(&str, usize, usize, f32)> {
         let pos = self.position();
         let (lines, i) = self.lines_at(pos);
         let i = i?;
-        let (start, end, ratio) = timed::progress(self.words.get(i)?, pos)?;
-        Some((&lines[i].1, start, end, ratio))
+        let (at, text) = &lines[i];
+        if let Some((start, end, ratio)) = self.words.get(i).and_then(|w| timed::progress(w, pos)) {
+            return Some((text, start, end, ratio));
+        }
+        if !estimate || text.is_empty() { return None; }
+        // 与换句使用同一时钟。末句没有下一行，播放器也没报时长时给它 6 秒。
+        let end = lines.get(i + 1).map_or(self.dur, |l| l.0);
+        let span = if end > *at { end - at } else { 6. };
+        let ratio = ((self.lyric_time(pos) - at) / span).clamp(0., 1.);
+        Some((text, 0, text.len(), ratio as f32))
     }
     pub fn name(&self) -> String { if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) } }
     /// 全部歌词和正在唱的是第几句
@@ -1157,6 +1169,37 @@ mod tests {
         let n = Now { pos: 12.0, ..n };
         assert_eq!(n.lyric().0, Some("二"));
         assert!((n.lyric().1.unwrap() - 47.85).abs() < 0.01);
+    }
+    #[test]
+    fn compact_lyric_follows_line_clock_and_seeks() {
+        let mut n = Now {
+            lyrics: parse_lrc("[00:02]甲乙\n[00:06]\n[00:08]末行"),
+            dur: 12., ..Default::default()
+        };
+        assert!(n.lyric_progress(true).is_none());
+        // 普通 LRC 会提前 150ms 换句，空行不高亮，暂停时只取已上报的位置。
+        n.pos = 3.85;
+        assert_eq!(n.lyric_progress(true), Some(("甲乙", 0, 6, 0.5)));
+        assert!(n.word_progress().is_none());
+        n.pos = 5.9;
+        assert!(n.lyric_progress(true).is_none());
+        n.pos = 9.85;
+        assert_eq!(n.lyric_progress(true), Some(("末行", 0, 6, 0.5)));
+        n.dur = 0.;
+        n.pos = 30.;
+        assert_eq!(n.lyric_progress(true), Some(("末行", 0, 6, 1.)));
+        n.pos = 2.85;
+        assert_eq!(n.lyric_progress(true), Some(("甲乙", 0, 6, 0.25)));
+    }
+    #[test]
+    fn compact_lyric_prefers_word_timing_and_resets_on_each_line() {
+        let (lyrics, words) = timed::qrc("[1000,1000]甲(1000,100)🙂(1600,400)\n[2000,2000]AB").unwrap();
+        let mut n = Now { lyrics, words, pos: 1.8, dur: 4., ..Default::default() };
+        assert_eq!(n.lyric_progress(true), Some(("甲🙂", 3, 7, 0.5)));
+        assert_eq!(n.lyric_progress(true), n.word_progress());
+        n.pos = 2.;
+        assert_eq!(n.lyric_progress(true), Some(("AB", 0, 2, 0.)));
+        assert_eq!(n.word_progress(), None);
     }
     #[test]
     fn no_title() {

@@ -2510,6 +2510,8 @@ impl App {
             self.pages()
         } else { vec![] };
         let cover_click = self.isle_opt("cover_player") == 1 && provider.is_some_and(|p| p.may("media"));
+        let lyric_mode = self.cfg.isle_lyric_progress && self.isle_option("music") == "{lyric}"
+            && provider.is_some_and(|p| p.may("media"));
         let player_icon = if matches!(act,A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && current.is_some_and(|f| f.layers.iter().any(|v| v.source == plugin::Resource::MediaSource)) {
             self.player_icon()
@@ -2699,10 +2701,18 @@ impl App {
                 resources.paint(g,owner,a,v,q,radius,s,&logos,clip_page,|g,q| beats(g,q,color),pic);
             }
         };
-        let part = |g:&Gfx, a:A, r:R, k:f32, slot:Option<&plugin::Part>| {
+        let mut compact_words = false;
+        let mut part = |g:&Gfx, a:A, r:R, k:f32, slot:Option<&plugin::Part>, dot:bool| {
             let Some(slot)=slot else {return false};
             g.ink.set(if soft && !lit {2}else{1});
-            crate::canvas::draw(g,r,k,s,&slot.draw,pic);
+            let lyric = if !dot && lyric_mode && matches!(a, A::Music(_)) {
+                chrome::compact_lyric(g, r, s, slot, vol, pic)
+            } else { None };
+            if let Some(animate) = lyric {
+                compact_words |= animate;
+            } else {
+                crate::canvas::draw(g,r,k,s,&slot.draw,pic);
+            }
             for layer in &slot.layers {
                 if let Some(q)=chrome::region(r,layer.rect,k) {visual(g,a,layer,q,layer.radius*k);}
             }
@@ -2788,7 +2798,7 @@ impl App {
                     catch(q);
                     g.fill(q, hh / 2.0, base);
                     if !soft { g.stroke(q.inset(0.5), hh / 2.0 - 0.5, rgba(0xFFFFFF, 0.12), 1.0); }
-                    if !part(g,*a,q,hh/24.,shell.and_then(|f|f.dots.get(k))) {
+                    if !part(g,*a,q,hh/24.,shell.and_then(|f|f.dots.get(k)),true) {
                         g.glyph(0xEA86,q,hh*0.48,dim);
                     }
                     hits.push((R::new(q.x, 0.0, q.w, q.y + q.h), Do::Page(*a)));
@@ -3012,7 +3022,7 @@ impl App {
                             hits.push((q, Do::Player));
                         }
                     }
-                    if part(g,act,r,1.,slot) {continue;}
+                    if part(g,act,r,1.,slot,false) {continue;}
                     if side.is_empty() && !protected && frame.is_some_and(|f| !f.layers.is_empty()) {continue;}
                     if let Some(f)=frame.filter(|f|!f.compact.is_empty() && side.is_empty()){
                         crate::canvas::draw(g,r,1.,s,&f.compact,|_,_|None);
@@ -3053,8 +3063,9 @@ impl App {
             if changed { self.anim(); }
         }
         if grew { self.island_grew(); }
-        // 仅重画当前演唱行的进度，复用页面底图，不触发 JS、Dock 或顶栏刷新。
-        if words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false) {
+        // 仅在歌词可见时刷新岛内的演唱进度，不触发 JS、Dock 或顶栏刷新。
+        if (compact_words && !calm)
+            || (words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false)) {
             self.timer(T_WORDS, 33);
         }
         if presented {

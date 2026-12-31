@@ -4,6 +4,7 @@ use crate::gfx::*;
 
 /// 一块画布最多的指令数、一条折线最多的点数
 pub const MAX: usize = 500;
+pub const TEXT_LIMIT: usize = 100;
 const POINTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -39,7 +40,7 @@ fn op(s: &str) -> Option<Op> {
             let a = nums!(5);
             let side = match word()? { "l" => Side::L, "c" => Side::C, "r" => Side::R, _ => return None };
             let c = ink(word()?)?;
-            let t: String = r.trim().chars().filter(|c| !c.is_control()).take(100).collect();
+            let t: String = r.trim().chars().filter(|c| !c.is_control()).take(TEXT_LIMIT).collect();
             if t.is_empty() { return None; }
             Op::Text(a, side, c, t, style == "bold")
         }

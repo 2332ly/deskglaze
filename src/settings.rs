@@ -3212,6 +3212,12 @@ impl App {
                 }
                 group_bot = r.y;
             }
+            // 跟在提供者的双行歌词选项下，切换灵动岛插件时沿用同一个开关。
+            if v == "{lyric}" && matches!(f.ctl, Ctl::Choice(_)) && x.is_provider() && x.may("media") {
+                r.sub = true;
+                r.switch(t!("set.isle.lyric.progress"), t!("set.isle.lyric.progress.sub"),
+                    self.cfg.isle_lyric_progress, Act::Toggle("isle_lyric_progress"));
+            }
         }
         flush_group(r, &mut group_parent, group_top, group_bot);
         r.sub = false;

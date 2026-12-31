@@ -153,7 +153,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_timers = true, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;
@@ -940,6 +940,7 @@ mod tests {
     #[test]
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");
+        assert!(!old.isle_lyric_progress);
         assert!(!old.desk_dbl && old.isle_timers && !old.isle_fullscreen && old.isle_motion && old.bar_dbl == 3);
         assert_eq!(old.isle_dark_scope, 0);
         for scope in 0..3 {
@@ -947,8 +948,9 @@ mod tests {
             assert_eq!(Config::parse(&config.text()).isle_dark_scope, scope);
         }
         assert_eq!(Config::parse("isle_dark_scope=3").isle_dark_scope, 0);
-        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nisle_motion=0\nbar_dbl=4");
+        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nisle_motion=0\nisle_lyric_progress=1\nbar_dbl=4");
         let saved = Config::parse(&c.text());
+        assert!(saved.isle_lyric_progress);
         assert!(saved.desk_dbl && !saved.isle_timers && saved.isle_fullscreen && !saved.isle_motion && saved.bar_dbl == 4);
         assert_eq!(Config::parse("bar_dbl=5").bar_dbl, 0);
     }
