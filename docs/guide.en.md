@@ -13,7 +13,8 @@ Right-click an empty part of the Dock or top bar to open **DeskGlaze settings**.
 | Task | How |
 | --- | --- |
 | Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
-| Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
+| Find a setting | Press `Ctrl+F` in Settings |
+| Change the language | In Quick start or **System → General**, choose System, Simplified Chinese, Traditional Chinese, English, Japanese, Korean, French, German or Spanish. Unsupported system languages default to English |
 | Launch at login | Enable **Start when I sign in** under **System → General** |
 | Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations & performance → Genie effect**. Approve the Windows prompt to install the helper. |
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |

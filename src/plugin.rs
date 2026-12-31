@@ -521,8 +521,14 @@ impl Plugin {
                 p.terms.push((code.into(), entry.into()));
             }
         }
-        // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
-        let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
+        // 文案逐项回退；命令、权限等非展示字段仍只使用当前语言或原始声明。
+        let variants: std::collections::HashSet<_> = lines().filter_map(|(k, _)| k.split_once('.')).collect();
+        let localized = |key: &str| {
+            let has = |lang: &str| variants.contains(&(key, lang));
+            if matches!(key, "name" | "desc" | "text" | "sub" | "menu" | "ui") {
+                crate::lang::plugin_languages(code).find(|lang| has(lang))
+            } else { has(code).then_some(code) }
+        };
         const PROVIDER_FIELD_LIMIT: usize = 64;
         let field_limit = if p.is_provider() { PROVIDER_FIELD_LIMIT } else { 32 };
         // 旧版不识别 bar_font_set，继续显示原有设置，不会多出无效的字号控件。
@@ -530,9 +536,11 @@ impl Plugin {
             if p.fields.len() == field_limit { break; }
             if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
         }
-        // set.en 按键名替换同一项，没写的保持原样
-        for (_, v) in lines().filter(|l| matches!(l.0.split_once('.'), Some(("set" | "bar_font_set", lang)) if lang == code)) {
-            if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } }
+        // 按设置键分别覆盖，当前语言优先于英文。
+        for lang in crate::lang::fallback_en(code).then_some("en").into_iter().chain([code]) {
+            for (_, v) in lines().filter(|l| matches!(l.0.split_once('.'), Some(("set" | "bar_font_set", tag)) if tag == lang)) {
+                if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } }
+            }
         }
         // def=键:默认值，允许 choice 按强弱自然排序而不必把默认项放第一个；旧版主程序会自动忽略
         for (_, v) in lines().filter(|l| l.0 == "def") {
@@ -595,8 +603,7 @@ impl Plugin {
                     .take(max_lines)
                     .collect()
             };
-            let own = collect(code);
-            if code != "zh" && own.is_empty() { collect("zh") } else { own }
+            crate::lang::plugin_languages(code).map(collect).find(|v| !v.is_empty()).unwrap_or_default()
         };
         p.about = prose("about", 8, 400);
         p.notes = prose("note", 6, 320);
@@ -608,7 +615,12 @@ impl Plugin {
         }).collect();
         let mut auto_font = false;
         for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "bar_font_set" | "def" | "when" | "about" | "note" | "news")) {
-            let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
+            let k = match k.split_once('.') {
+                Some((k, c)) if localized(k) == Some(c) => k,
+                Some(_) => continue,
+                None if localized(k).is_some() => continue,
+                None => k,
+            };
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
@@ -758,8 +770,8 @@ impl Plugin {
     fn load_msg(&self, sets: &[(String, String, String)]) -> String {
         use crate::live::{object, quote};
         let v = self.vals(sets);
-        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"perms\":[{}],\"level\":{},\"quiet\":{},\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
-            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","), self.api, self.ext.muted || self.ext.quiet)
+        format!("\"dir\":{},\"file\":{},\"data\":{},\"sets\":{},\"lang\":{},\"cancel\":{},\"perms\":[{}],\"level\":{},\"quiet\":{},\"api\":{API}", quote(&self.dir.to_string_lossy()), quote(&self.js), quote(&data_dir(&self.id).to_string_lossy()),
+            object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))), quote(crate::lang::code()), quote(t!("island.cancel")), self.perms.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","), self.api, self.ext.muted || self.ext.quiet)
     }
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
@@ -2083,6 +2095,10 @@ mod tests {
         let src = "stack=1\nbar_font_auto={@follow}\nbar_font={@size}\nbar_font_set=follow | 跟随 | switch 1\nbar_font_set.en=follow | Follow | switch 1\nbar_font_set=size | Size | slider 8 22 1 13 px\nwhen=size:follow=0";
         let en = Plugin::parse_in("en", "net", PathBuf::new(), src.into(), &[]);
         assert_eq!(en.fields[0].name, "Follow");
+        let ja = Plugin::parse_in("ja", "net", PathBuf::new(), src.into(), &[]);
+        assert_eq!(ja.fields[0].name, "Follow");
+        let ja = Plugin::parse_in("ja", "net", PathBuf::new(), format!("{src}\nbar_font_set.ja=follow | 追従 | switch 1"), &[]);
+        assert_eq!(ja.fields[0].name, "追従");
         assert!(!en.field_shown(&en.fields[1], |_| None));
         let parse = |sets: &[_]| Plugin::parse("net", PathBuf::new(), src.into(), sets);
         assert!(parse(&[]).bar_font.is_none());
@@ -2202,7 +2218,9 @@ mod tests {
         assert_eq!((z.name.as_str(), z.base.len(), z.fields[0].name.as_str()), ("网速", 2, "显示"));
         assert_eq!((e.name.as_str(), e.desc.as_str(), e.base.len(), e.base[0].text.as_str()), ("Speed", "说明", 1, "One"));
         assert_eq!((e.fields.len(), e.fields[0].name.as_str(), e.fields[1].name.as_str()), (2, "Show", "间隔"));
-        assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "网速"));
+        assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "Speed"));
+        assert_eq!((f.fields[0].name.as_str(), f.fields[1].name.as_str(), f.base.len()), ("Show", "间隔", 1));
+        assert_eq!(p("zh-TW").name, "网速");
     }
     #[test]
     fn slot_manifest() {

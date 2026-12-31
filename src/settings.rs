@@ -2270,8 +2270,7 @@ impl App {
             _ => {}
         }
         r.head(t!("set.lang"));
-        let names: Vec<&str> = std::iter::once(t!("set.mode.auto")).chain(crate::lang::LANGS.iter().map(|l| l.1)).collect();
-        r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
+        r.dropdown(t!("set.lang.pick"), "lang", &crate::lang::OPTIONS);
         r.switch(t!("set.mac.names"), t!("set.mac.names.sub"), self.cfg.plugins.iter().any(|id| id == plugin::MAC_NAMES), Act::Plug(plugin::MAC_NAMES.into()));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
@@ -3539,7 +3538,7 @@ impl App {
                 let tag = badge_tag(e, w);
                 if !compact {
                     let ink = g.ink.replace(1);
-                    let meta = format!("{} · {}", by(e), t!("set.store.times", store::times(e.installs, crate::lang::zh())));
+                    let meta = format!("{} · {}", by(e), t!("set.store.times", store::times(e.installs)));
                     r.maker(R::new(x, y + 30.0, w, 17.0), &meta, e.page());
                     g.ink.set(ink);
                 }
@@ -3606,7 +3605,7 @@ impl App {
                     g.text(t, q, 10.5, true, Al::C, rgba(0x3A2500, 1.0));
                 }
                 {
-                    let t = t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"));
+                    let t = t!("set.store.times", store::times(e.installs));
                     let w = g.width(&t, 10.5, false) + 16.0;
                     let q = R::new(c.x + 8.0, c.y + ph - 28.0, w, 20.0);
                     g.fill(q, 10.0, rgba(0, 0.55));
@@ -3770,7 +3769,7 @@ impl App {
         let tx = iq.x + iq.w + 12.0;
         let tw = (bt.x - tx - 14.0).max(80.0);
         g.text(&e.name, R::new(tx, c.y + ph + 15.0, tw, 22.0), GROUP_TITLE, true, Al::L, g.fg());
-        let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
         g.text(&sub, R::new(tx, c.y + ph + 40.0, tw, 18.0), 12.0, false, Al::L, g.fg2());
         r.y = c.y + c.h + 12.0;
 
@@ -3900,7 +3899,7 @@ impl App {
             r.info(t!("set.plugins.ver"), &ver, None);
         }
         r.info(t!("set.store.kind"), &kind_label, None);
-        r.info(t!("set.store.times.label"), &store::times(e.installs, crate::lang::code() == "zh"), None);
+        r.info(t!("set.store.times.label"), &store::times(e.installs), None);
         let bytes = e.pick.as_ref().map_or_else(|| e.files.iter().map(|f| f.size).sum::<usize>(), |pk| pk.pack.size);
         let size_text = if bytes >= 1 << 20 { format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0)) } else if bytes >= 1024 { format!("{:.1} KB", bytes as f64 / 1024.0) } else { format!("{bytes} B") };
         r.info(t!("set.store.size"), &size_text, None);

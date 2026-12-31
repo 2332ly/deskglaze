@@ -26,6 +26,8 @@
 2. The Windows taskbar stays visible on first launch. Quick start preselects **Start when I sign in**, **Allow control of administrator windows**, and **Show notifications in the Dock style**. You can clear any of them before confirming.
 3. Right-click an empty area of the Dock or top bar to open **DeskGlaze settings**. Press `Ctrl+F` to find an option. To exit, choose **Quit and restore the taskbar** from the same menu.
 
+**Display language.** Choose 简体中文, 繁體中文, English, 日本語, 한국어, Français, Deutsch or Español in Quick start or **Settings → System → General → Display language**. Changes take effect immediately. By default, DeskGlaze follows the Windows display language and uses English if there’s no match.
+
 If the taskbar stays hidden, double-click `恢复系统任务栏.cmd` in the program folder or run `.\deskglaze.exe --restore` there in PowerShell.
 
 ## Privacy and network access

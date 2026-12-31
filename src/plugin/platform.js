@@ -111,7 +111,7 @@ desk.db={table(name){
 let messages={};
 desk.i18n={
   register:locales=>{messages=locales;},
-  t:(id,params={})=>String(messages[desk.lang]?.[id]??messages.en?.[id]??id).replace(/\{(\w+)\}/g,(m,k)=>Object.hasOwn(params,k)?String(params[k]):m)
+  t:(id,params={})=>String(messages[desk.lang]?.[id]??(desk.lang==="zh-TW"?messages.zh?.[id]:undefined)??messages.en?.[id]??id).replace(/\{(\w+)\}/g,(m,k)=>Object.hasOwn(params,k)?String(params[k]):m)
 };
 
 // One timer for all registered deadlines. Restore callbacks by stable id on load.

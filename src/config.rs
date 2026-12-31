@@ -173,7 +173,7 @@ opts! {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
-        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
+        lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
     }
@@ -430,7 +430,7 @@ impl Config {
         if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args && q.cwd == p.cwd) { v.push(p); } } self.pins = v; }
         for i in &mut self.icons { let k = steady(&i.0).into_owned(); if k != i.0 { i.0 = if i.0 == i.0.to_lowercase() { k.to_lowercase() } else { k }; } }
     }
-    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
+    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| (*n as usize) < crate::lang::OPTIONS.len()).unwrap_or(0) }
     /// 只取语言设置，给用完就退出的子进程用
     pub fn pick_lang() -> u8 { std::fs::read_to_string(dir().join("config.ini")).map_or(0, |s| Self::lang_in(&s)) }
     /// 时间格式若是别的语言的预设，换成当前语言对应的那个
@@ -877,6 +877,19 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_setting_round_trips() {
+        for i in 0..crate::lang::OPTIONS.len() as u8 {
+            let c = Config::parse(&format!("lang={i}\n"));
+            assert_eq!(c.lang, i);
+            assert_eq!(Config::lang_in(&c.text()), i);
+            assert_eq!(Config::parse(&c.text()).lang, i);
+        }
+        for s in ["lang=255", "lang=-1", "lang=bad", ""] {
+            assert_eq!(Config::lang_in(s), 0);
+            assert_eq!(Config::parse(s).lang, 0);
+        }
+    }
     #[test]
     fn retired_lens_does_not_change_material_or_neighboring_controls() {
         let c = Config::parse("lens=1\nstyle=1\nlens_power=0.8\ncontrol2=genie,lens,media\ncontrol_order=lens,media,genie\n");

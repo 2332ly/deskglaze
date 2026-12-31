@@ -297,8 +297,7 @@ impl App {
                 self.guide_desktop(r, None, o);
                 r.head(t!("guide.hello"));
                 r.guide_text(t!("guide.intro"));
-                let names: Vec<_> = std::iter::once(t!("set.mode.auto")).chain(crate::lang::LANGS.iter().map(|l| l.1)).collect();
-                r.seg(t!("set.lang"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
+                r.dropdown(t!("set.lang"), "lang", &crate::lang::OPTIONS);
                 r.end();
                 r.guide_text(t!("guide.skip.tip"));
             }
