@@ -2772,7 +2772,10 @@ impl App {
             Ev::Timer(T_DRAG) => self.win_drag_late(),
             Ev::Timer(T_START) => self.start_check(),
             Ev::Timer(T_LAYER) => self.layer_tick(),
-            Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
+            Ev::Timer(T_DESK) => {
+                self.untimer(T_DESK);
+                if crate::desk::settle() { self.timer(T_DESK, 500); }
+            }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }

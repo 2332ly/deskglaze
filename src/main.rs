@@ -118,6 +118,7 @@ pub const WM_NOTE: u32 = WM_APP + 2;
 pub const WM_OPEN: u32 = WM_APP + 3;
 /// 回收站里的东西变了，见 tasks::watch_bin
 pub const WM_BIN: u32 = WM_APP + 4;
+pub const WM_UPDATE_RESTART: u32 = WM_APP + 5;
 pub const NOTE_TRAY: usize = 1;
 pub const NOTE_TASKS: usize = 2;
 pub const NOTE_EXPLORER: usize = 3;
@@ -400,8 +401,10 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { sys::mic_restore(); shutdown_clean(false); } }
-        WM_CLOSE => {
+        WM_CLOSE | WM_UPDATE_RESTART => {
             sys::mic_restore();
+            // 释放占位会让 Explorer 再排一次图标。先记住主人最后摆好的位置。
+            desk::before_exit(m == WM_UPDATE_RESTART);
             shutdown_clean(true);
             // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
             if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }

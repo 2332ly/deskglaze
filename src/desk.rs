@@ -2,7 +2,9 @@
 //! 多块屏时还可能把副屏的图标挪走。所以占位之前记下位置，占位之后纠正同屏重排和跨屏移动，退出时放回原处。
 //! 主人自己挪过的不动；桌面设成「自动排列图标」时完全不管。
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -169,13 +171,25 @@ impl Change {
 
 /// 占位前、占位后的位置，以及记录时的屏幕布局：布局变了，旧位置就没有意义
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Memo { screens: String, before: Icons, after: Icons, /** Explorer 已经排完，after 有效 */ done: bool }
+struct Memo {
+    screens: String,
+    before: Icons,
+    /// 整理前是目标，整理后是实际位置。
+    after: Icons,
+    done: bool,
+    retries: u8,
+}
 /// 问 Explorer 时会顺带处理别的消息，可能又绕回这里，所以每次都取出来用、用完放回，不占着锁
 static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
 
 fn file() -> std::path::PathBuf { crate::config::dir().join("desktop.state") }
+fn update_file() -> std::path::PathBuf { crate::config::dir().join("desktop.update") }
+fn saved() -> Option<Memo> { Memo::parse(&std::fs::read_to_string(file()).ok()?) }
 
 impl Memo {
+    fn new(screens: String, now: Icons) -> Self {
+        Self { screens, before: now.clone(), after: now, ..Default::default() }
+    }
     /// 每行：占位前 x|y|占位后 x|y|图标；第一行是屏幕布局
     fn text(&self) -> String {
         let mut s = format!("{}\n", self.screens);
@@ -202,7 +216,27 @@ impl Memo {
     }
     /// 退出时要放回去的：只有 Explorer 挪动的那些
     fn undo(&self, now: &Icons) -> Icons {
-        now.iter().filter(|(k, p)| self.after.get(*k) == Some(*p)).filter_map(|(k, p)| self.before.get(k).filter(|b| *b != p).map(|b| (k.clone(), *b))).collect()
+        now.iter().filter(|(k, p)| !self.done || self.after.get(*k) == Some(*p)).filter_map(|(k, p)| self.before.get(k).filter(|b| *b != p).map(|b| (k.clone(), *b))).collect()
+    }
+    /// 释放占位前已经认下手动移动，之后的变化才是 Explorer 重排。
+    fn for_exit(live: Option<Self>, screens: String, now: Icons) -> Self {
+        let Some(mut m) = live.filter(|m| m.screens == screens) else { return Self::new(screens, now) };
+        if m.done {
+            m.fold(&now);
+            m.after = now;
+            m.done = false;
+        }
+        m
+    }
+    fn arrange(&self, now: Icons, all: &[(RECT, RECT)], cell: Pos, snap: bool,
+        apply: impl FnOnce(&Icons) -> windows::core::Result<Icons>) -> windows::core::Result<Icons> {
+        let moves = lost(&self.after, &now, all, cell, snap);
+        if moves.is_empty() { return Ok(now); }
+        let placed = apply(&moves)?;
+        if !lost(&self.after, &placed, all, cell, snap).is_empty() {
+            return Err(windows::core::Error::new(E_FAIL, "Explorer 尚未应用桌面图标位置"));
+        }
+        Ok(placed)
     }
 }
 
@@ -323,7 +357,11 @@ impl Desk {
             Ok(Desk { view: shell_view()?.cast()?, org: (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) })
         }
     }
-    fn auto(&self) -> bool { unsafe { self.view.GetCurrentFolderFlags() }.map_or(true, |f| f & FWF_AUTOARRANGE.0 as u32 != 0) }
+    fn manual() -> windows::core::Result<Option<Self>> {
+        let d = Self::open()?;
+        let flags = unsafe { d.view.GetCurrentFolderFlags()? };
+        Ok((flags & FWF_AUTOARRANGE.0 as u32 == 0).then_some(d))
+    }
     fn cell(&self) -> Pos { let mut p = POINT::default(); unsafe { let _ = self.view.GetSpacing(&mut p); } (p.x.clamp(32, 400), p.y.clamp(32, 400)) }
     fn each(&self, mut f: impl FnMut(String, Pidl, Pos)) -> windows::core::Result<()> {
         unsafe {
@@ -338,7 +376,13 @@ impl Desk {
         }
         Ok(())
     }
-    fn icons(&self) -> windows::core::Result<Icons> { let mut m = Icons::new(); self.each(|k, _, p| { m.insert(k, p); })?; Ok(m) }
+    fn icons(&self) -> windows::core::Result<Icons> {
+        let mut m = Icons::new();
+        self.each(|k, _, p| { m.insert(k, p); })?;
+        // 登录时已有桌面视图也可能还没枚举出图标，空结果不能冲掉已有记录。
+        if m.is_empty() { return Err(windows::core::Error::new(E_FAIL, "Explorer 尚未返回桌面图标")); }
+        Ok(m)
+    }
     fn put(&self, to: &Icons) -> windows::core::Result<()> {
         if to.is_empty() { return Ok(()); }
         let (mut ids, mut at) = (vec![], vec![]);
@@ -349,18 +393,66 @@ impl Desk {
     }
 }
 
-fn save(m: &Memo) { let _ = std::fs::write(file(), m.text()); }
-fn note(what: &str, r: windows::core::Result<()>) { if let Err(e) = r { crate::config::log(&format!("{what}: {e}")); } }
+fn save(path: &Path, m: &Memo) {
+    if let Err(e) = crate::dist::write(path, m.text().as_bytes()) {
+        crate::config::log(&format!("保存桌面图标失败: {e}"));
+    }
+}
+
+fn note(what: &str, r: windows::core::Result<()>) {
+    if let Err(e) = r {
+        // windows-rs 在 COM 返回空接口时给出 Error::empty()，直接打印会显示「操作成功完成」。
+        if e.code().0 == 0 { crate::config::log(&format!("{what}失败: Explorer 未返回桌面接口")); }
+        else { crate::config::log(&format!("{what}失败: {e}")); }
+    }
+}
+
+fn retry<T>(delays: &[u64], mut read: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    let mut result = read();
+    for &ms in delays {
+        if result.is_ok() { break; }
+        std::thread::sleep(Duration::from_millis(ms));
+        result = read();
+    }
+    result
+}
+
+// 更新看护等待主进程和守护进程收尾后才启动新版。只交接一次，更新中断不能影响日后手动启动。
+fn take_update(path: &Path, screens: &str) -> Option<Memo> {
+    let age = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    let saved = std::fs::read_to_string(path).ok()?;
+    std::fs::remove_file(path).ok()?;
+    if age > Duration::from_secs(90) { return None; }
+    let mut m = Memo::parse(&saved)?;
+    if m.screens != screens || m.after.is_empty() { return None; }
+    m.done = false;
+    Some(m)
+}
 
 /// 占位之前：记下图标现在的位置。上次没来得及还原的（崩溃、关机）先还原
 pub fn remember() {
     if cfg!(feature = "shot") { return; }
+    let screens = layout();
+    if let Some(m) = take_update(&update_file(), &screens) {
+        // 新版占位后的目标是旧版退出前的布局。退出新版仍应恢复最初的未占位布局。
+        *MEMO.lock().unwrap() = Some(m);
+        return;
+    }
     note("记录桌面图标", (|| {
-        if file().exists() { restore(); }
-        let d = Desk::open()?;
-        if d.auto() { return Ok(()); }
-        let v = d.icons()?;
-        *MEMO.lock().unwrap() = Some(Memo { screens: layout(), before: v.clone(), after: v, done: false });
+        let old = saved().filter(|m| m.screens == screens);
+        // 任务栏能响应时桌面视图未必已经就绪。重新取视图，成功前不删除旧快照。
+        let snapshot = retry(&[100, 200, 400, 800], || {
+            let Some(d) = Desk::manual()? else { return Ok(None) };
+            let mut now = d.icons()?;
+            if let Some(m) = &old {
+                let back = m.undo(&now);
+                d.put(&back)?;
+                now.extend(back);
+            }
+            Ok(Some(Memo::new(screens.clone(), now)))
+        })?;
+        if snapshot.is_none() { return Ok(forget()); }
+        *MEMO.lock().unwrap() = snapshot;
         Ok(())
     })());
 }
@@ -369,48 +461,81 @@ pub fn before_change() {
     if cfg!(feature = "shot") { return; }
     let Some(mut m) = MEMO.lock().unwrap().take() else { return };
     // 上次改变后 Explorer 还没排完，分不清是谁挪的
-    if m.done { if let Ok(v) = Desk::open().and_then(|d| d.icons()) { m.fold(&v); m.done = false; } }
+    if m.done {
+        if let Ok(v) = Desk::open().and_then(|d| d.icons()) {
+            m.fold(&v);
+            m.after.clone_from(&m.before);
+            m.done = false;
+        }
+    }
     *MEMO.lock().unwrap() = Some(m);
 }
-/// 占位生效、Explorer 排完之后：找回跑丢的图标，记下现在的位置
-pub fn settle() {
-    if cfg!(feature = "shot") { return; }
-    let Some(mut m) = MEMO.lock().unwrap().take() else { return };
-    if m.screens != layout() { return forget(); }
-    note("整理桌面图标", (|| {
+/// 占位生效后找回图标。Explorer 尚未排完时由定时器稍后重试，避免阻塞界面。
+pub fn settle() -> bool {
+    if cfg!(feature = "shot") { return false; }
+    let Some(mut m) = MEMO.lock().unwrap().take() else { return false };
+    if m.screens != layout() { forget(); return false; }
+    let result = (|| {
         let d = Desk::open()?;
         let flags = unsafe { d.view.GetCurrentFolderFlags()? };
-        if flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Ok(()); }
+        if flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Ok(None); }
         let snap = flags & FWF_SNAPTOGRID.0 as u32 != 0;
-        d.put(&lost(&m.before, &d.icons()?, &screens(), d.cell(), snap))?;
-        m.after = d.icons()?;
-        m.done = true;
-        save(&m);
-        Ok(())
-    })());
+        m.arrange(d.icons()?, &screens(), d.cell(), snap, |moves| {
+            d.put(moves)?;
+            d.icons()
+        }).map(Some)
+    })();
+    let again = result.is_err() && m.retries < 2;
+    match result {
+        Ok(None) => { forget(); return false; }
+        Ok(Some(now)) => {
+            m.after = now;
+            save(&file(), &m);
+        }
+        Err(_) if again => m.retries += 1,
+        Err(e) => note("整理桌面图标", Err(e)),
+    }
+    // 放弃重试后也要保护后续的手动拖动，不能一直当作刚启动。
+    if !again { m.done = true; m.retries = 0; }
     *MEMO.lock().unwrap() = Some(m);
+    again
 }
 /// 显示器增减或分辨率变了：图标本来就会重排，旧位置作废
 pub fn check() { let old = MEMO.lock().unwrap().as_ref().is_some_and(|m| m.screens != layout()); if old { forget(); } }
 fn forget() { *MEMO.lock().unwrap() = None; let _ = std::fs::remove_file(file()); }
 
+/// 在工作区仍保持原样时取最后一次快照。即使登录时没拿到视图，也能在更新前补记。
+pub fn before_exit(updating: bool) {
+    if cfg!(feature = "shot") { return; }
+    let mut live = MEMO.lock().unwrap().take();
+    let screens = layout();
+    let result = retry(&[100, 200], || Desk::manual()?.map(|d| d.icons()).transpose());
+    match result {
+        Ok(None) => return forget(),
+        Ok(Some(now)) => {
+            // 登录时重试耗尽的情况下，仍可用上次的记录辨认哪些图标一直没动。
+            let m = Memo::for_exit(live.or_else(saved), screens, now);
+            if updating { save(&update_file(), &m); }
+            live = Some(m);
+        }
+        Err(e) => note("退出前记录桌面图标", Err(e)),
+    }
+    *MEMO.lock().unwrap() = live;
+}
+
 /// 占位释放、任务栏恢复之后：把被 Explorer 挪动的图标放回原处
 pub fn restore() {
     if cfg!(feature = "shot") { return; }
     let live = MEMO.lock().unwrap().take();
-    let Some(mut m) = live.or_else(|| Memo::parse(&std::fs::read_to_string(file()).ok()?)) else { return };
+    let Some(m) = live.or_else(saved) else { return };
     if m.screens != layout() {
         let _ = std::fs::remove_file(file());
         return;
     }
-    let r = (|| {
-        let d = Desk::open()?;
-        if d.auto() { return Ok(()); }
-        let now = d.icons()?;
-        // 刚占位就退出：还没来得及记占位后的位置，全部放回
-        if !m.done { m.after = now.clone(); }
-        d.put(&m.undo(&now))
-    })();
+    let r = retry(&[100, 200], || {
+        let Some(d) = Desk::manual()? else { return Ok(()) };
+        d.put(&m.undo(&d.icons()?))
+    });
     if r.is_ok() {
         let _ = std::fs::remove_file(file());
     } else {
@@ -499,6 +624,78 @@ mod tests {
     fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
     #[test]
+    fn desktop_retry_stops_on_success_and_limits_failures() {
+        let mut calls = 0;
+        let result = retry(&[0; 4], || {
+            calls += 1;
+            if calls < 3 { Err(windows::core::Error::empty()) } else { Ok(42) }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 3);
+        calls = 0;
+        let result = retry(&[0; 2], || {
+            calls += 1;
+            Err::<(), _>(windows::core::Error::empty())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn update_keeps_manual_positions_across_both_explorer_reflows() {
+        let before = icons(&[("left", (0, 0)), ("right", (1800, 0)), ("deleted", (200, 0))]);
+        let after = icons(&[("left", (0, 60)), ("right", (1800, 60)), ("deleted", (200, 60))]);
+        let live = Memo { screens: "screen".into(), before, after, done: true, ..Default::default() };
+        // 主人移动 right、删掉 deleted，新增 new。退出和重启时 Explorer 各重排一次。
+        let active = icons(&[("left", (0, 60)), ("right", (1600, 360)), ("new", (1400, 460))]);
+        let exit = Memo::for_exit(Some(live), "screen".into(), active.clone());
+        let mut desktop = icons(&[("left", (100, 300)), ("right", (0, 100)), ("new", (0, 200))]);
+        desktop.extend(exit.undo(&desktop));
+        assert_eq!(desktop, icons(&[("left", (0, 0)), ("right", (1600, 360)), ("new", (1400, 460))]));
+
+        let path = std::env::temp_dir().join(format!("deskglaze-update-{}.state", std::process::id()));
+        save(&path, &exit);
+        let mut resumed = take_update(&path, "screen").unwrap();
+        assert!(take_update(&path, "screen").is_none());
+        let all = [(r(0, 0, 1920, 1080), r(0, 30, 1920, 1000))];
+        let mut current = icons(&[("left", (100, 360)), ("right", (0, 160)), ("new", (0, 260)), ("added", (500, 560))]);
+        // Explorer 已接收请求但位置没变时，保留原目标留待下一次整理。
+        assert!(resumed.arrange(current.clone(), &all, (100, 100), true, |_| Ok(current.clone())).is_err());
+        current = resumed.arrange(current.clone(), &all, (100, 100), true, |moves| {
+            current.extend(moves.clone());
+            Ok(current)
+        }).unwrap();
+        assert_eq!(current.remove("added"), Some((500, 560)));
+        assert_eq!(current, active);
+        resumed.after = current.clone();
+        resumed.done = true;
+        let quit = Memo::for_exit(Some(resumed), "screen".into(), current.clone());
+        current.extend(quit.undo(&current));
+        assert_eq!(current, desktop);
+    }
+
+    #[test]
+    fn update_can_snapshot_at_exit_when_login_failed_and_discards_stale_layouts() {
+        let now = icons(&[("right", (1500, 20)), ("bottom", (1000, 800))]);
+        let exit = Memo::for_exit(None, "same".into(), now.clone());
+        assert_eq!(exit.before, now);
+        assert_eq!(exit.after, now);
+        let saved = Memo::parse("same\n1500|0|1500|20|right\n100|0|100|20|bottom\n");
+        let recovered = Memo::for_exit(saved, "same".into(), now.clone());
+        assert_eq!(recovered.before, icons(&[("right", (1500, 0)), ("bottom", (1000, 800))]));
+        assert_eq!(recovered.after, now);
+        let path = std::env::temp_dir().join(format!("deskglaze-stale-{}.state", std::process::id()));
+        save(&path, &exit);
+        assert!(take_update(&path, "different").is_none());
+        assert!(!path.exists());
+        save(&path, &exit);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120)).unwrap();
+        assert!(take_update(&path, "same").is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn auto_hide_does_not_restart_desktop_snapshot() {
         let shown = [[0, 45, 108, 0], [0; 4]];
         let hidden = [[0, 0, 108, 0], [0; 4]];
@@ -524,7 +721,7 @@ mod tests {
 
     #[test]
     fn puts_back_only_what_explorer_moved() {
-        let mut m = Memo { screens: "x".into(), before: icons(&[("a", (0, 0)), ("b", (0, 100)), ("c", (0, 200))]), after: icons(&[("a", (0, 30)), ("b", (0, 130)), ("c", (0, 200))]), done: true };
+        let mut m = Memo { screens: "x".into(), before: icons(&[("a", (0, 0)), ("b", (0, 100)), ("c", (0, 200))]), after: icons(&[("a", (0, 30)), ("b", (0, 130)), ("c", (0, 200))]), done: true, ..Default::default() };
         // b 被主人挪走了，d 是新放的，c 本来就没动
         let now = icons(&[("a", (0, 30)), ("b", (500, 500)), ("c", (0, 200)), ("d", (90, 90))]);
         assert_eq!(m.undo(&now), icons(&[("a", (0, 0))]));
@@ -607,7 +804,7 @@ mod tests {
     }
     #[test]
     fn memo_roundtrip() {
-        let m = Memo { screens: "0,0,1920,1080,1".into(), before: icons(&[("C:\\桌面\\a.lnk", (-5, 0))]), after: icons(&[("C:\\桌面\\a.lnk", (-5, 30))]), done: true };
+        let m = Memo { screens: "0,0,1920,1080,1".into(), before: icons(&[("C:\\桌面\\a.lnk", (-5, 0))]), after: icons(&[("C:\\桌面\\a.lnk", (-5, 30))]), done: true, ..Default::default() };
         assert_eq!(Memo::parse(&m.text()), Some(m));
         assert!(Memo::parse("").is_none() && Memo::parse("x\n1|2|坏的\n").unwrap().before.is_empty());
     }
