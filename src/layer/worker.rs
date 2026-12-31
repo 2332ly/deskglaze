@@ -9,6 +9,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 pub(crate) enum Output {
     Input(String),
     Notice(Notice),
+    Pixels(crate::raster::Frame),
 }
 pub(super) struct Bridge(Box<dyn Fn(Output) + Send>);
 impl Bridge {
@@ -22,6 +23,13 @@ impl Bridge {
 
 pub(super) fn interactive(active: bool) {
     use windows::Win32::System::Threading::*;
+    if crate::live::render::serving() {
+        // 提升正在拖动的那一个窗口线程，不能改变整个绘制服务的优先级。
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), if active { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
+        }
+        return;
+    }
     let class = if active {
         NORMAL_PRIORITY_CLASS
     } else {
@@ -104,16 +112,19 @@ impl Renderer {
     fn ensure(&mut self) {
         if let Some(init) = self.start.take() {
             let mail = self.mail.clone();
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("plugin-render".into())
                 .spawn(move || {
                     if let Err(e) = unsafe { run(init, mail) } {
                         crate::config::log(&format!("插件窗口初始化失败: {e}"));
-                        // 只结束当前插件，主程序按该实例的重启次数处理。
-                        std::process::exit(1);
+                        // 共享模式下退出线程即关闭本实例的回复管道，不能终止其他绘制线程。
+                        if !crate::live::render::serving() { std::process::exit(1); }
                     }
-                })
-                .expect("plugin render thread");
+                });
+            if let Err(e) = thread {
+                crate::config::log(&format!("无法启动插件绘制线程: {e}"));
+                if !crate::live::render::serving() { std::process::exit(1); }
+            }
         }
         self.mail.wake();
     }
@@ -354,10 +365,8 @@ impl Scene {
             _ => {}
         }
     }
-    // 分层位图在插件自己的设备上离屏绘制。帧头和像素共用一次 stdout 锁，
-    // 不会与 JS 的 JSON 行交错；主进程的管道线程负责完整读出后再通知 UI。
+    // 帧写入本插件专属的回复管道，慢接收端不会占用别的窗口线程。
     fn paint(&self, surface: &mut Option<Surface>, req: &crate::raster::Request) -> bool {
-        use std::io::Write;
         let Some((w, h, scale)) = req.extent() else {
             return true;
         };
@@ -394,16 +403,14 @@ impl Scene {
             g.ink.set(0);
         });
         if !ok {
-            return true;
+            // 设备丢失时在下一轮重建设备后重试，避免首张面板一直空白。
+            return !self.g.lost.get();
         }
         if let Some(px) = buf
             .pixels()
             .filter(|b| Some(b.len()) == crate::raster::bytes(w, h))
         {
-            let mut o = std::io::stdout().lock();
-            let _ = writeln!(o, "DGPIX {} {w} {h}", req.ticket)
-                .and_then(|_| o.write_all(&px))
-                .and_then(|_| o.flush());
+            (self.bridge.0)(Output::Pixels(crate::raster::Frame { ticket: req.ticket, w, h, pixels: px }));
         }
         true
     }

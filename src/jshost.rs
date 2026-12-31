@@ -1287,7 +1287,13 @@ impl Host {
                     let (tx,gen) = (self.tx.clone(), self.gen);
                     crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
                         level >= 11 && perms.iter().any(|p| p == "files"), layout,
-                        move |out| { let _ = tx.send(Msg::Render(gen, out)); })
+                        move |out| {
+                            if let crate::layer::Output::Pixels(frame) = out {
+                                let _ = crate::live::render::write_frame(&mut std::io::stdout().lock(), frame);
+                            } else {
+                                let _ = tx.send(Msg::Render(gen, out));
+                            }
+                        })
                 });
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
@@ -1334,6 +1340,7 @@ impl Host {
             Msg::Line => if let Some(l) = self.feed.next() { self.line(&l) },
             Msg::Render(gen, output) => if let Some(p) = self.list.iter_mut().find(|p| p.gen == gen) {
                 match output {
+                    crate::layer::Output::Pixels(_) => unreachable!("frames bypass the JS queue"),
                     crate::layer::Output::Input(data) => {
                         let point = serde_json::from_str::<serde_json::Value>(&data).ok().and_then(|v| {
                             if v["type"] != "move" { return None; }
