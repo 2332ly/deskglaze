@@ -559,7 +559,9 @@ impl Rows<'_> {
         let k = self.go(t, "开关", v as u8 as f32);
         g.fill(b, b.h / 2.0, mix(g.track(), g.accent, k));
         g.knob(R::new(b.x + 2.0 + (b.w - b.h) * k, b.y + 2.0, b.h - 4.0, b.h - 4.0));
-        self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, h), a);
+        // 插件启停会加载或卸载脚本，只允许点击开关本身。
+        let hit = switch_target(&a, R::new(self.cx + 18.0, self.y, self.w - 36.0, h), b);
+        self.hit(hit, a);
         self.y += h;
     }
     /// 单选的一行，选中的在右边打勾
@@ -862,12 +864,22 @@ fn slot_time(i: u8) -> Option<std::time::SystemTime> {
 }
 fn slot_touch() { SLOT_AT.set([None; 4]); }
 fn px(v: f32) -> String { format!("{v:.0}") }
+fn switch_target(action: &Act, row: R, knob: R) -> R {
+    if matches!(action, Act::Plug(_)) { knob } else { row }
+}
+
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 fn auto_px(v: f32) -> String { if v == 0.0 { t!("set.auto").into() } else { px(v) } }
 
 /// 鼠标在哪个窗口的什么地方：设置窗口的哪条边，或者能点的东西（HAND），决定光标形状
 const HAND: u8 = 16;
 static EDGE: std::sync::Mutex<(isize, u8)> = std::sync::Mutex::new((0, 0));
+pub fn apply_cursor(h: isize) {
+    // 远程端可能只在查看器内绘制指针，鼠标经过面板时不能重新显示它隐藏的系统指针。
+    if crate::compat::preserve_hidden_cursor() { return; }
+    unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); }
+}
+
 pub fn cursor(h: isize) -> PCWSTR {
     let (w, e) = *EDGE.lock().unwrap();
     match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, HAND => IDC_HAND, _ => IDC_ARROW }
@@ -876,7 +888,7 @@ pub fn cursor(h: isize) -> PCWSTR {
 pub fn edge(h: isize, a: Option<Act>, hand: bool) {
     let e = if let Some(Act::WinSize(e)) = a { e } else if hand { HAND } else { 0 };
     let old = std::mem::replace(&mut *EDGE.lock().unwrap(), (h, e));
-    if old != (h, e) { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
+    if old != (h, e) { apply_cursor(h); }
 }
 
 impl App {
@@ -2456,6 +2468,8 @@ impl App {
         r.head(t!("set.performance"));
         r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.recording"), t!("set.recording.sub"), self.cfg.recording_mode, Act::Toggle("recording_mode"));
+        r.pick(t!("set.remote"), "remote_mode", &[t!("set.remote.auto"), t!("set.remote.on"), t!("set.remote.off")]);
+        r.note(t!("set.remote.sub"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
         let now = match self.g.kind { crate::gfx::RENDER_GPU => t!("set.render.gpu"), crate::gfx::RENDER_CPU => t!("set.render.cpu"), _ => t!("set.render.old") };
         r.note(&t!("set.render.now", now));
@@ -3057,7 +3071,7 @@ impl App {
         let b = R::new(r.e() - 40.0, r.y + h / 2.0 - 10.5, 40.0, 21.0);
         g.fill(b, 10.5, mix(g.track(), g.accent, k));
         g.knob(R::new(b.x + 2.0 + 13.0 * k, b.y + 2.0, 23.0, 17.0));
-        r.hit(R::new(r.cx + 18.0, r.y, r.w - 36.0, h), Act::Plug(p.id.clone()));
+        r.hit(b, Act::Plug(p.id.clone()));
         r.y += h;
     }
 
@@ -3233,6 +3247,7 @@ impl App {
             if active { r.note(t!("set.isle.active")); }
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
             r.switch(t!("set.isle.fullscreen"), t!("set.isle.fullscreen.sub"), self.cfg.isle_fullscreen, Act::Toggle("isle_fullscreen"));
+            r.switch(t!("set.isle.motion"), t!("set.isle.motion.sub"), self.cfg.isle_motion, Act::Toggle("isle_motion"));
             r.switch(t!("set.isle.shots"), t!("set.isle.shots.sub"), self.cfg.isle_shots, Act::Toggle("isle_shots"));
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
@@ -4636,6 +4651,15 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plugin_toggle_only_hits_the_switch() {
+        let row = R::new(18., 50., 500., 56.);
+        let knob = R::new(478., 67., 40., 21.);
+        let hit = switch_target(&Act::Plug("demo".into()), row, knob);
+        assert!(!hit.has(50., 78.) && !hit.has(460., 78.));
+        assert!(hit.has(498., 78.));
+        assert!(switch_target(&Act::Toggle("game_mode"), row, knob).has(50., 78.));
+    }
     #[test]
     fn sidebar_keeps_page_ids_and_fits_small_windows() {
         assert_eq!(SIDEBAR, [0, 1, 2, APPS, SWITCHER, CONTROL, NOTES, PLUG, SYS, ABOUT, SUPPORT]);

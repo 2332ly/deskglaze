@@ -1,6 +1,6 @@
 //! 音乐律动：旁听系统正在播放的声音（回环采集），分成低音到高音五段，只算强弱，不保存也不传出任何声音。
 //! 只在需要显示音乐条时运行，停止后线程退出。
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Relaxed, SeqCst}};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Media::Audio::*;
@@ -8,15 +8,21 @@ use windows::Win32::System::Com::*;
 
 pub const N: usize = 5;
 static ON: AtomicBool = AtomicBool::new(false);
+static THROTTLE: AtomicBool = AtomicBool::new(false);
 static RUN: AtomicBool = AtomicBool::new(false);
 /// 听不到（独占模式、没有声卡）时由界面退回到总音量
 static DEAF: AtomicBool = AtomicBool::new(false);
 static OUT: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
 
 /// 开始或停止旁听
-pub fn want(on: bool) {
-    ON.store(on, Relaxed);
-    if on && !RUN.swap(true, Relaxed) {
+pub fn want(on: bool, game: bool) {
+    THROTTLE.store(game, Relaxed);
+    ON.store(on, SeqCst);
+    if on { ensure_listener(); }
+}
+
+fn ensure_listener() {
+    if !RUN.swap(true, SeqCst) {
         let ok = std::thread::Builder::new().name("beat".into()).stack_size(256 * 1024).spawn(|| {
             unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
             while ON.load(Relaxed) {
@@ -26,8 +32,10 @@ pub fn want(on: bool) {
                 // 输出设备换了马上重来；出错则隔一会儿再试
                 if r.is_err() { for _ in 0..20 { if ON.load(Relaxed) { std::thread::sleep(Duration::from_millis(100)); } } }
             }
-            RUN.store(false, Relaxed);
             unsafe { CoUninitialize(); }
+            // 快速收起再展开可能恰好撞上旧线程退出。交还所有权后再检查一次，避免漏掉重新订阅。
+            RUN.store(false, SeqCst);
+            if ON.load(SeqCst) { ensure_listener(); }
         }).is_ok();
         if !ok { RUN.store(false, Relaxed); DEAF.store(true, Relaxed); }
     }
@@ -91,7 +99,7 @@ unsafe fn listen() -> Result<()> {
     let mut m = Meter::new(rate as f32);
     let (mut heard, mut check) = (Instant::now(), Instant::now());
     while ON.load(Relaxed) {
-        std::thread::sleep(Duration::from_millis(9));
+        std::thread::sleep(Duration::from_millis(if THROTTLE.load(Relaxed) { 40 } else { 9 }));
         while cap.GetNextPacketSize()? > 0 {
             let (mut p, mut n, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
             cap.GetBuffer(&mut p, &mut n, &mut fl, None, None)?;

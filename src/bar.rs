@@ -131,6 +131,7 @@ pub struct Bar {
     pub span: (i32, i32),
     pub last: std::time::Instant,
     pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
+    tray_slots: RefCell<Vec<TraySlot>>,
 }
 
 impl Bar {
@@ -139,7 +140,7 @@ impl Bar {
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -228,7 +229,28 @@ fn ime_pieces(mode: &str, name: &str, icon: Option<f32>, bold: bool, width: impl
     };
     vec![brand, label(mode, Hit::ImeSystem, 10.0)]
 }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), TraySpace, Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
+
+#[derive(Clone, Copy)]
+struct TraySlot { id: (isize, u32), until: Option<std::time::Instant> }
+
+// 部分应用用隐藏/删除再登记来闪烁。只保留布局空位，绝不延长已删除图标的点击、回调或图像寿命。
+fn tray_spaces(slots: &mut Vec<TraySlot>, icons: &[tray::Icon], show: &[usize], now: std::time::Instant) -> Option<u32> {
+    let id = |i: &tray::Icon| (i.hwnd, i.uid);
+    let mut next: Vec<_> = show.iter().map(|&k| TraySlot { id: id(&icons[k]), until: None }).collect();
+    let mut deadline = None;
+    for (index, old) in slots.iter().enumerate() {
+        if next.len() >= slots.len() { break; }
+        // 手动收进「更多」的图标仍可见，应立即让出位置。
+        if icons.iter().any(|i| id(i) == old.id && shown(i)) { continue; }
+        let until = old.until.unwrap_or(now + std::time::Duration::from_millis(1100));
+        if until <= now { continue; }
+        next.insert(index.min(next.len()), TraySlot { id: old.id, until: Some(until) });
+        deadline = Some(until.min(deadline.unwrap_or(until)));
+    }
+    *slots = next;
+    deadline.map(|t| (t - now).as_millis() as u32 + 1)
+}
 
 /// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
 /// 它的前沿过了谁的中点就越过谁。各项有宽有窄，所以按「把它抽走、后面的往前补齐」来比：结果只取决于 x，不会来回跳
@@ -347,7 +369,15 @@ impl App {
             "tray" if self.away() => vec![],
             "tray" => {
                 let (show, rest) = c.tray_view(tray);
-                let mut v: Vec<Piece> = show.into_iter().map(|k| { let i = &tray[k]; Piece { w: c.bar_icon + 12.0, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
+                let mut slots = self.bar.tray_slots.borrow_mut();
+                let w = c.bar_icon + 12.0;
+                if let Some(ms) = tray_spaces(&mut slots, tray, &show, std::time::Instant::now()) {
+                    self.timer(crate::app::T_TRAY_LAYOUT, ms);
+                }
+                let mut v: Vec<Piece> = show.into_iter().map(|k| { let i = &tray[k]; Piece { w, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
+                for (k, slot) in slots.iter().enumerate() {
+                    if slot.until.is_some() { v.insert(k, Piece { w, hit: Hit::Gap, d: D::TraySpace }); }
+                }
                 if !rest.is_empty() { v.insert(0, Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) }); }
                 v
             }
@@ -630,7 +660,7 @@ impl App {
             let mut row: Vec<(&Piece, f32, f32)> = vec![];
             for (z, &(mut x, from, to)) in pos.iter().enumerate() { for p in &zones[z][from..to] { row.push((p, x, x)); x += p.w; } }
             // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
-            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line | D::Slot)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
+            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line | D::Slot | D::TraySpace)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
             let mut held = None;
             if let Some(k) = &b.carry {
@@ -649,7 +679,7 @@ impl App {
             let mut met: HashMap<String, u32> = HashMap::new();
             let mut born: Vec<f32> = vec![1.0; row.len()];
             for (i, q) in row.iter_mut().enumerate().filter(|_| b.carry.is_none()) {
-                if matches!(q.0.d, D::Gap | D::Line | D::Slot) { continue; }
+                if matches!(q.0.d, D::Gap | D::Line | D::Slot | D::TraySpace) { continue; }
                 let id = name(&q.0.hit);
                 let nth = { let n = met.entry(id.clone()).or_default(); *n += 1; *n - 1 };
                 let (key, grow) = (format!("x{nth}{id}"), format!("k{nth}{id}"));
@@ -666,7 +696,7 @@ impl App {
                 if c.bar_pill == 1 && !v.is_empty() && !v.iter().any(|p| matches!(p.0.d, D::Gap)) { pill(x, v.iter().map(|p| p.0.w).sum()); }
                 if c.bar_pill == 2 {
                     // 连着的任务图标、托盘图标算一块
-                    let kind = |p: &Piece| match p.d { D::Task(_) => 1, D::Tray(_) => 2, _ => 0 };
+                    let kind = |p: &Piece| match p.d { D::Task(_) => 1, D::Tray(_) | D::TraySpace => 2, _ => 0 };
                     let mut k = 0;
                     while k < v.len() {
                         let (p, own, now) = v[k];
@@ -695,7 +725,7 @@ impl App {
                     if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
                     match &p.d {
                         D::Slot => { slot_right = Some(self.screen.left + ((x + p.w) * s).round() as i32); continue; }
-                        D::Gap | D::Line => continue,
+                        D::Gap | D::Line | D::TraySpace => continue,
                         D::Logo => match &pics[0] { Some(b) => { let n = bh.min(22.0) - 2.0; g.image(b, R::new(x + 18.0 - n / 2.0, mid - n / 2.0, n, n), 1.0) } None => logo(g, c.logo, x + 18.0, mid, fg, 1.0) },
                         D::User => {
                             let (name, pic) = crate::user::get();
@@ -1686,6 +1716,30 @@ mod tests {
         assert_eq!(super::clean("&Open...\tCtrl+O"), "Open...");
         assert_eq!(super::clean("A && B"), "A & B");
     }
+    #[test]
+    fn tray_blink_keeps_space_but_does_not_extend_a_real_removal() {
+        let start = std::time::Instant::now();
+        let t = |ms| start + std::time::Duration::from_millis(ms);
+        let mut icons: Vec<_> = (1..=3).map(|uid| crate::tray::Icon { uid, rev: 1, ..Default::default() }).collect();
+        let mut slots = vec![];
+        assert_eq!(super::tray_spaces(&mut slots, &icons, &[0,1,2], start), None);
+        icons[1].hidden = true;
+        assert!(super::tray_spaces(&mut slots, &icons, &[0,2], t(10)).is_some());
+        assert_eq!(slots.len(), 3);
+        assert!(slots[1].until.is_some());
+        icons[1].hidden = false;
+        assert!(super::tray_spaces(&mut slots, &icons, &[0,1,2], t(700)).is_none());
+        assert!(slots.iter().all(|x| x.until.is_none()));
+        icons.remove(1);
+        for ms in [800, 1000, 1700] {
+            assert!(super::tray_spaces(&mut slots, &icons, &[0,1], t(ms)).is_some());
+        }
+        assert!(super::tray_spaces(&mut slots, &icons, &[0,1], t(2000)).is_none());
+        assert_eq!(slots.len(), 2);
+        assert!(super::tray_spaces(&mut slots, &icons, &[0], t(2100)).is_none());
+        assert_eq!(slots.len(), 1);
+    }
+
     #[test]
     fn tray_order_and_view() {
         let mk = |uid: u32, exe: &str, n: u8| crate::tray::Icon {

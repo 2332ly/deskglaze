@@ -64,7 +64,7 @@ pub(super) fn plates(
 ) -> Vec<(R, f32)> {
     let group = |p: &Piece| match p.d {
         D::Task(_) | D::Win(..) => 1,
-        D::Tray(_) => 2,
+        D::Tray(_) | D::TraySpace => 2,
         _ => 0,
     };
     let mut cards = vec![];

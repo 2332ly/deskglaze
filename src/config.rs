@@ -151,7 +151,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_shots = false, isle_timers = true, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_shots = false, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;
@@ -172,7 +172,7 @@ opts! {
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3;
+        render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3;
     }
 }
 
@@ -929,16 +929,16 @@ mod tests {
     #[test]
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");
-        assert!(!old.desk_dbl && old.isle_timers && !old.isle_fullscreen && old.bar_dbl == 3);
+        assert!(!old.desk_dbl && old.isle_timers && !old.isle_fullscreen && old.isle_motion && old.bar_dbl == 3);
         assert_eq!(old.isle_dark_scope, 0);
         for scope in 0..3 {
             let config = Config::parse(&format!("isle_dark_scope={scope}"));
             assert_eq!(Config::parse(&config.text()).isle_dark_scope, scope);
         }
         assert_eq!(Config::parse("isle_dark_scope=3").isle_dark_scope, 0);
-        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nbar_dbl=4");
+        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nisle_motion=0\nbar_dbl=4");
         let saved = Config::parse(&c.text());
-        assert!(saved.desk_dbl && !saved.isle_timers && saved.isle_fullscreen && saved.bar_dbl == 4);
+        assert!(saved.desk_dbl && !saved.isle_timers && saved.isle_fullscreen && !saved.isle_motion && saved.bar_dbl == 4);
         assert_eq!(Config::parse("bar_dbl=5").bar_dbl, 0);
     }
     #[test]
@@ -947,11 +947,14 @@ mod tests {
         assert!(c.game_mode && c.slot_screen.is_empty() && !c.recording_mode);
         assert!(!c.pause_capture(false, false));
         assert!(c.pause_capture(false, true) && c.pause_capture(true, false));
+        assert_eq!(c.remote_mode, 0);
+        c.remote_mode = 1;
         c.recording_mode = true;
         c.game_mode = false;
         c.slot_screen = r"\\?\DISPLAY#ABC#2".into();
         let saved = Config::parse(&c.text());
         assert!(!saved.game_mode && saved.recording_mode && saved.pause_capture(false, false));
+        assert_eq!(saved.remote_mode, 1);
         assert_eq!(saved.slot_screen, c.slot_screen);
     }
     #[test]

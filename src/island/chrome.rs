@@ -48,6 +48,7 @@ impl App {
         };
         if matches!(a, A::Music(_)) && owner.may("media") {
             media::get(|n| {
+                v["musicDisplay"] = json!(self.isle_option("music"));
                 v["title"] = json!(n.title.chars().take(120).collect::<String>());
                 v["artist"] = json!(n.artist.chars().take(120).collect::<String>());
                 v["lyric"] = json!(n
@@ -488,10 +489,11 @@ impl Resources {
                         else { -(sung - q.w * 0.6).clamp(0., w - q.w) };
                     let line = R::new(q.x + x, q.y, w + 2., q.h);
                     g.clip(Some(q));
+                    let sung_color = visual.color.map_or_else(|| island_accent(g.accent), |rgb| rgba(rgb, 1.));
                     g.text(text, line, 14., true, Al::L, rgba(0xFFFFFF, 0.52));
                     if sung > 0. {
                         g.clip(Some(R::new(line.x, line.y, sung + if sung >= w { 2. } else { 0. }, q.h)));
-                        g.text(text, line, 14., true, Al::L, rgba(0xFFFFFF, 1.));
+                        g.text(text, line, 14., true, Al::L, sung_color);
                         g.clip(None);
                     }
                     g.clip(None);

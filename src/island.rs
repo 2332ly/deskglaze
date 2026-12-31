@@ -142,6 +142,10 @@ impl Isle {
 #[derive(PartialEq)]
 enum PageKey { Activity(A), Message(Instant), Volume, Power }
 
+fn island_accent(a: C) -> C {
+    C { r: a.r * 0.8 + 0.2, g: a.g * 0.8 + 0.2, b: a.b * 0.8 + 0.2, a: 1.0 }
+}
+
 fn seek_at(track: R, x: f32) -> f32 { ((x - track.x) / track.w).clamp(0., 1.) }
 
 pub struct Island {
@@ -234,6 +238,7 @@ impl Island {
     /// 画布重建时释放设备相关的图像
     pub fn forget_resources(&mut self) { self.resources = Default::default(); self.motion_layer = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
+    pub(crate) fn expanded_or_preview(&self) -> bool { self.open || self.peek }
     /// 正要变成的大小
     pub fn size(&self) -> (f32, f32) { self.to }
     fn hit(&self, m: (f32, f32)) -> Option<Do> {
@@ -877,7 +882,7 @@ impl App {
         self.isle_notes_load();
         let c = self.island_compact();
         let was = self.island_gap();
-        let calm = !self.fx_ok();
+        let calm = !self.island_motion_ok();
         let page = self.stage().0;
         let line_box = self.indicator().size();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(page), self.feat("bounce"));
@@ -1070,7 +1075,7 @@ impl App {
         if self.island.is_none() { return; }
         if self.full {
             // 只刷新主动展开的面板。收起后不恢复后台轮询或插件定时器。
-            if self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(|i| i.open || i.peek) {
+            if self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(Island::expanded_or_preview) {
                 self.island_update();
             }
             return;
@@ -1547,7 +1552,7 @@ impl App {
 
     pub fn island_draw(&mut self) {
         if self.away() { return self.home(|a| a.island_draw()); }
-        let full = self.full && !(self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(|i| i.open || i.peek));
+        let full = self.full && !(self.cfg.isle_fullscreen && self.island.as_ref().is_some_and(Island::expanded_or_preview));
         let full_line = full && (self.cfg.isle_fullscreen || behavior::auto_avoid(self.isle_opt("avoid")));
         let indicator = self.indicator();
         let line_box = indicator.size();
@@ -1581,7 +1586,7 @@ impl App {
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
         let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
-        let calm = !self.fx_ok();
+        let calm = !self.island_motion_ok();
         let Some(i) = &mut self.island else { return };
         if !i.moving() || full || i.flash.is_some() { i.outgoing = None; }
         if full || i.flash.is_some() { i.motion_layer = None; }
@@ -2105,8 +2110,7 @@ impl App {
     }
     /// 黑底上的强调色：太暗时提亮
     pub fn accent_fg(&self) -> C {
-        let a = self.g.accent;
-        C { r: a.r * 0.8 + 0.2, g: a.g * 0.8 + 0.2, b: a.b * 0.8 + 0.2, a: 1.0 }
+        island_accent(self.g.accent)
     }
 
     // ---------- 鼠标 ----------

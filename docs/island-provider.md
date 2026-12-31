@@ -22,12 +22,12 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 首页可以用 `surface.pages` 配合 `activities` 和 `surface.overview` 组织摘要。后者提供 CPU、内存百分比、计时秒数，以及权限允许的任务数、媒体标题、音量比例、文件和剪贴板条数。没有相应权限的字段会省略。首页的 `controls` 支持绑定 `page.N`，其中 N 取当前快照的 `page.index`。切换页面后由宿主重新按权限提供详情。
 
-展开音乐页时，如果有 `media` 权限且 `surface.motion === 1`、`surface.data.wordLine` 为真，可在 `frame.layers` 中为当前行放置 `source:'media.words'` 图层。宿主按原始时间高亮这一行，其他行仍由插件绘制。没有逐字时间时，使用 `data.lyrics` 和 `data.line` 绘制普通歌词。
+展开音乐页时，如果有 `media` 权限且 `surface.motion === 1`、`surface.data.wordLine` 为真，可在 `frame.layers` 中为当前行放置 `source:'media.words'` 图层。宿主按原始时间高亮这一行，默认使用强调色，可通过图层的 `color` 指定六位十六进制颜色。其他行仍由插件绘制。没有逐字时间时，使用 `data.lyrics` 和 `data.line` 绘制普通歌词。
 
 ### 细线、音乐和音量
 
 - 自动细线使用 `surface.sensor.w` 和 `h` 布局。两侧各预留 10 个逻辑像素，按 `stroke` 指定的粗细居中绘制。`opacity` 是 0–1 的不透明度，空值表示使用默认样式。
-- 收起时音乐槽位提供 `title`、`artist` 和 `lyric`。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
+- 收起时音乐槽位提供 `title`、`artist`、`lyric` 和宿主测量时使用的 `musicDisplay`（来自 `opt_music`）。旧版宿主缺少 `musicDisplay` 时可回退到插件设置。展开时 `data.sourceIcon` 表示有播放来源，可用 `media.source` 图层请求其图标。宿主匹配本机窗口、托盘和应用，插件无需接触路径或句柄。播放中且 `data.meter` 为真时可放置 `media.meter`，用 `color` 指定六位十六进制颜色。
 - 音乐页的 `data.muted` 需要 `audio` 权限。音量页的 `data.liveVolume` 为真时可用 `audio.volume` 和 `audio.percent` 原生图层显示实时进度和百分比。图层坐标相对整个岛，`volume` 点击区相对内容区。旧宿主继续使用 `data.volume` 绘制。
 - 使用独立配置启用新版插件后，设为 `avoid=0`，打开封面和跳动动画，运行 `deskglaze --shot islemusic isleaudio` 可检查封面点击区、静音图标、音柱和音量拖动。自检模拟音乐和静音通知，拖动时临时断开真实音频端点，不更改系统音量。
 

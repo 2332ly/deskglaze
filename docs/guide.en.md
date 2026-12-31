@@ -66,6 +66,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | System → General → macOS names for Chinese | Use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → General → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
+| Plugin center → Installed | Click the switch on the right to enable or disable a plugin. Clicking its name or description leaves the setting unchanged |
 | Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
 | System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
@@ -117,6 +118,8 @@ Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit]
 
 - **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
 - Update DeskGlaze and your island plugin to adjust the indicator’s length, thickness, style and opacity. Select **Lyrics and artist (two lines)** to keep the artist below the current lyric or track title. Click the cover to return to the player.
+- **Island animations** controls opening, closing and switching independently of Windows animation settings. The island skips these effects in games, full screen and battery saver. When opened in full screen, its audio meter runs at a reduced frame rate.
+- If the player provides no duration, the music page shows elapsed time only. A lock beside the timeline indicates that seeking is unavailable. Timed words use the accent color.
 - To keep the Windows taskbar dark while switching apps between light and dark mode, set **Dark mode button** to **Apps only** in the island plugin settings. The default is **System and apps**. You can also choose **System only**.
 - **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.
 - **Widget appearance** — In Desktop widgets 1.1.0, right-click a widget and choose **Manage widgets** to change its material, background opacity and blur, or choose Paper or No background. Desktop liquid glass uses background blur and highlights so windows moving in front stay out of the reflection.
@@ -162,6 +165,7 @@ Press `Ctrl+F` in Settings to find these controls. This table covers DeskGlaze i
 | File search | **App panel → File search in Spotlight** is off by default. When enabled, it searches local Everything or Windows Search indexes by filename. |
 | Admin Helper | The helper controls elevated windows such as Task Manager. Windows asks for approval before installation. To remove it, turn off **Allow control of administrator windows** under **System → General**, then select **Remove administrator helper**. |
 | Window previews | On by default. On normal exit, DeskGlaze may save unencrypted thumbnails in `%TEMP%\deskglaze-shots.bin`. It deletes the file after reading it at the next launch. Turning off **Dock → Interaction → Show window previews on hover** clears the cache. |
+| Two pointers on a remote desktop | Under **System → Animations & performance → Remote desktop compatibility**, choose **Always on** to pause window effects and preview capture. **Auto** detects system remote sessions and common remote tool windows. Tools running only in the tray may need the manual setting. |
 | Screen recording | **System → Animations & performance → Recording compatibility** pauses window effects and background preview capture. Existing previews stay cached. Turn it off after recording. |
 | Notifications and clipboard | Reading Windows notifications requires permission. DeskGlaze keeps notification text in memory only. Feishu and DingTalk pop-up previews are off by default. The optional **Send screenshots to the island** feature previews clipboard images and saves them only when you click or drag them out. |
 | Network access | **System → Updates → Check for updates automatically** is on by default. The plugin store fetches its catalog online. Weather sends a city name or coordinates to Open-Meteo. Online lyric searches may send a track title, artist or track ID. Calendar sync periodically contacts the services you configure. |

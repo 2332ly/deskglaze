@@ -25,6 +25,8 @@ pub struct Now {
     /// 秒；at 时刻的播放位置
     pos: f64,
     pub dur: f64,
+    timeline: Timeline,
+    seek_rejected: bool,
     at: Option<Instant>,
     /// 播放器上次上报的 (位置, 上报时刻)，没变就说明它没有新消息
     raw: (i64, i64),
@@ -157,8 +159,44 @@ static ONLINE: AtomicBool = AtomicBool::new(false);
 static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, Default)]
+struct Timeline {
+    start: f64,
+    duration: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Timeline {
+    fn read(start: f64, end: f64, min: f64, max: f64) -> Self {
+        // 有些会话只报告可跳转区间。TimeSpan.MaxValue 表示没有可用的终点。
+        let valid = |v: f64| v.is_finite() && v >= 0. && v < i64::MAX as f64 / 1e7;
+        let start = if valid(start) { start } else { 0. };
+        let max = if valid(max) && max > start { max } else { 0. };
+        let end = if valid(end) && end > start { end } else { max.max(start) };
+        let upper = if max > start { max.min(end) } else { end };
+        let lower = if valid(min) && min < upper { min.max(start) } else { start };
+        Self { start, duration: end - start, min: lower, max: upper }
+    }
+}
+
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
+struct Seek {
+    app: String,
+    title: String,
+    artist: String,
+    position: f64,
+    ticks: i64,
+}
+
+impl Seek {
+    fn matches(&self, n: &Now) -> bool {
+        n.app == self.app && n.title == self.title && n.artist == self.artist && n.local.is_none()
+    }
+}
+
+#[derive(PartialEq)]
+enum Msg { Session, Props, State, Poll, Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(Seek), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -228,15 +266,44 @@ pub fn get<R>(f: impl FnOnce(&Now) -> R) -> Option<R> { NOW.lock().unwrap().as_r
 pub fn session() -> Option<Session> { ACTIVE.lock().unwrap().clone() }
 /// 跳到某处，k 为 0..1
 pub fn seek(k: f64) {
-    // 先按新位置显示，播放器稍后上报的真实位置会再校正
-    if let Some(n) = NOW.lock().unwrap().as_mut() { (n.pos, n.at) = (k * n.dur, Some(Instant::now())); }
+    let Some(request) = get(|n| n.seek_request(k)).flatten() else { return };
     #[cfg(feature = "shot")]
-    if FAKE.load(Relaxed) { return; }
-    if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Seek(k)); }
+    if FAKE.load(Relaxed) {
+        if let Some(n) = NOW.lock().unwrap().as_mut() { n.finish_seek(&request, true); }
+        return;
+    }
+    if let Some(t) = &*TX.lock().unwrap() { let _ = t.send(Msg::Seek(request)); }
 }
 pub fn playing() -> bool { get(|n| n.playing).unwrap_or(false) }
 
 impl Now {
+    fn can_seek(&self, advertised: bool) -> bool {
+        // QQ 音乐和酷狗的部分版本没有同步 Controls 标记。只在有实际时长时尝试系统跳转。
+        self.local.is_none() && !self.seek_rejected && self.dur > 0. &&
+            (advertised || !self.video && matches!(player_id(&self.app).as_str(), "qqmusic" | "kugou"))
+    }
+
+    fn seek_request(&self, fraction: f64) -> Option<Seek> {
+        if !self.seek || self.dur <= 0. || !fraction.is_finite() { return None; }
+        let t = self.timeline;
+        let raw = t.start + self.dur * fraction.clamp(0., 1.);
+        let pos = if t.max > t.min { raw.clamp(t.min, t.max) } else { raw };
+        Some(Seek { app: self.app.clone(), title: self.title.clone(), artist: self.artist.clone(),
+            position: pos - t.start, ticks: (pos * 1e7).round() as i64 })
+    }
+
+    fn finish_seek(&mut self, request: &Seek, accepted: bool) {
+        if !request.matches(self) { return; }
+        if accepted {
+            self.pos = request.position;
+            self.at = Some(Instant::now());
+            self.old = None;
+        } else {
+            self.seek_rejected = true;
+            self.seek = false;
+        }
+    }
+
     pub fn local_pid(&self) -> Option<u32> { self.local.as_ref().map(|s| s.0) }
     pub fn position(&self) -> f64 {
         let p = self.pos + if self.playing { self.at.map(|a| a.elapsed().as_secs_f64()).unwrap_or(0.0) } else { 0.0 };
@@ -413,6 +480,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         if !matches!(msg, Msg::Seek(_)) { std::thread::sleep(Duration::from_millis(40)); }
         let (mut props, mut state, mut again, mut stop) = (false, false, false, false);
         let mut results = Vec::new();
+        let mut seek = None;
         let mut poll = false;
         for n in std::iter::once(msg).chain(rx.try_iter()) {
             match n {
@@ -423,7 +491,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Msg::Poll => poll = true,
                 Msg::Transport(app, command, at) => wait.transport(app, command, at),
                 Msg::Lyric(k, v) => results.push((k, v)),
-                Msg::Seek(k) => if let Some(w) = &watch { let d = get(|n| n.dur).unwrap_or(0.0); let _ = w.s.TryChangePlaybackPositionAsync((k * d * 1e7) as i64).and_then(|o| o.join()); },
+                Msg::Seek(request) => seek = Some(request),
             }
         }
         if stop || GEN.load(Relaxed) != gen { break; }
@@ -478,6 +546,18 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             if was_local.is_some() { song.clear(); props = true; wait = TrackWait::default(); }
             update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut wait, &tx, gen)
         } else { None };
+        // 先处理换歌和会话切换，避免把上一首歌的拖动应用到新歌。等待系统响应时不持有 NOW。
+        let sought = seek.is_some();
+        if let (Some(request), Some(w)) = (seek, &watch) {
+            if get(|n| n.seek && request.matches(n)) == Some(true) {
+                let result = w.s.TryChangePlaybackPositionAsync(request.ticks).and_then(|o| o.join());
+                let _guard = GEN_LOCK.lock().unwrap();
+                if GEN.load(Relaxed) != gen { break; }
+                if let (Ok(accepted), Some(n)) = (result, NOW.lock().unwrap().as_mut()) {
+                    n.finish_seek(&request, accepted);
+                }
+            }
+        }
         let now = face();
         // 切歌时多个查询可能在同一批次完成。不要让上一首的结果挤掉当前这首。
         let found = results.into_iter().rev().find(|(k, _)| *k == song);
@@ -495,7 +575,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 }
             }
         }
-        if !same || lchg { tell(); }
+        if sought || !same || lchg { tell(); }
         msg = loop {
             // 网易云拖动进度时系统不会有任何通知，播放期间每秒看一眼它的日志有没有新记录
             let ncm = get(|n| n.playing && crate::ncm::is(&n.app)).unwrap_or(false);
@@ -598,15 +678,18 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
         c.IsPlayPauseToggleEnabled().unwrap_or(false) || if n.playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }.unwrap_or(false),
         c.IsNextEnabled().unwrap_or(false),
     ]);
-    n.seek = controls.is_some_and(|c| c.IsPlaybackPositionEnabled().unwrap_or(false));
+    let advertised = controls.is_some_and(|c| c.IsPlaybackPositionEnabled().unwrap_or(false));
+    let mut got_timeline = false;
     if let Ok(t) = s.GetTimelineProperties() {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
-        n.dur = sec(t.EndTime());
+        n.timeline = Timeline::read(sec(t.StartTime()), sec(t.EndTime()), sec(t.MinSeekTime()), sec(t.MaxSeekTime()));
+        n.dur = n.timeline.duration;
+        got_timeline = true;
         let raw = (t.Position().map(|d| d.Duration).unwrap_or(0), t.LastUpdatedTime().map(|u| u.UniversalTime).unwrap_or(0));
-        moved = raw != n.raw && !n.old.is_some_and(|(p, at)| at.elapsed() < Duration::from_secs(3) && (raw.0 as f64 / 1e7 - p).abs() < 3.0);
+        moved = raw != n.raw && !n.old.is_some_and(|(p, at)| at.elapsed() < Duration::from_secs(3) && (raw.0 as f64 / 1e7 - n.timeline.start - p).abs() < 3.0);
         n.raw = raw;
         if moved {
-            n.pos = raw.0 as f64 / 1e7;
+            n.pos = (raw.0 as f64 / 1e7 - n.timeline.start).max(0.);
             // 播放器上报位置的时刻可能早于现在，补上差值
             let late = (now_filetime() - raw.1) as f64 / 1e7;
             if n.playing && (0.0..3600.0).contains(&late) { n.pos += late; }
@@ -631,7 +714,12 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
             if !n.title.is_empty() { n.plain = false; }
             let key = format!("{}\n{}\n{}", n.app, n.artist, n.title);
             let fresh = key != *song;
-            if fresh { n.lyrics.clear(); n.words = Default::default(); }
+            if fresh {
+                n.lyrics.clear();
+                n.words = Default::default();
+                n.seek_rejected = false;
+                if !got_timeline { n.timeline = Timeline::default(); n.dur = 0.; }
+            }
             // 换歌了而播放器还没报新歌的位置（网易云从来不报）：从头算
             if fresh && !song.is_empty() {
                 n.old = (here > 3.0).then(|| (here, Instant::now()));
@@ -673,7 +761,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     if crate::ncm::is(&n.app) {
         if let Some(s) = crate::ncm::now(&n.title) { (n.dur, n.pos, n.at) = (s.dur, s.pos, Some(Instant::now())); }
     }
-    n.seek &= n.dur > 0.;
+    n.seek = n.can_seek(advertised);
     // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
     let mut due = None;
     if n.title.is_empty() {
@@ -873,6 +961,42 @@ pub fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeline_can_use_max_seek_time_and_clamp_to_seekable_range() {
+        let t = Timeline::read(10., 0., 12., 190.);
+        assert_eq!(t.duration, 180.);
+        let n = Now { timeline: t, dur: t.duration, seek: true, ..Default::default() };
+        assert_eq!(n.seek_request(0.).unwrap().ticks, 120_000_000);
+        assert_eq!(n.seek_request(0.5).unwrap().ticks, 1_000_000_000);
+        assert_eq!(n.seek_request(1.1).unwrap().position, 180.);
+        assert_eq!(Timeline::read(0., i64::MAX as f64 / 1e7, 0., 0.).duration, 0.);
+        assert_eq!(Timeline::read(0., 200., 0., 100.).duration, 200.);
+        assert!(n.seek_request(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn player_seek_feedback_respects_track_and_failure() {
+        for app in ["QQMusic.exe", "KuGou.exe"] {
+            let mut n = Now { app: app.into(), pos: 17., ..Default::default() };
+            assert!(!n.can_seek(false));
+            n.dur = 120.;
+            n.seek = n.can_seek(false);
+            let request = n.seek_request(0.25).unwrap();
+            assert_eq!(n.position(), 17.);
+            n.finish_seek(&request, true);
+            assert_eq!(n.position(), 30.);
+            let request = n.seek_request(0.8).unwrap();
+            n.finish_seek(&request, false);
+            assert!(!n.can_seek(false) && !n.seek);
+            assert_eq!(n.position(), 30.);
+            n.title = "next".into();
+            n.finish_seek(&request, true);
+            assert_eq!(n.position(), 30.);
+        }
+        let player = Now { dur: 60., ..Default::default() };
+        assert!(!player.can_seek(false) && player.can_seek(true));
+    }
+
     #[test]
     fn playing_beats_stale_current_and_cover() {
         assert!(priority(true, false, false, false) > priority(false, true, true, true));

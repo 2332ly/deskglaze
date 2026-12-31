@@ -8,6 +8,41 @@ pub static GAME_MODE: AtomicBool = AtomicBool::new(true);
 
 fn file(path: &str) -> &str { path.rsplit(['\\', '/']).next().unwrap_or("") }
 
+// 远程工具通常已经在接收端合成光标。不能隐藏本机光标或改系统的鼠标设置。
+fn remote_tool(path: &str) -> bool {
+    let exe = file(path);
+    ["ToDesk.exe", "SunloginClient.exe", "AnyDesk.exe", "RustDesk.exe", "TeamViewer.exe",
+     "TeamViewerQS.exe", "mstsc.exe", "msrdc.exe", "QuickAssist.exe", "ParsecD.exe"]
+        .iter().any(|name| exe.eq_ignore_ascii_case(name))
+}
+
+static REMOTE: AtomicBool = AtomicBool::new(false);
+
+pub fn sync_remote(mode: u8, wins: &[tasks::Win]) -> bool {
+    let active = remote_capture_paused(mode, wins);
+    REMOTE.store(active, Ordering::Relaxed);
+    active
+}
+
+pub fn preserve_hidden_cursor() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSORINFO, CURSOR_SHOWING, GetCursorInfo};
+    if !REMOTE.load(Ordering::Relaxed) { return false; }
+    let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut info).is_ok() && info.flags.0 & CURSOR_SHOWING.0 == 0 }
+}
+
+fn remote_capture_paused(mode: u8, wins: &[tasks::Win]) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTECONTROL, SM_REMOTESESSION};
+    match mode {
+        1 => true,
+        2 => false,
+        _ => {
+            let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 || GetSystemMetrics(SM_REMOTECONTROL) != 0 };
+            remote || wins.iter().any(|w| !w.away && remote_tool(&w.exe))
+        }
+    }
+}
+
 fn game(exe: &str, class: &str, title: &str) -> bool {
     let name = file(exe);
     // 窗口化游戏没有全屏几何特征。只认运行时窗口，排除编辑器和通用的 SDL 工具。
@@ -112,6 +147,16 @@ impl Foreground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_tools_match_executable_names_and_allow_manual_override() {
+        assert!(remote_tool(r"C:\Apps\TODESK.EXE"));
+        assert!(remote_tool("SunloginClient.exe"));
+        assert!(!remote_tool("NotAnyDesk.exe"));
+        assert!(!remote_tool(r"C:\RustDesk.exe\editor.exe"));
+        assert!(remote_capture_paused(1, &[]));
+        assert!(!remote_capture_paused(2, &[]));
+    }
+
     #[test]
     fn ui_yields_to_windowed_games_and_fullscreen_on_another_display() {
         use windows::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass, GetThreadPriority};

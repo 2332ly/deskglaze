@@ -81,6 +81,10 @@ pub const T_ALERT: usize = 36;
 pub const T_LAYER: usize = 39;
 /// 音柱两次重画至少隔这么久：高刷新率的屏幕上也只画每秒 60 到 80 次，60 Hz 的屏幕还是逐帧
 const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
+
+fn live_meter(playing: bool, saver: bool, full: bool, game_first: bool, bar: bool, island: bool) -> bool {
+    playing && !saver && (island || (!full && !game_first && bar))
+}
 pub const T_UPDATE: usize = 40;
 pub const T_CALDAV: usize = 51;
 const T_UI_BOOST: usize = 52;
@@ -96,6 +100,7 @@ pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
 const T_TRAY_BLINK: usize = 48;
+pub const T_TRAY_LAYOUT: usize = 53;
 pub const T_WORDS: usize = 50;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
@@ -1506,11 +1511,13 @@ impl App {
         if self.away() { return self.home(|a| a.anim()); }
         let bar = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full);
         let isle = self.island.as_ref().filter(|i| i.visible() && i.flash.is_none());
-        let active = !self.full && media::playing() && !sys::saver();
-        let visible = active && isle.is_some() && self.isle_hears();
-        // Sampling audio is independent of lyric updates and requires a visible meter.
-        let run = !self.game.game_first && active && (bar.is_some() || visible && isle.is_some_and(|i| i.eq.is_some()));
-        let meter=!self.game.game_first && !self.full && self.plugins.watching("spectrum") && !sys::saver();
+        let (playing, saver) = (media::playing(), sys::saver());
+        // 全屏只给用户主动唤出的岛采样。收为细线时 eq 已清空，不唤醒后台插件。
+        let visible = playing && !saver && isle.is_some_and(|i| !self.full || self.cfg.isle_fullscreen && i.expanded_or_preview())
+            && self.isle_hears();
+        let on_island = visible && isle.is_some_and(|i| i.eq.is_some() && i.surf.shown.get());
+        let run = live_meter(playing, saver, self.full, self.game.game_first, bar.is_some(), on_island);
+        let meter=!self.game.game_first && !self.full && self.plugins.watching("spectrum") && !saver;
         if meter!=self.plugins.meter.is_some(){
             if meter {self.timer(T_PLUGIN_METER,67);} else {
                 self.untimer(T_PLUGIN_METER);
@@ -1518,7 +1525,7 @@ impl App {
             }
             self.plugins.meter=meter.then_some([u16::MAX;5]);
         }
-        crate::beat::want(run||meter);
+        crate::beat::want(run || meter, self.game.game_first);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
@@ -2339,7 +2346,8 @@ impl App {
         if settings_changed || game_changed || self.capture_paused.is_none() {
             notify::preview::watch(&self.cfg, !self.game.active);
         }
-        let paused = self.cfg.pause_capture(self.game.active, self.any_full());
+        let remote = crate::compat::sync_remote(self.cfg.remote_mode, &self.wins);
+        let paused = remote || self.cfg.pause_capture(self.game.active, self.any_full());
         if self.capture_paused.replace(paused) == Some(paused) && !settings_changed { return; }
         tasks::pause_shots(paused);
         crate::watch_windows(&self.cfg, !paused);
@@ -2407,7 +2415,9 @@ impl App {
     pub fn animating(&self) -> bool { self.beating || self.lively() }
     /// 只有音柱在跳，而且还没到画下一次的时候：主循环接着等，不用每个显示帧都走一遍
     pub fn beat_rests(&self) -> bool { !self.beat_due() && !self.lively() }
-    fn beat_due(&self) -> bool { self.beat_at.elapsed() >= BEAT }
+    fn beat_due(&self) -> bool {
+        self.beat_at.elapsed() >= if self.game.game_first { std::time::Duration::from_millis(50) } else { BEAT }
+    }
     /// 音柱以外，有没有东西在动
     fn lively(&self) -> bool {
         if self.prefs_motion.is_some() { return true; }
@@ -2641,7 +2651,7 @@ impl App {
             Ev::Timer(T_GLANCE) => { self.untimer(T_GLANCE); self.on_pop(|a| a.glance_show()); }
             Ev::Timer(T_PEEK) => { self.untimer(T_PEEK); self.each(|a| if std::mem::take(&mut a.dock.peek) { a.dock.dirty = true; }); }
             Ev::Born(h) => match self.refresh_soon() { Some(n) => self.born_wait.push((h, n)), None => self.born_open(h) },
-            Ev::Drag(h) => if self.cfg.wobble && !self.cfg.recording_mode && self.fx_ok() { let _ = fx::send(fx::Cmd::Drag(h)); },
+            Ev::Drag(h) => if self.cfg.wobble && !self.capture_blocked() && self.fx_ok() { let _ = fx::send(fx::Cmd::Drag(h)); },
             Ev::Shell(c, h) => {
                 if c & 0xFFFF == 1 {
                     self.no_fx.retain(|x| *x != h);
@@ -2704,6 +2714,7 @@ impl App {
                 self.draw_bars();
             }
             Ev::Timer(T_TRAY_BLINK) => self.update_tray_blink(true),
+            Ev::Timer(T_TRAY_LAYOUT) => { self.untimer(T_TRAY_LAYOUT); self.bar.dirty = true; }
             Ev::Timer(T_IME) => {
                 if !self.tray_blink.active() { self.update_tray_blink(false); }
                 crate::winkey::ui_heartbeat();
@@ -3477,12 +3488,19 @@ impl App {
 
     /// 全屏、省电、系统里关了动画时都不做窗口动画
     pub fn fx_ok(&self) -> bool {
-        if taskbar::safe_graphics() { return false; }
+        if !self.motion_available() { return false; }
         let mut on = windows::core::BOOL(1);
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
-        on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()
+        on.as_bool()
     }
-    pub fn genie_ok(&self) -> bool { !self.cfg.recording_mode && self.cfg.genie_enabled() && self.fx_ok() }
+    fn motion_available(&self) -> bool {
+        !taskbar::safe_graphics() && !self.game.active && !self.any_full() && !sys::saver()
+    }
+    pub(crate) fn island_motion_ok(&self) -> bool {
+        self.cfg.isle_motion && self.motion_available()
+    }
+    fn capture_blocked(&self) -> bool { self.cfg.recording_mode || self.capture_paused == Some(true) }
+    pub fn genie_ok(&self) -> bool { !self.capture_blocked() && self.cfg.genie_enabled() && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
         if self.cfg.genie_min && self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         tasks::minimize(h);
@@ -3743,6 +3761,16 @@ mod tests {
         assert_eq!(p5.pending.get(&key), Some(&vec![toolbar, sensor]));
     }
 
+    #[test]
+    fn game_meter_only_follows_visible_island() {
+        for full in [false, true] {
+            assert!(super::live_meter(true, false, full, true, false, true));
+            assert!(!super::live_meter(true, false, full, true, true, false));
+            assert!(!super::live_meter(true, true, full, true, false, true));
+            assert!(!super::live_meter(false, false, full, true, false, true));
+        }
+        assert!(super::live_meter(true, false, false, false, true, false));
+    }
     #[test]
     fn fullscreen_view_blocks_its_overlays_but_not_other_views() {
         let toast = Kind::Toast(crate::notify::Note { pid: 0, id: 1, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), time: 0 });

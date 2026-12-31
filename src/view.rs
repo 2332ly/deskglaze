@@ -169,7 +169,8 @@ pub fn is_shell(class: &str) -> bool {
 fn auxiliary(class: &str, ex: u32, desktop_owner: bool) -> bool {
     // 壁纸可能由第三方进程嵌在 WorkerW 下。不要按进程、标题或单个 TOOLWINDOW 标记排除游戏。
     desktop_owner || crate::gfx::transient(class)
-        || matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MultitaskingViewFrame" | "TaskSwitcherWnd")
+        || matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MultitaskingViewFrame" | "TaskSwitcherWnd" | "TXMiniSkin")
+        || class.starts_with("HwndWrapper[") && ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TOOLWINDOW.0 != 0
         || ex & WS_EX_NOACTIVATE.0 != 0 && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0
         || ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_LAYERED.0 != 0
 }
@@ -180,6 +181,7 @@ pub(crate) struct FullWindow {
     id: isize,
     own: bool,
     aux: bool,
+    wpf: bool,
     zoomed: bool,
     rect: Option<RECT>,
 }
@@ -191,28 +193,34 @@ impl FullWindow {
             let root = GetAncestor(h, GA_ROOTOWNER);
             let desktop = h == GetShellWindow() || h == GetDesktopWindow()
                 || root != h && !root.0.is_null() && desktop_class(&tasks::class_of(root));
-            let aux = auxiliary(&tasks::class_of(h), GetWindowLongW(h, GWL_EXSTYLE) as u32, desktop);
+            let class = tasks::class_of(h);
+            let aux = auxiliary(&class, GetWindowLongW(h, GWL_EXSTYLE) as u32, desktop);
+            let wpf = class.starts_with("HwndWrapper[");
             let own = taskbar::pid_of(h) == std::process::id();
             let mut r = RECT::default();
             let visible = !aux && !own && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
                 && GetWindowRect(h, &mut r).is_ok() && tasks::cloaked(h) == 0 && !crate::fx::is_faded(h);
-            Self { id: h.0 as isize, own, aux, zoomed: IsZoomed(h).as_bool(), rect: visible.then_some(r) }
+            Self { id: h.0 as isize, own, aux, wpf, zoomed: IsZoomed(h).as_bool(), rect: visible.then_some(r) }
         }
     }
 
     fn fills(&self, screen: RECT, allow_maximized: bool) -> bool {
         !self.own && !self.aux && (!self.zoomed || allow_maximized)
-            && self.rect.is_some_and(|r| covers(r, screen, self.zoomed))
+            && self.rect.is_some_and(|r| covers(r, screen, self.zoomed) && (!self.wpf || r == screen))
     }
 }
+
+fn root_at(p: POINT) -> isize { unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) }.0 as isize }
 
 /// 只在旧全屏窗口仍占据该屏、并且有实际可见区域时保持避让。
 fn still_full(w: &FullWindow, s: RECT, allow_maximized: bool, root_at: impl Fn(POINT) -> isize) -> bool {
     if !w.fills(s, allow_maximized) { return false; }
     let (width, height) = (s.right - s.left, s.bottom - s.top);
-    [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].iter().any(|(x, y)| {
+    // WPF 透明宿主的外框有时占满整屏，实际只显示一个小组件。普通电影/游戏沿用原有判定。
+    let need = if w.wpf { 3 } else { 1 };
+    [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].into_iter().filter(|(x, y)| {
         root_at(POINT { x: s.left + width * x / 4, y: s.top + height * y / 4 }) == w.id
-    })
+    }).take(need).count() == need
 }
 
 /// 窗口正铺满它所在的整块屏
@@ -404,12 +412,12 @@ impl App {
         // 只让主动唤出的本屏面板打断全屏，避免多屏下沿用上一轮的 full_win。
         if self.dock.panel_game != 0 && (self.dock.panel_game == h || front.own && self.is_pop(h)) { return 0; }
         let allow_maximized = !maximized_can_fill(&self.cfg);
-        if front.fills(self.screen, allow_maximized) { return h; }
+        if front.fills(self.screen, allow_maximized) && (!front.wpf || still_full(front, self.screen, allow_maximized, root_at)) { return h; }
         // 焦点去了别的屏，保留本屏真正的全屏视频。旧句柄也要重新检查，不能只看窗口大小。
         let k = self.full_win;
         if self.rest.is_empty() || k == 0 || k == h || !front.aux && mon_of(h) == self.mon { return 0; }
         let old = FullWindow::read(tasks::hw(k));
-        if still_full(&old, self.screen, allow_maximized, |p| unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) }.0 as isize) { k } else { 0 }
+        if still_full(&old, self.screen, allow_maximized, root_at) { k } else { 0 }
     }
 
     /// 打开或切到别的应用前调用：收起开始菜单，再从铺满屏幕的游戏手里接过焦点
@@ -543,6 +551,20 @@ mod tests {
         }
         assert!(auxiliary("overlay", WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0, false));
         assert!(auxiliary("overlay", WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0, false));
+    }
+
+    #[test]
+    fn secondary_desktop_helpers_do_not_claim_the_display() {
+        let s = RECT { left: 2880, top: 312, right: 4800, bottom: 1392 };
+        let class = "HwndWrapper[DefaultDomain;;test]";
+        assert!(auxiliary("TXMiniSkin", 0, false));
+        assert!(auxiliary(class, WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0, false));
+        assert!(!auxiliary(class, 0, false));
+        let mut w = FullWindow { id: 7, wpf: true, rect: Some(s), ..Default::default() };
+        assert!(!still_full(&w, s, true, |p| if p.x == 3840 { 7 } else { 1 }));
+        assert!(still_full(&w, s, true, |_| 7));
+        w.rect = Some(RECT { left: 0, top: 0, right: 4800, bottom: 1920 });
+        assert!(!w.fills(s, true));
     }
 
     #[test]
