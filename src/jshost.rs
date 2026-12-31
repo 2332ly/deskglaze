@@ -127,7 +127,7 @@ type Answer = Result<(u16, String), String>;
 // ---------- base64 与通用 WM_COPYDATA ----------
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn b64_encode(b: &[u8]) -> String {
+pub(crate) fn b64_encode(b: &[u8]) -> String {
     let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
         let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
@@ -148,7 +148,7 @@ fn b64_val(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-fn b64_decode(s: &str, max: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn b64_decode(s: &str, max: usize) -> Result<Vec<u8>, String> {
     if s.len() > max.saturating_mul(4) / 3 + 1024 {
         return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB"));
     }

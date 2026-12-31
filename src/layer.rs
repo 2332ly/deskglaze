@@ -266,7 +266,7 @@ impl Layer {
         self.surf.patch(RECT { left: 0, top: 0, right: 1, bottom: 1 }, |px, _| px.fill(0));
         (self.dirty, self.reel) = (true, Reel::default());
     }
-    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some(), self.size) { if self.takes_files{crate::drop::watch(s.hwnd,crate::drop::Accept::Files);} (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
+    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some(), self.size) { if self.takes_files && self.hit { crate::drop::watch(s.hwnd, crate::drop::Accept::Files); } (self.surf, self.dirty, self.reel) = (s, true, Reel::default()); } }
     /// 换到缩放不同的屏
     fn fit(&mut self, g: &Gfx, scale: f32) {
         if self.surf.scale == scale && !self.stale { return; }
@@ -359,6 +359,8 @@ struct Scene {
     cfg: crate::config::Config,
     layer_due: bool,
     layer_schedule: Schedule,
+    cover_px: Option<(u64, u32, Vec<u8>)>,
+    cover_bmp: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -382,7 +384,7 @@ impl Window {
         RECT { left: self.x, top: self.y, right: self.x.saturating_add(self.w), bottom: self.y.saturating_add(self.h) }
     }
 }
-pub struct Remote { pub plug: String, window: Window, pick: Option<Instant> }
+pub struct Remote { pub plug: String, window: Window, pick: Option<Instant>, covered: bool }
 impl std::ops::Deref for Remote { type Target = Window; fn deref(&self) -> &Window { &self.window } }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Notice {
@@ -461,21 +463,22 @@ impl App {
         if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
         let ([basic, parts, names], layout) = self.plugins.layer_needs();
-        self.layer_watch.windows = layout;
-        if !layout {
+        let need_cov = self.needs_audio_cover();
+        self.layer_watch.windows = layout || need_cov;
+        if !self.layer_watch.windows {
             self.layer_watch.sampled = None;
             self.layer_watch.bounds.clear();
         }
-        if !basic && !parts && !names { return; }
-        self.publish_displays();
-        // 老插件收到的和以前一样；要名字的另写一份
-        let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
-        // 只动 Dock 或顶栏时复用窗口边界；所有屏幕共用同一次 Z 序和 DWM 查询。
         let at = Instant::now();
         if self.layer_watch.needs_bounds(at) {
             self.layer_watch.bounds = self.window_bounds();
             self.layer_watch.sampled = Some(at);
         }
+        if self.layer_cover() { self.anim(); }
+        if !basic && !parts && !names { return; }
+        self.publish_displays();
+        // 老插件收到的和以前一样；要名字的另写一份
+        let now = [if basic { self.space(0) } else { String::new() }, if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
         let wins = if layout { self.space_wins() } else { String::new() };
         // 要看所有屏的插件：主位在前，其余从左到右
         let mut areas = vec![];
@@ -495,6 +498,59 @@ impl App {
     pub(crate) fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
         self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.live.has(&l.plug));
+        for id in born {
+            self.plugins.push_cover_for(&id);
+        }
+    }
+    fn needs_audio_cover(&self) -> bool {
+        self.layers.iter().any(|l| l.shown && l.deep && self.plugins.list.iter().any(|p| p.id == l.plug && p.on && !p.js.is_empty() && p.may("spectrum") && p.ext.platform_has_spectrum()))
+    }
+    /// 检测各可见图层的完全遮挡状态，翻转时发送 layer cover 事件并返回是否有变化
+    pub(crate) fn layer_cover(&mut self) -> bool {
+        let want_audio = self.needs_audio_cover();
+        let any_covered = self.layers.iter().any(|l| l.covered);
+        if !want_audio && !any_covered { return false; }
+        let front_rects: Vec<RECT> = if want_audio { self.layer_watch.bounds.iter().map(|&(_, _, r)| r).collect() } else { Vec::new() };
+        let game = self.game.game_first;
+        let mut flipped = false;
+        let mut events = vec![];
+        let fulls: Vec<bool> = self.layers.iter().map(|l| self.layer_spot(&l.screen).is_some_and(|s| s.full)).collect();
+        for (l, screen_full) in self.layers.iter_mut().zip(fulls) {
+            if !l.shown { continue; }
+            let tracks = l.deep && self.plugins.list.iter().any(|p| p.id == l.plug && p.on && !p.js.is_empty() && p.may("spectrum") && p.ext.platform_has_spectrum());
+            let now_cov = if game || screen_full {
+                tracks
+            } else if tracks {
+                rect_covered_by_front(l.bounds(), &front_rects)
+            } else {
+                false
+            };
+            if now_cov != l.covered {
+                l.covered = now_cov;
+                flipped = true;
+                events.push((l.plug.clone(), format!("{{\"name\":{},\"type\":\"cover\",\"covered\":{now_cov}}}", crate::live::quote(&l.name))));
+            }
+        }
+        for (plug, data) in events {
+            self.plugins.live.event(&plug, "layer", &data);
+        }
+        flipped
+    }
+    /// 返回“至少有 1 块可见图层且全部被遮挡”的精细频谱订阅插件 ID
+    pub fn occluded_audio_plugins(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for p in &self.plugins.list {
+            if !p.on || p.js.is_empty() || !p.may("spectrum") { continue; }
+            if !p.ext.platform_has_spectrum() { continue; }
+            let mut any_shown = false;
+            let mut any_vis = false;
+            for l in self.layers.iter().filter(|l| l.plug == p.id && l.shown) {
+                any_shown = true;
+                if !l.covered { any_vis = true; break; }
+            }
+            if any_shown && !any_vis { out.insert(p.id.clone()); }
+        }
+        out
     }
 
     /// 顶栏上的各块：(键, 是什么, 名字, 相对顶栏的位置)
@@ -618,7 +674,7 @@ impl App {
                             }
                         }
                         if let Some(l) = prev { l.window = w; }
-                        else { self.layers.push(Remote { plug: id.clone(), window: w, pick: None }); }
+                        else { self.layers.push(Remote { plug: id.clone(), window: w, pick: None, covered: false }); }
                     }
                 }
                 Notice::Menu(name, x, y) => {
@@ -640,6 +696,12 @@ impl App {
             }
         }
         if !raised.is_empty() { self.raise_sensors(raised); }
+        if self.needs_audio_cover() && !self.layer_watch.windows {
+            self.layer_watch.windows = true;
+            self.layer_watch.bounds = self.window_bounds();
+            self.layer_watch.sampled = Some(Instant::now());
+        }
+        if self.layer_cover() { self.anim(); }
     }
 
     pub(crate) fn raise_top_layers(&self, chrome: &Surface, _: &mut Vec<Obstruction>) {
@@ -984,6 +1046,18 @@ impl Scene {
             } else { 0 };
             let pick = l.pick.is_some();
             let alpha = (l.opacity * 255.).round() as u8;
+            let cover = if canvas::uses_cover(&l.draw) {
+                if let Some((rev, sz, ref px)) = self.cover_px {
+                    if self.cover_bmp.as_ref().map(|c| c.0) != Some(rev) {
+                        self.cover_bmp = Some((rev, self.g.bitmap(sz, px)));
+                    }
+                } else {
+                    self.cover_bmp = None;
+                }
+                self.cover_bmp.as_ref().and_then(|c| c.1.as_ref())
+            } else {
+                None
+            };
             let draw = |g: &Gfx| {
                 if let Some(r) = glass {
                     // 明确指定材质时，整套风格的描边、渐变等不再覆盖它。
@@ -991,7 +1065,7 @@ impl Scene {
                     else { g.plate(full, r, look); }
                 }
                 g.ink.set(ink);
-                g.transformed(full,l.zoom,l.rotation,||canvas::draw(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None }));
+                g.transformed(full,l.zoom,l.rotation,||canvas::draw_with_cover(g, full, 1.0, s, &l.draw, |f, n| match pic(f, n) { AppIcon::Ready(b) => Some(b), _ => None }, cover));
                 g.ink.set(0);
                 if pick {
                     let r = glass.unwrap_or(12.0);

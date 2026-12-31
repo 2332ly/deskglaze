@@ -1547,6 +1547,9 @@ impl App {
             self.plugins.meter=meter.then_some([u16::MAX;5]);
         }
         crate::beat::want(run || meter, self.game.game_first);
+        let hidden = self.occluded_audio_plugins();
+        let paused_fft = self.game.game_first || self.full || saver;
+        crate::beat::want_fft(self.plugins.audio_req(self.hz, &hidden, paused_fft), self.ctl.0 as isize);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq_off(); }
@@ -3488,6 +3491,14 @@ impl App {
             NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}
             NOTE_SHELF => self.isle_gone(),
             NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
+            NOTE_AUDIO => {
+                if let Some(spec) = crate::beat::take_spectrum() {
+                    let hidden = self.occluded_audio_plugins();
+                    let paused_fft = self.game.game_first || self.full || sys::saver();
+                    self.plugins.spectrum_detail(&spec, &hidden, paused_fft);
+                    crate::beat::recycle_spectrum(spec);
+                }
+            }
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
             NOTE_BLUETOOTH => self.on_pop(|a| {

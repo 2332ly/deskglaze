@@ -248,6 +248,10 @@ pub struct Gfx {
     pub ink: std::cell::Cell<u8>,
     /// 液态玻璃的渐变画刷（表面、边缘），首次使用时创建
     grads: std::cell::OnceCell<Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>>,
+    /// 圆头圆角描边样式（与渲染目标无关，首次使用时创建）
+    round_stroke: std::cell::OnceCell<Option<ID2D1StrokeStyle>>,
+    /// 通用画布线性渐变画刷缓存（按色标哈希复用，revive 时清空）
+    lin_grads: RefCell<Vec<(u64, ID2D1LinearGradientBrush)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
     /// 边缘折射位图，尺寸位置不变时复用
@@ -300,7 +304,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -316,6 +320,7 @@ impl Gfx {
             self.brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
             (self.rt, self.soft, self.gpu, self.kind) = (rt, soft, gpu, kind);
             self.grads = Default::default();
+            self.lin_grads.borrow_mut().clear();
             *self.lens.borrow_mut() = None;
             self.clips.borrow_mut().clear();
         }
@@ -509,6 +514,230 @@ impl Gfx {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
             }
         }
+    }
+    fn round_cap_style(&self) -> Option<&ID2D1StrokeStyle> {
+        self.round_stroke.get_or_init(|| unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            self.d2d.CreateStrokeStyle(&props, None).ok()
+        }).as_ref()
+    }
+    fn linear_brush(&self, r: R, angle_deg: f32, stops: &[(f32, C)]) -> Option<ID2D1LinearGradientBrush> {
+        if stops.len() < 2 || stops.len() > 4 { return None; }
+        let rad = angle_deg.to_radians();
+        let (ux, uy) = (rad.cos(), rad.sin());
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let proj = (r.w * 0.5 * ux.abs() + r.h * 0.5 * uy.abs()).max(0.5);
+        let p0 = Vector2 { X: cx - ux * proj, Y: cy - uy * proj };
+        let p1 = Vector2 { X: cx + ux * proj, Y: cy + uy * proj };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u32| { *h = (*h ^ v as u64).wrapping_mul(0x100_0000_01b3); };
+        mix(&mut h, stops.len() as u32);
+        for &(pos, c) in stops {
+            mix(&mut h, pos.to_bits());
+            mix(&mut h, c.r.to_bits());
+            mix(&mut h, c.g.to_bits());
+            mix(&mut h, c.b.to_bits());
+            mix(&mut h, c.a.to_bits());
+        }
+        unsafe {
+            let mut cache = self.lin_grads.borrow_mut();
+            if let Some((_, br)) = cache.iter().find(|(k, _)| *k == h) {
+                br.SetStartPoint(p0);
+                br.SetEndPoint(p1);
+                return Some(br.clone());
+            }
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p1 };
+            let mut ds = [D2D1_GRADIENT_STOP::default(); 4];
+            for (i, &(position, color)) in stops.iter().enumerate() {
+                ds[i] = D2D1_GRADIENT_STOP { position, color };
+            }
+            let col = self.rt.CreateGradientStopCollection(&ds[..stops.len()], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let br = self.rt.CreateLinearGradientBrush(&props, None, &col).ok()?;
+            if cache.len() >= 96 { cache.clear(); }
+            cache.push((h, br.clone()));
+            Some(br)
+        }
+    }
+    fn with_rot(&self, (cx, cy): (f32, f32), deg: f32, f: impl FnOnce()) {
+        let rot = deg.rem_euclid(360.0);
+        if rot <= 0.01 || rot >= 359.99 { return f(); }
+        let mut old = Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut old);
+            let rad = rot.to_radians();
+            let (c, sn) = (rad.cos(), rad.sin());
+            let (m11, m12, m21, m22) = (c, sn, -sn, c);
+            let (m31, m32) = (cx - cx * m11 - cy * m21, cy - cx * m12 - cy * m22);
+            self.rt.SetTransform(&Matrix3x2 {
+                M11: m11 * old.M11 + m12 * old.M21,
+                M12: m11 * old.M12 + m12 * old.M22,
+                M21: m21 * old.M11 + m22 * old.M21,
+                M22: m21 * old.M12 + m22 * old.M22,
+                M31: m31 * old.M11 + m32 * old.M21 + old.M31,
+                M32: m31 * old.M12 + m32 * old.M22 + old.M32,
+            });
+            f();
+            self.rt.SetTransform(&old);
+        }
+    }
+    pub fn fill_grad(&self, r: R, rad: f32, angle_deg: f32, stops: &[(f32, C)]) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        self.fill_grad_raw(r, rad, angle_deg, stops);
+    }
+    fn fill_grad_raw(&self, r: R, rad: f32, angle_deg: f32, stops: &[(f32, C)]) {
+        let Some(br) = self.linear_brush(r, angle_deg, stops) else { return };
+        unsafe {
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), &br); }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &br); }
+        }
+    }
+    fn fill_raw(&self, r: R, rad: f32, c: C) {
+        unsafe {
+            let br = self.br(c);
+            if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), br); }
+            else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, br); }
+        }
+    }
+    pub fn circle_grad(&self, x: f32, y: f32, r: f32, angle_deg: f32, stops: &[(f32, C)]) {
+        let bb = R::new(x - r, y - r, 2.0 * r, 2.0 * r);
+        if self.dry.get() || r <= 0.0 || self.out(bb, 1.0) { return; }
+        let Some(br) = self.linear_brush(bb, angle_deg, stops) else { return };
+        unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, &br); }
+    }
+    pub fn rrect_passes(&self, cx: f32, cy: f32, w: f32, h: f32, deg: f32, max_glow: f32, f: impl FnOnce(&dyn Fn(f32, f32, f32, C, Option<(f32, &[(f32, C)])>))) {
+        if self.dry.get() || w <= 0.0 || h <= 0.0 { return; }
+        let reach = (w + max_glow * 2.0).hypot(h + max_glow * 2.0) * 0.5 + 1.0;
+        if self.out(R::new(cx - reach, cy - reach, reach * 2.0, reach * 2.0), 1.0) { return; }
+        self.with_rot((cx, cy), deg, || {
+            let draw_one = |pw: f32, ph: f32, rd: f32, c: C, grad: Option<(f32, &[(f32, C)])>| {
+                let r = R::new(cx - pw * 0.5, cy - ph * 0.5, pw, ph);
+                if let Some((a, stops)) = grad { self.fill_grad_raw(r, rd, a, stops); }
+                else { self.fill_raw(r, rd, c); }
+            };
+            f(&draw_one);
+        });
+    }
+    pub fn line_ex(&self, a: (f32, f32), b: (f32, f32), w: f32, round_cap: bool, c: C, grad: Option<(f32, &[(f32, C)])>) {
+        if self.dry.get() { return; }
+        let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+        let bb = R::new(x0, y0, (a.0.max(b.0) - x0).max(1.0), (a.1.max(b.1) - y0).max(1.0));
+        if self.out(bb, w) { return; }
+        let st = if round_cap { self.round_cap_style() } else { None };
+        unsafe {
+            if let Some((deg, stops)) = grad {
+                if let Some(br) = self.linear_brush(bb, deg, stops) {
+                    self.rt.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, &br, w, st);
+                    return;
+                }
+            }
+            self.rt.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, self.br(c), w, st);
+        }
+    }
+    fn pts_bounds(v: &[(f32, f32)], extra_y: Option<f32>) -> R {
+        let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+        let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+        for &(x, y) in v { x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y); }
+        if let Some(by) = extra_y { y0 = y0.min(by); y1 = y1.max(by); }
+        R::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+    }
+    pub fn poly_ex(&self, v: &[(f32, f32)], w: f32, round_cap: bool, c: C, grad: Option<(f32, &[(f32, C)])>) {
+        if self.dry.get() || v.len() < 2 { return; }
+        let bb = Self::pts_bounds(v, None);
+        if self.out(bb, w) { return; }
+        let at = |p: &(f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        let st = if round_cap { self.round_cap_style() } else { None };
+        unsafe {
+            let Ok(p) = self.d2d.CreatePathGeometry() else { return };
+            let Ok(o) = p.Open() else { return };
+            o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            for q in &v[1..] { o.AddLine(at(q)); }
+            o.EndFigure(D2D1_FIGURE_END_OPEN);
+            if o.Close().is_ok() {
+                if let Ok(g) = p.cast::<ID2D1Geometry>() {
+                    if let Some((deg, stops)) = grad {
+                        if let Some(br) = self.linear_brush(bb, deg, stops) {
+                            self.rt.DrawGeometry(&g, &br, w, st);
+                            return;
+                        }
+                    }
+                    self.rt.DrawGeometry(&g, self.br(c), w, st);
+                }
+            }
+        }
+    }
+    pub fn build_curve(&self, v: &[(f32, f32)], tension: f32, close_base_y: Option<f32>) -> Option<ID2D1Geometry> {
+        if v.len() < 2 { return None; }
+        let k = tension.clamp(0.0, 1.5) / 6.0;
+        let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        unsafe {
+            let p = self.d2d.CreatePathGeometry().ok()?;
+            let o = p.Open().ok()?;
+            if let Some(by) = close_base_y {
+                o.BeginFigure(pt(v[0].0, by), D2D1_FIGURE_BEGIN_FILLED);
+                o.AddLine(pt(v[0].0, v[0].1));
+            } else {
+                o.BeginFigure(pt(v[0].0, v[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            }
+            let last = v.len() - 1;
+            for i in 0..last {
+                let p0 = v[i.saturating_sub(1)];
+                let p1 = v[i];
+                let p2 = v[i + 1];
+                let p3 = v[(i + 2).min(last)];
+                let cp1 = pt(p1.0 + (p2.0 - p0.0) * k, p1.1 + (p2.1 - p0.1) * k);
+                let cp2 = pt(p2.0 - (p3.0 - p1.0) * k, p2.1 - (p3.1 - p1.1) * k);
+                o.AddBezier(&D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: pt(p2.0, p2.1) });
+            }
+            if let Some(by) = close_base_y {
+                o.AddLine(pt(v[last].0, by));
+                o.EndFigure(D2D1_FIGURE_END_CLOSED);
+            } else {
+                o.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            o.Close().ok()?;
+            p.cast().ok()
+        }
+    }
+    pub fn curve_fill(&self, v: &[(f32, f32)], tension: f32, base_y: f32, c: C, grad: Option<(f32, &[(f32, C)])>) {
+        if self.dry.get() || v.len() < 2 { return; }
+        let bb = Self::pts_bounds(v, Some(base_y));
+        if self.out(bb, 2.0) { return; }
+        let Some(geo) = self.build_curve(v, tension, Some(base_y)) else { return };
+        unsafe {
+            if let Some((deg, stops)) = grad {
+                if let Some(br) = self.linear_brush(bb, deg, stops) {
+                    self.rt.FillGeometry(&geo, &br, None);
+                    return;
+                }
+            }
+            self.rt.FillGeometry(&geo, self.br(c), None);
+        }
+    }
+    pub fn curve_stroke_geo(&self, geo: &ID2D1Geometry, bb: R, w: f32, c: C, grad: Option<(f32, &[(f32, C)])>) {
+        if self.dry.get() { return; }
+        let st = self.round_cap_style();
+        unsafe {
+            if let Some((deg, stops)) = grad {
+                if let Some(br) = self.linear_brush(bb, deg, stops) {
+                    self.rt.DrawGeometry(geo, &br, w, st);
+                    return;
+                }
+            }
+            self.rt.DrawGeometry(geo, self.br(c), w, st);
+        }
+    }
+    pub fn curve_bounds(v: &[(f32, f32)], extra_y: Option<f32>) -> R { Self::pts_bounds(v, extra_y) }
+    pub fn image_round_rot(&self, b: &ID2D1Bitmap, r: R, rad: f32, deg: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        self.with_rot((r.x + r.w * 0.5, r.y + r.h * 0.5), deg, || self.image_round(b, r, rad));
     }
     /// 圆角图片
     pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
