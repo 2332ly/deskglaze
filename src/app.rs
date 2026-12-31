@@ -40,6 +40,7 @@ pub const T_ISLE: usize = 12;
 pub const T_FLASH: usize = 13;
 pub const T_ANIM: usize = 14;
 pub const T_STATUS: usize = 15;
+const T_NET_RECHECK: usize = 100;
 pub const T_WARM: usize = 16;
 /// 刚关掉的应用面板留着的缓存到期
 pub const T_SPARE: usize = 97;
@@ -2836,11 +2837,14 @@ impl App {
                 self.untimer(T_STATUS);
                 self.status_due = false;
                 sys::net_async(self.ctl);
+                // 网卡、媒体和路由的通知可能先于驱动状态更新，变化结束后再核对一次。
+                self.timer(T_NET_RECHECK, 1200);
                 self.st.battery = sys::battery();
                 self.st.desks = sys::desktops();
                 self.draw_bars();
                 self.plugins.tell("desktop",None,"{}");
             }
+            Ev::Timer(T_NET_RECHECK) => { self.untimer(T_NET_RECHECK); sys::net_async(self.ctl); }
             // 提前备好应用面板的缓存，第一次打开也不用等
             Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true, self.launcher_pixels()); } }
             Ev::Timer(T_SPARE) => self.icons.spare_drop(),
@@ -2918,6 +2922,7 @@ impl App {
                 self.redraw_all();
             }
             Ev::Power => {
+                self.timer(T_NET_RECHECK, 1200);
                 self.layer_changed(false);
                 self.anim();
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
@@ -3318,7 +3323,13 @@ impl App {
             NOTE_STATUS => if !self.status_due { self.status_due = true; self.timer(T_STATUS, 80); },
             NOTE_NET => {
                 let n = *sys::NET.lock().unwrap();
-                if n != self.st.net { self.st.net = n; self.plugins.tell("network",None,"{}"); self.draw_bars(); self.isle_net(n); }
+                if n != self.st.net {
+                    self.st.net = n;
+                    self.plugins.tell("network",None,"{}");
+                    self.draw_bars();
+                    self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
+                    self.isle_net(n);
+                }
             }
             NOTE_NICS => self.draw_prefs(),
             NOTE_VOLUME => {
