@@ -1,7 +1,8 @@
-// Compiled only for manifests declaring API 11. Keep state private to this instance.
+// Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,call,rpc,on,toBytes}=api;
+const {desk,n,i,call,rpc,on,toBytes}=api;
+const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
   return v;
@@ -45,16 +46,36 @@ desk.on('@notifySound',({file})=>desk.sound.play(file).catch(console.warn));
 const watch=new Set(['system.lock','system.unlock','system.resume','system.suspend','app.started','app.closed',
   'fullscreen.changed','idle.changed','clipboard.changed','device.connected','device.disconnected','dock.itemClicked',
   'dock.itemHovered','calendar.changed','spectrum','drop','plugins.changed']);
+const listen=desk.on;
 const specSubs=new Set();
-let specOff=null;
+const pendingWatches=new Map();
+// 只重试尚未同步的最新配置。晚到的失败不能把新订阅撤掉，退订也不能在队列满时丢失。
+function syncWatch(name,enabled,opts={}) {
+  const prev=pendingWatches.get(name);
+  if(prev)clearTimeout(prev.timer);
+  const state={delay:60};
+  pendingWatches.set(name,state);
+  const send=()=>rpc('watch',{name,enabled,...opts}).then(()=>{
+    if(pendingWatches.get(name)===state)pendingWatches.delete(name);
+  },e=>{
+    if(pendingWatches.get(name)!==state)return;
+    if(['too many requests','host queue or payload limit','host timeout'].includes(e.message)){
+      state.timer=setTimeout(send,state.delay);
+      state.delay=Math.min(2000,state.delay*2);
+    }else{
+      pendingWatches.delete(name);
+      console.warn(e);
+    }
+  });
+  send();
+}
 const specNum=(v,lo,hi,def)=>{
   if(v==null)return def;
   const x=Number(v);
   return Number.isFinite(x)?Math.max(lo,Math.min(hi,Math.round(x))):def;
 };
 const downBands=(src,n)=>{
-  if(src.length===n)return src;
-  if(src.length<n)return src.slice();
+  if(src.length<=n)return src.slice();
   const out=new Array(n);
   for(let i=0;i<n;i++){
     const a=Math.floor(i*src.length/n);
@@ -76,52 +97,53 @@ const onSpecEvent=d=>{
     wave=new Array(wl);
     for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
   }
-  for(const s of specSubs){
-    if(!d.silent&&now-s.lastAt<1000/s.fps-2)continue;
-    s.lastAt=now;
-    s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave:[]});
+  for(const s of [...specSubs]){
+    if(!specSubs.has(s)||bl<s.bands||(!d.silent&&now+2<s.due))continue;
+    const gap=1000/s.fps;
+    s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
+    try{
+      const result=s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave.slice():[]});
+      if(result?.then)Promise.resolve(result).catch(n.fail);
+    }catch(e){n.fail(e);}
   }
 };
-const syncSpec=()=>{
-  if(!specSubs.size){
-    if(specOff){specOff();specOff=null;}
-    rpc('watch',{name:'spectrum.detail',enabled:false}).catch(console.warn);
-    return;
-  }
-  if(!specOff)specOff=listen('spectrum.detail',onSpecEvent);
+if(api12)listen('spectrum.detail',onSpecEvent);
+function syncSpec(){
   let bands=8,fps=1,wave=false;
-  for(const s of specSubs){if(s.bands>bands)bands=s.bands;if(s.fps>fps)fps=s.fps;if(s.wave)wave=true;}
-  return rpc('watch',{name:'spectrum.detail',enabled:true,bands,fps,wave});
-};
-const listen=desk.on;
-const watchSpectrum=(opts,fn)=>{
+  for(const s of specSubs){bands=Math.max(bands,s.bands);fps=Math.max(fps,s.fps);wave||=s.wave;}
+  syncWatch('spectrum.detail',specSubs.size>0,{bands,fps,wave});
+}
+function watchSpectrum(opts,fn){
+  if(!api12)throw Error('requires API 12');
+  if(!desk.permissions.includes('spectrum'))throw Error('permission denied');
+  if(typeof fn!=='function')throw TypeError('function expected');
   const sub={
-    bands:specNum(opts?.bands,8,256,64),
-    fps:specNum(opts?.fps,1,60,60),
-    wave:!!opts?.wave,
-    lastAt:0,
-    fn,
+    bands:specNum(opts?.bands,8,256,64), fps:specNum(opts?.fps,1,60,60),
+    wave:!!opts?.wave&&desk.permissions.includes('waveform'), due:0, fn
   };
   specSubs.add(sub);
-  let active=true;
-  const stop=()=>{if(!active)return;active=false;specSubs.delete(sub);syncSpec();};
-  syncSpec()?.catch?.(e=>{console.warn(e);stop();});
-  return stop;
-};
+  syncSpec();
+  return ()=>{if(specSubs.delete(sub))syncSpec();};
+}
 desk.on=(name,a,b)=>{
-  if(name==='spectrum'&&a&&typeof a==='object'&&typeof b==='function')return watchSpectrum(a,b);
-  const fn=typeof a==='function'?a:b;
-  const first=!on.get(name)?.length, off=listen(name,fn);
-  const set=enabled=>rpc('watch',{name,enabled}).catch(console.warn);
-  if(first&&watch.has(name))set(true);
+  if(name==='spectrum'&&a&&typeof a==='object')return watchSpectrum(a,b);
+  const snapshot=name==='media.progress'||name==='layer.visibility';
+  if(snapshot){
+    if(!api12)throw Error('requires API 12');
+    if(!desk.permissions.includes(name==='media.progress'?'media':'layer'))throw Error('permission denied');
+  }
+  const first=!on.get(name)?.length, off=listen(name,a);
+  if(snapshot||(first&&watch.has(name)))syncWatch(name,true);
   let active=true;
-  return ()=>{if(!active)return;active=false;off();if(watch.has(name)&&!on.get(name)?.length)set(false);};
+  return ()=>{
+    if(!active)return;
+    active=false;
+    off();
+    if((snapshot||watch.has(name))&&!on.get(name)?.length)syncWatch(name,false);
+  };
 };
-desk.media.onSpectrum=(a,b)=>{
-  if(typeof a==='function')return desk.on('spectrum',a);
-  if(typeof b!=='function')throw TypeError('function expected');
-  return watchSpectrum(a,b);
-};
+desk.media.onSpectrum=(a,b)=>typeof a==='function'?desk.on('spectrum',a):watchSpectrum(a,b);
+if(api12)desk.media.onProgress=fn=>desk.on('media.progress',fn);
 const expose=desk.plugins.expose;
 desk.plugins.expose=(name,allow,handler,version=1)=>{
   key(name);
@@ -290,6 +312,7 @@ desk.layer.animate=(name,target,opts={})=>{
     return Object.fromEntries(keys.map(a=>[a,start[a]+(target[a]-start[a])*k]));
   });
 };
+if(api12)desk.layer.onVisibility=fn=>desk.on('layer.visibility',fn);
 desk.animation={cancel,sprite(name,{image,columns,rows=1,fps=12,loop=false}){
   const count=columns*rows,s=states.get(name);
   if(!s?.w||!s.h||!Number.isInteger(count)||count<1||count>1024||!Number.isInteger(rows)||!Number.isInteger(columns)||rows<1||columns<1||columns>64||rows>64)throw Error('sprite dimensions');

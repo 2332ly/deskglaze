@@ -136,17 +136,16 @@ fn paint(s: &str) -> Option<Paint> {
 }
 
 fn op(s: &str) -> Option<Op> {
-    let mut r = s.trim_ascii();
+    let mut r = s;
+    let ascii = s.is_ascii();
     // 取下一个词；剩下的原样留着，text 的文字里可以有空格
     let mut word = || {
-        let b = r.as_bytes();
-        let mut s0 = 0usize;
-        while s0 < b.len() && b[s0].is_ascii_whitespace() { s0 += 1; }
-        let mut e = s0;
-        while e < b.len() && !b[e].is_ascii_whitespace() { e += 1; }
-        let tok = &r[s0..e];
-        r = &r[e..];
-        (e > s0).then_some(tok)
+        let t = if ascii { r.trim_ascii_start() } else { r.trim_start() };
+        let end = if ascii { t.as_bytes().iter().position(u8::is_ascii_whitespace) }
+            else { t.find(char::is_whitespace) }.unwrap_or(t.len());
+        let (token, rest) = t.split_at(end);
+        r = rest;
+        (!token.is_empty()).then_some(token)
     };
     fn num(s: Option<&str>) -> Option<f32> { s?.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-4000.0, 4000.0)) }
     fn glow_of(s: Option<&str>) -> f32 { s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 24.0)).unwrap_or(0.0) }
@@ -162,12 +161,9 @@ fn op(s: &str) -> Option<Op> {
             Op::RectEx(a, p, g)
         }
         "rrect" => {
-            let mut a = nums!(6);
-            a[5] = 0.0;
-            let mut rr = s.trim();
-            let mut tok = || { let t = rr.trim_start(); let e = t.find(char::is_whitespace).unwrap_or(t.len()); rr = &t[e..]; (e > 0).then_some(&t[..e]) };
-            for _ in 0..6 { tok()?; }
-            a[5] = tok()?.parse::<f64>().ok().filter(|n| n.is_finite()).map(|d| d.rem_euclid(360.0) as f32)?;
+            let mut a = [0.0; 6];
+            a[..5].copy_from_slice(&nums!(5));
+            a[5] = word()?.parse::<f64>().ok().filter(|n| n.is_finite()).map(|d| d.rem_euclid(360.0) as f32)?;
             let p = paint(word()?)?;
             let g = glow_of(word());
             Op::RRect(a, p, g)
@@ -452,7 +448,7 @@ pub fn draw_with_cover(
                 }
                 if *w > 0.0 {
                     let gs = if *glow > 0.0 { *glow * k } else { 0.0 };
-                    let bb = Gfx::curve_bounds(&pts_buf, None);
+                    let bb = Gfx::curve_bounds(&pts_buf, *tension, None);
                     if !g.out(bb, sw + gs * 1.4) {
                         if let Some(geo) = g.build_curve(&pts_buf, *tension, None) {
                             if gs > 0.0 {
@@ -636,7 +632,7 @@ pub fn draw_with_cover(
                 }
                 if *w > 0.0 {
                     let gs = if *glow > 0.0 { *glow * k } else { 0.0 };
-                    let bb = Gfx::curve_bounds(&pts_buf, None);
+                    let bb = Gfx::curve_bounds(&pts_buf, *tension, None);
                     if !g.out(bb, sw + gs * 1.4) {
                         if let Some(geo) = g.build_curve(&pts_buf, *tension, None) {
                             if gs > 0.0 {
@@ -694,6 +690,11 @@ mod tests {
     }
     #[test]
     fn api12_ops_and_paints() {
+        assert_eq!(parse("　circle　5\u{a0}5 2 fg"), parse("circle 5 5 2 fg"));
+        let pts = [(0., 100.), (5., 0.), (10., 0.), (15., 100.)];
+        assert!(Gfx::curve_bounds(&pts, 1.5, None).y <= -25.);
+        let fill = Gfx::curve_bounds(&pts, 1.5, Some(130.));
+        assert!(fill.y <= -25. && fill.y + fill.h >= 130.);
         assert_eq!(ink_alpha("accent@0.5"), Some((Ink::Accent, 0.5)));
         assert_eq!(ink_alpha("fg@9"), Some((Ink::Fg, 1.0)));
         assert_eq!(ink_alpha("#12345678@0.5"), None);

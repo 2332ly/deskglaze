@@ -708,7 +708,7 @@ impl Gfx {
     }
     pub fn curve_fill(&self, v: &[(f32, f32)], tension: f32, base_y: f32, c: C, grad: Option<(f32, &[(f32, C)])>) {
         if self.dry.get() || v.len() < 2 { return; }
-        let bb = Self::pts_bounds(v, Some(base_y));
+        let bb = Self::curve_bounds(v, tension, Some(base_y));
         if self.out(bb, 2.0) { return; }
         let Some(geo) = self.build_curve(v, tension, Some(base_y)) else { return };
         unsafe {
@@ -734,7 +734,15 @@ impl Gfx {
             self.rt.DrawGeometry(geo, self.br(c), w, st);
         }
     }
-    pub fn curve_bounds(v: &[(f32, f32)], extra_y: Option<f32>) -> R { Self::pts_bounds(v, extra_y) }
+    pub fn curve_bounds(v: &[(f32, f32)], tension: f32, extra_y: Option<f32>) -> R {
+        // build_curve 的控制点最多偏离端点 k 倍的采样范围。贝塞尔曲线位于控制点凸包内。
+        let r = Self::pts_bounds(v, None);
+        let k = tension.clamp(0.0, 1.5) / 6.0;
+        let top = r.y - r.h * k;
+        let bottom = r.y + r.h * (1.0 + k);
+        let y = top.min(extra_y.unwrap_or(top));
+        R::new(r.x - r.w * k, y, r.w * (1.0 + 2.0 * k), bottom.max(extra_y.unwrap_or(bottom)) - y)
+    }
     pub fn image_round_rot(&self, b: &ID2D1Bitmap, r: R, rad: f32, deg: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
         self.with_rot((r.x + r.w * 0.5, r.y + r.h * 0.5), deg, || self.image_round(b, r, rad));

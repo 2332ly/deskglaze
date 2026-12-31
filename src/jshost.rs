@@ -1269,7 +1269,9 @@ impl Host {
                     if obj.get::<_, String>("type").ok()? != "move" { return None; }
                     Some((obj.get::<_, f64>("x").ok()? as f32, obj.get::<_, f64>("y").ok()? as f32))
                 });
-                let data = if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
+                let data = if v.is_null() && s("name")? == "media.progress" { "null".into() }
+                    else if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() }
+                    else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
                 Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default(), o.get::<_, Option<bool>>("bridge")?.unwrap_or_default(), motion))
             })();
             if r.is_err() { c.catch(); }
@@ -1581,6 +1583,62 @@ mod tests {
         assert!(v.contains("quiet:0"),"{v}");
     }
     #[test]
+    fn api12_progress_visibility_and_legacy_spectrum() {
+        let mut t = T::new("api12-watch");
+        let v = t.v11(r#"
+            desk.media.onSpectrum(b => desk.sub(b.join(',')));
+            try { desk.media.onSpectrum({}, () => {}); } catch(e) { desk.sub(e.message); }
+        "#, &["spectrum"]);
+        assert!(v.contains("requires API 12") && !v.contains("spectrum.detail"), "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v11","name":"spectrum","data":[0,1,2,3,4]}"#).contains("0,1,2,3,4"));
+        let v = t.v12(r#"
+            const a=desk.layer.onVisibility(l=>desk.sub(l.name+':'+l.reason));
+            const b=desk.media.onProgress(m=>desk.sub(m ? String(m.position) : 'closed'));
+            desk.on('act',()=>{a();a();b();});
+        "#, &["media","layer"]);
+        assert!(v.contains("layer.visibility") && v.contains("media.progress"), "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"layer.visibility","data":{"name":"clock","reason":"covered"}}"#).contains("clock:covered"));
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":{"position":12.5}}"#).contains("12.5"));
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":null}"#).contains("closed"));
+        let v = t.act("v12","stop");
+        assert_eq!(v.matches("false").count(), 2, "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":null}"#).is_empty());
+    }
+    #[test]
+    fn api12_retries_unsubscribe_when_rpc_queue_drains() {
+        let mut t = T::new("api12-retry");
+        let v = t.v12(r#"
+            const stop=desk.media.onSpectrum({wave:true},()=>{});
+            for(let i=0;i<31;i++)desk.system.stats();
+            stop();
+        "#, &["spectrum"]);
+        let first: serde_json::Value = serde_json::from_str(v.lines().next().unwrap()).unwrap();
+        let req: serde_json::Value = serde_json::from_str(first["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req["arg"]["wave"], false);
+        assert_eq!(req["arg"]["enabled"], true);
+        assert_eq!(v.matches("spectrum.detail").count(), 1, "{v}");
+        t.send(&serde_json::json!({"t":"event","id":"v12","name":"response","data":{"seq":req["seq"],"value":null}}).to_string());
+        let sent = t.until("spectrum.detail");
+        let last: serde_json::Value = serde_json::from_str(sent.lines().next().unwrap()).unwrap();
+        let req: serde_json::Value = serde_json::from_str(last["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req["arg"]["enabled"], false);
+    }
+    #[test]
+    fn api12_spectrum_callbacks_are_independent() {
+        let mut t = T::new("api12-spectrum");
+        let v = t.v12(r#"
+            desk.media.onSpectrum({bands:8,wave:true},f=>{
+                f.bands[0]=99; f.wave[0]=99; throw Error('first callback');
+            });
+            desk.on('spectrum',{bands:8,wave:true},f=>desk.sub([f.bands[0],f.wave[0],f.silent].join(',')));
+        "#,&["spectrum","waveform"]);
+        assert!(v.contains("spectrum.detail"), "{v}");
+        let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[200,0,0,0,0,0,0,0],"wave":[-500],"silent":false}}"#);
+        assert!(v.contains("first callback") && v.contains("0.2,-0.5,false"),"{v}");
+        let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[0,0,0,0,0,0,0,0],"wave":[0],"silent":true}}"#);
+        assert!(v.contains("0,0,true"),"{v}");
+    }
+    #[test]
     fn api11_storage_animation_and_schedule() {
         let mut t=T::new("api11-clock");
         let result=t.v11(r#"
@@ -1640,6 +1698,10 @@ mod tests {
         t.until("0,255,65:test123");
     }
     impl T {
+        fn v12(&mut self,src:&str,perms:&[&str])->String{
+            std::fs::write(self.dir.join("v12.js"),src).unwrap();
+            self.send(&serde_json::json!({"t":"load","id":"v12","dir":self.dir,"file":"v12.js","data":self.dir.join("data"),"lang":"zh","perms":perms,"level":12,"api":12}).to_string())
+        }
         fn v11(&mut self,src:&str,perms:&[&str])->String{
             std::fs::write(self.dir.join("v11.js"),src).unwrap();
             self.send(&serde_json::json!({"t":"load","id":"v11","dir":self.dir,"file":"v11.js","data":self.dir.join("data"),"lang":"zh","perms":perms,"level":11,"api":11}).to_string())

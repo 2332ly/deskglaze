@@ -384,7 +384,34 @@ impl Window {
         RECT { left: self.x, top: self.y, right: self.x.saturating_add(self.w), bottom: self.y.saturating_add(self.h) }
     }
 }
-pub struct Remote { pub plug: String, window: Window, pick: Option<Instant>, covered: bool }
+pub struct Remote {
+    pub plug: String, window: Window, pick: Option<Instant>,
+    covered: bool, visibility: Option<&'static str>,
+}
+
+fn visibility_reason(off: bool, screen_full: Option<bool>, game: bool, shown: bool, covered: bool) -> &'static str {
+    if off { "displayOff" }
+    else if screen_full.is_none() { "disconnected" }
+    else if screen_full == Some(true) { "fullscreen" }
+    else if game { "game" }
+    else if !shown { "hidden" }
+    else if covered { "covered" }
+    else { "visible" }
+}
+
+fn visibility_event(l: &Window, reason: &str) -> String {
+    serde_json::json!({"name":l.name, "screen":l.screen, "visible":reason == "visible",
+        "covered":reason == "covered", "reason":reason}).to_string()
+}
+
+fn all_hidden<'a>(layers: impl Iterator<Item = &'a Remote>) -> bool {
+    let mut any = false;
+    for l in layers {
+        if l.shown && !l.covered { return false; }
+        any = true;
+    }
+    any // 只有面板、没有图层的插件也可以单独订阅频谱。
+}
 impl std::ops::Deref for Remote { type Target = Window; fn deref(&self) -> &Window { &self.window } }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Notice {
@@ -463,7 +490,7 @@ impl App {
         if std::mem::take(&mut self.layer_watch.pending) { self.timer(T_LAYER, VERIFY); }
         self.layer_clean();
         let ([basic, parts, names], layout) = self.plugins.layer_needs();
-        let need_cov = self.needs_audio_cover();
+        let need_cov = self.needs_layer_cover();
         self.layer_watch.windows = layout || need_cov;
         if !self.layer_watch.windows {
             self.layer_watch.sampled = None;
@@ -499,58 +526,61 @@ impl App {
         let born = std::mem::take(&mut self.plugins.born);
         self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.live.has(&l.plug));
         for id in born {
-            self.plugins.push_cover_for(&id);
+            self.plugins.push_cover(Some(&id));
         }
     }
-    fn needs_audio_cover(&self) -> bool {
-        self.layers.iter().any(|l| l.shown && l.deep && self.plugins.list.iter().any(|p| p.id == l.plug && p.on && !p.js.is_empty() && p.may("spectrum") && p.ext.platform_has_spectrum()))
+    fn needs_layer_cover(&self) -> bool {
+        !crate::display_power::off() && self.layers.iter().any(|l| l.shown && l.deep &&
+            self.plugins.list.iter().any(|p| p.id == l.plug &&
+                (p.watches("spectrum.detail") || p.watches("layer.visibility"))))
     }
-    /// 检测各可见图层的完全遮挡状态，翻转时发送 layer cover 事件并返回是否有变化
-    pub(crate) fn layer_cover(&mut self) -> bool {
-        let want_audio = self.needs_audio_cover();
-        let any_covered = self.layers.iter().any(|l| l.covered);
-        if !want_audio && !any_covered { return false; }
-        let front_rects: Vec<RECT> = if want_audio { self.layer_watch.bounds.iter().map(|&(_, _, r)| r).collect() } else { Vec::new() };
+    pub(crate) fn refresh_visibility(&mut self, id: &str) {
+        for l in &mut self.layers {
+            if l.plug == id { l.visibility = None; }
+        }
+        self.layer_tick();
+    }
+    /// 只向插件报告自己的图层。窗口边界复用布局采样，不向订阅者暴露遮挡来源。
+    fn layer_cover(&mut self) -> bool {
+        let off = crate::display_power::off();
         let game = self.game.game_first;
         let mut flipped = false;
-        let mut events = vec![];
-        let fulls: Vec<bool> = self.layers.iter().map(|l| self.layer_spot(&l.screen).is_some_and(|s| s.full)).collect();
-        for (l, screen_full) in self.layers.iter_mut().zip(fulls) {
-            if !l.shown { continue; }
-            let tracks = l.deep && self.plugins.list.iter().any(|p| p.id == l.plug && p.on && !p.js.is_empty() && p.may("spectrum") && p.ext.platform_has_spectrum());
-            let now_cov = if game || screen_full {
-                tracks
-            } else if tracks {
-                rect_covered_by_front(l.bounds(), &front_rects)
-            } else {
-                false
-            };
-            if now_cov != l.covered {
-                l.covered = now_cov;
-                flipped = true;
-                events.push((l.plug.clone(), format!("{{\"name\":{},\"type\":\"cover\",\"covered\":{now_cov}}}", crate::live::quote(&l.name))));
+        let mut front = None;
+        for i in 0..self.layers.len() {
+            let l = &self.layers[i];
+            let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
+            let audio = p.watches("spectrum.detail");
+            let visibility = p.watches("layer.visibility");
+            if !audio && !visibility {
+                let l = &mut self.layers[i];
+                l.visibility = None;
+                l.covered = false;
+                continue;
             }
-        }
-        for (plug, data) in events {
-            self.plugins.live.event(&plug, "layer", &data);
+            let full = self.layer_spot(&l.screen).map(|s| s.full);
+            let covered = !off && !game && full == Some(false) && l.shown && l.deep &&
+                rect_covered_by_front(l.bounds(), front.get_or_insert_with(||
+                    self.layer_watch.bounds.iter().map(|&(_, _, r)| r).collect::<Vec<_>>()));
+            let reason = visibility_reason(off, full, game, l.shown, covered);
+            let l = &mut self.layers[i];
+            let now = reason != "visible";
+            if l.covered != now && audio {
+                flipped = true;
+                self.plugins.live.event(&l.plug, "layer",
+                    &serde_json::json!({"name":l.name,"type":"cover","covered":now}).to_string());
+            }
+            l.covered = now;
+            if visibility && l.visibility != Some(reason) {
+                self.plugins.live.event(&l.plug, "layer.visibility", &visibility_event(l, reason));
+            }
+            l.visibility = visibility.then_some(reason);
         }
         flipped
     }
-    /// 返回“至少有 1 块可见图层且全部被遮挡”的精细频谱订阅插件 ID
     pub fn occluded_audio_plugins(&self) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        for p in &self.plugins.list {
-            if !p.on || p.js.is_empty() || !p.may("spectrum") { continue; }
-            if !p.ext.platform_has_spectrum() { continue; }
-            let mut any_shown = false;
-            let mut any_vis = false;
-            for l in self.layers.iter().filter(|l| l.plug == p.id && l.shown) {
-                any_shown = true;
-                if !l.covered { any_vis = true; break; }
-            }
-            if any_shown && !any_vis { out.insert(p.id.clone()); }
-        }
-        out
+        self.plugins.list.iter().filter(|p| p.watches("spectrum.detail") &&
+            all_hidden(self.layers.iter().filter(|l| l.plug == p.id)))
+            .map(|p| p.id.clone()).collect()
     }
 
     /// 顶栏上的各块：(键, 是什么, 名字, 相对顶栏的位置)
@@ -658,13 +688,20 @@ impl App {
     }
     pub fn layer_put(&mut self) {
         if self.away() { return self.home(|a| a.layer_put()); }
+        let previous = self.occluded_audio_plugins();
         self.layer_clean();
         let mut raised = Vec::new();
         for (id, notice) in std::mem::take(&mut self.plugins.windows) {
             if !self.plugins.live.has(&id) { continue; }
             match notice {
                 Notice::Windows(items) => {
-                    self.layers.retain(|l| l.plug != id || items.iter().any(|n| n.name == l.name));
+                    self.layers.retain(|l| {
+                        let keep = l.plug != id || items.iter().any(|n| n.name == l.name);
+                        if !keep && l.visibility.is_some() {
+                            self.plugins.live.event(&id, "layer.visibility", &visibility_event(l, "removed"));
+                        }
+                        keep
+                    });
                     for w in items {
                         let prev = self.layers.iter_mut().find(|l| l.plug == id && l.name == w.name);
                         if w.shown && !w.deep && prev.as_ref().is_none_or(|l| !l.shown || l.hwnd != w.hwnd) {
@@ -673,8 +710,12 @@ impl App {
                                 raised.push(Obstruction::remote(HWND(w.hwnd as _), w.bounds()));
                             }
                         }
-                        if let Some(l) = prev { l.window = w; }
-                        else { self.layers.push(Remote { plug: id.clone(), window: w, pick: None, covered: false }); }
+                        if let Some(l) = prev {
+                            if l.screen != w.screen { l.visibility = None; }
+                            l.window = w;
+                        } else {
+                            self.layers.push(Remote { plug: id.clone(), window: w, pick: None, covered: false, visibility: None });
+                        }
                     }
                 }
                 Notice::Menu(name, x, y) => {
@@ -696,12 +737,13 @@ impl App {
             }
         }
         if !raised.is_empty() { self.raise_sensors(raised); }
-        if self.needs_audio_cover() && !self.layer_watch.windows {
+        if self.needs_layer_cover() && !self.layer_watch.windows {
             self.layer_watch.windows = true;
             self.layer_watch.bounds = self.window_bounds();
             self.layer_watch.sampled = Some(Instant::now());
         }
-        if self.layer_cover() { self.anim(); }
+        // 图层增删也会改变可见集合，即使现有图层的 covered 位没有翻转。
+        if self.layer_cover() || previous != self.occluded_audio_plugins() { self.anim(); }
     }
 
     pub(crate) fn raise_top_layers(&self, chrome: &Surface, _: &mut Vec<Obstruction>) {
@@ -1313,6 +1355,33 @@ mod tests {
             f.observe((x, 30.), (10., 10.));
             assert!(f.project((90., 40.), (800., 600.), (90., 50.)).is_none());
         }
+    }
+    #[test]
+    fn visibility_and_audio_follow_windows_added_hidden_and_removed() {
+        let layer = |shown, covered| Remote {
+            plug: "vis".into(), pick: None, covered, visibility: None,
+            window: Window { name:"clock".into(), at:(0.,0.), size:(80.,80.), screen:"B".into(),
+                hit:false, deep:true, shown, files:false, hwnd:0, x:0, y:0, w:80, h:80, scale:1. }
+        };
+        let mut layers = vec![layer(true, true)];
+        assert!(all_hidden(layers.iter()));
+        layers.push(layer(true, false));
+        assert!(!all_hidden(layers.iter()));
+        layers[1].window.shown = false;
+        assert!(all_hidden(layers.iter()));
+        layers.pop();
+        assert!(all_hidden(layers.iter()));
+        let reason = |off, full, shown, covered| visibility_reason(off, full, false, shown, covered);
+        assert_eq!(reason(true, Some(true), false, false), "displayOff");
+        assert_eq!(reason(false, None, false, false), "disconnected");
+        assert_eq!(reason(false, Some(true), false, false), "fullscreen");
+        assert_eq!(reason(false, Some(false), false, false), "hidden");
+        assert_eq!(reason(false, Some(false), true, true), "covered");
+        assert_eq!(reason(false, Some(false), true, false), "visible");
+        let msg: serde_json::Value = serde_json::from_str(&visibility_event(&layers[0], "removed")).unwrap();
+        assert!(msg["visible"] == false && msg["screen"] == "B" && msg["reason"] == "removed");
+        layers.clear();
+        assert!(!all_hidden(layers.iter()));
     }
     #[test]
     fn reel_keeps_only_matching_frames() {

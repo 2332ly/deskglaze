@@ -1,4 +1,4 @@
-//! API 11 state is owned by the running instance. No registry or polling thread.
+//! API 11+ state is owned by the running instance. No registry or polling thread.
 use super::{key, Host, Plugin};
 use crate::{app::App, popup::Kind};
 use serde_json::{json, Value as V};
@@ -6,7 +6,8 @@ use serde_json::{json, Value as V};
 pub(super) struct Instance {
     watches: Vec<String>,
     pub(super) spectrum: Option<crate::beat::SpecReq>,
-    pub(super) spectrum_at: Option<std::time::Instant>,
+    spectrum_due: Option<std::time::Instant>,
+    spectrum_active: bool,
     services: Vec<Service>,
     pub(super) pending: Option<Notice>,
     shown: Option<Notice>,
@@ -34,6 +35,8 @@ fn permission(event: &str) -> Result<Option<&'static str>, &'static str> {
         "calendar.changed" => Some("calendar"),
         "drop" => Some("files"),
         "spectrum" | "spectrum.detail" => Some("spectrum"),
+        "layer.visibility" => Some("layer"),
+        "media.progress" => Some("media"),
         "plugins.changed" => Some("bus"),
         _ => return Err("unknown event"),
     })
@@ -47,14 +50,22 @@ impl Plugin {
     fn state(&mut self) -> &mut Instance {
         self.ext.platform.get_or_insert_default()
     }
-    fn watches(&self, event: &str) -> bool {
-        self.on
-            && self
-                .ext
-                .platform
-                .as_ref()
-                .is_some_and(|s| s.watches.iter().any(|k| k == event))
-            && permission(event).is_ok_and(|p| p.is_none_or(|p| self.may(p)))
+    fn watch_permission(&self, event: &str) -> Result<(), &'static str> {
+        if self.api < 12 && matches!(event, "spectrum.detail" | "media.progress" | "layer.visibility") {
+            return Err("requires API 12");
+        }
+        if permission(event)?.is_some_and(|perm| !self.may(perm)) { return Err("permission denied"); }
+        Ok(())
+    }
+    pub(crate) fn watches(&self, event: &str) -> bool {
+        self.on && self.ext.platform.as_ref().is_some_and(|s| s.watches.iter().any(|k| k == event))
+            && self.watch_permission(event).is_ok()
+    }
+    fn spectrum_request(&self) -> Option<crate::beat::SpecReq> {
+        if !self.watches("spectrum.detail") { return None; }
+        let mut req = self.ext.platform.as_ref()?.spectrum?.clamped();
+        req.wave &= self.may("waveform");
+        Some(req)
     }
     pub fn services(&self) -> impl Iterator<Item = (&str, u16)> {
         self.ext
@@ -68,74 +79,119 @@ impl Host {
     pub fn watching(&self, name: &str) -> bool {
         self.list.iter().any(|p| p.watches(name))
     }
-    pub fn audio_req(&self, hz: u32, hidden_ids: &std::collections::HashSet<String>, paused_env: bool) -> Option<crate::beat::SpecReq> {
-        if paused_env { return None; }
-        let hz_cap = hz.clamp(15, crate::beat::MAX_FPS as u32) as u8;
+    pub fn audio_req(&mut self, hz: u32, hidden: &std::collections::HashSet<String>, paused: bool) -> Option<crate::beat::SpecReq> {
+        let cap = hz.clamp(15, crate::beat::MAX_FPS as u32) as u8;
         let mut req: Option<crate::beat::SpecReq> = None;
-        for p in &self.list {
-            if !p.watches("spectrum.detail") || !self.live.has(&p.id) || hidden_ids.contains(&p.id) { continue; }
-            let Some(r) = p.ext.platform.as_ref().and_then(|s| s.spectrum).map(crate::beat::SpecReq::clamped) else { continue };
+        for p in &mut self.list {
+            let Some(mut r) = p.spectrum_request() else { continue };
+            let active = !paused && self.live.has(&p.id) && !hidden.contains(&p.id);
+            if let Some(msg) = p.state().activate_spectrum(active, r, self.silent_seq) {
+                self.live.event(&p.id, "spectrum.detail", &msg);
+            }
+            if !active { continue; }
+            r.fps = r.fps.min(cap);
             req = Some(match req {
                 Some(cur) => crate::beat::SpecReq {
-                    bands: cur.bands.max(r.bands),
-                    fps: cur.fps.max(r.fps).min(hz_cap),
-                    wave: cur.wave || r.wave,
+                    bands: cur.bands.max(r.bands), fps: cur.fps.max(r.fps), wave: cur.wave || r.wave,
                 },
-                None => crate::beat::SpecReq { bands: r.bands, fps: r.fps.min(hz_cap), wave: r.wave },
+                None => r,
             });
         }
+        if req.is_none() { self.silent_seq = None; }
         req
     }
-    pub fn spectrum_detail(&mut self, s: &crate::beat::Spectrum, hidden_ids: &std::collections::HashSet<String>, paused_env: bool) {
-        if paused_env { return; }
+    pub fn spectrum_detail(&mut self, s: &crate::beat::Spectrum) {
+        self.silent_seq = s.silent.then_some(s.seq);
         let now = std::time::Instant::now();
         for p in &mut self.list {
-            if !p.watches("spectrum.detail") || !self.live.has(&p.id) || hidden_ids.contains(&p.id) { continue; }
-            let Some(state) = p.ext.platform.as_mut() else { continue };
-            let Some(r) = state.spectrum.map(crate::beat::SpecReq::clamped) else { continue };
-            if !s.silent {
-                let min_gap = std::time::Duration::from_secs_f32(1.0 / r.fps.max(1) as f32 * 0.9);
-                if state.spectrum_at.is_some_and(|t| now.saturating_duration_since(t) < min_gap) { continue; }
-            }
-            state.spectrum_at = Some(now);
-            let nb = (r.bands as usize).min(s.bands.len());
-            let mut msg = String::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
-            let push_i32 = |out: &mut String, mut v: i32| {
-                if v < 0 { out.push('-'); v = -v; }
-                let mut buf = [0u8; 10];
-                let mut n = 0usize;
-                if v == 0 { out.push('0'); return; }
-                while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
-                while n > 0 { n -= 1; out.push(buf[n] as char); }
-            };
-            use std::fmt::Write as _;
-            let _ = write!(msg, "{{\"seq\":{},\"bands\":[", s.seq);
-            for i in 0..nb {
-                if i > 0 { msg.push(','); }
-                let v = if nb == s.bands.len() {
-                    s.bands[i]
-                } else {
-                    let a = i * s.bands.len() / nb;
-                    let b = ((i + 1) * s.bands.len() / nb).max(a + 1).min(s.bands.len());
-                    s.bands[a..b].iter().copied().fold(0.0f32, f32::max)
-                };
-                push_i32(&mut msg, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
-            }
-            msg.push_str("],\"wave\":[");
-            if r.wave && !s.wave.is_empty() {
-                for (i, &w) in s.wave.iter().enumerate() {
-                    if i > 0 { msg.push(','); }
-                    push_i32(&mut msg, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
-                }
-            }
-            let _ = write!(
-                msg,
-                "],\"bass\":{:.3},\"mid\":{:.3},\"high\":{:.3},\"peak\":{:.3},\"silent\":{}}}",
-                s.bass, s.mid, s.high, s.peak, s.silent
-            );
-            self.live.event(&p.id, "spectrum.detail", &msg);
+            let Some(r) = p.spectrum_request() else { continue };
+            let state = p.state();
+            if !state.spectrum_active { continue; }
+            // 切换订阅时，队列里可能还剩上一种分辨率的帧。
+            if !s.silent && (s.bands.len() < r.bands as usize || r.wave && s.wave.is_empty()) { continue; }
+            if !state.frame_due(now, r.fps, s.silent) { continue; }
+            self.live.event(&p.id, "spectrum.detail", &spectrum_message(s, r));
         }
     }
+    /// 复用每秒的宿主时钟，切歌、暂停、跳转及首次订阅立即投递。
+    pub fn media_progress(&self, only: Option<&str>, force: bool) {
+        if crate::display_power::off() || !self.watching("media.progress") { return; }
+        let snapshot = crate::media::get(|n| {
+            (force || n.playing).then(|| json!({"position":n.position(),"duration":n.dur,
+                "playing":n.playing,"title":n.title,"artist":n.artist,"lyric":n.lyric().0}))
+        }).unwrap_or_else(|| force.then_some(V::Null));
+        let Some(data) = snapshot else { return };
+        let msg = data.to_string();
+        for p in &self.list {
+            if only.is_none_or(|id| id == p.id) && p.watches("media.progress") {
+                self.live.event(&p.id, "media.progress", &msg);
+            }
+        }
+    }
+}
+impl Instance {
+    fn activate_spectrum(&mut self, active: bool, req: crate::beat::SpecReq, silent_seq: Option<u64>) -> Option<String> {
+        if std::mem::replace(&mut self.spectrum_active, active) == active { return None; }
+        self.spectrum_due = None;
+        if !active { return None; }
+        // 其他插件一直可见时，音频线程在静音期间不会再发第二帧。
+        let frame = crate::beat::Spectrum { seq: silent_seq?, silent: true, ..Default::default() };
+        Some(spectrum_message(&frame, req))
+    }
+    fn frame_due(&mut self, now: std::time::Instant, fps: u8, silent: bool) -> bool {
+        use std::time::Duration;
+        if silent { self.spectrum_due = None; return true; }
+        let gap = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let due = self.spectrum_due.unwrap_or(now);
+        if now + Duration::from_millis(2) < due { return false; }
+        self.spectrum_due = Some(if due + gap <= now { now + gap } else { due + gap });
+        true
+    }
+}
+fn spectrum_message(s: &crate::beat::Spectrum, r: crate::beat::SpecReq) -> String {
+    let nb = r.bands as usize;
+    let mut msg = String::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
+    let push_i32 = |out: &mut String, mut v: i32| {
+        if v < 0 { out.push('-'); v = -v; }
+        let mut buf = [0u8; 10];
+        let mut n = 0usize;
+        if v == 0 { out.push('0'); return; }
+        while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+        while n > 0 { n -= 1; out.push(buf[n] as char); }
+    };
+    use std::fmt::Write as _;
+    let _ = write!(msg, "{{\"seq\":{},\"bands\":[", s.seq);
+    for i in 0..nb {
+        if i > 0 { msg.push(','); }
+        let v = if s.silent { 0.0 } else if nb == s.bands.len() {
+            s.bands[i]
+        } else {
+            let a = i * s.bands.len() / nb;
+            let b = ((i + 1) * s.bands.len() / nb).max(a + 1).min(s.bands.len());
+            s.bands[a..b].iter().copied().fold(0.0f32, f32::max)
+        };
+        push_i32(&mut msg, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
+    }
+    msg.push_str("],\"wave\":[");
+    if r.wave && s.silent {
+        for i in 0..crate::beat::WAVE_N {
+            if i > 0 { msg.push(','); }
+            msg.push('0');
+        }
+    } else if r.wave {
+        for (i, &w) in s.wave.iter().enumerate() {
+            if i > 0 { msg.push(','); }
+            push_i32(&mut msg, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
+        }
+    }
+    let _ = write!(
+        msg,
+        "],\"bass\":{:.3},\"mid\":{:.3},\"high\":{:.3},\"peak\":{:.3},\"silent\":{}}}",
+        s.bass, s.mid, s.high, s.peak, s.silent
+    );
+    msg
+}
+impl Host {
     pub fn signal(&mut self, name: &str, data: &str) {
         for p in &self.list {
             if p.watches(name) {
@@ -242,26 +298,23 @@ impl App {
         let name = a["name"].as_str().unwrap_or_default();
         match req["method"].as_str().unwrap_or_default() {
             "watch" => {
-                if permission(name)?.is_some_and(|perm| !p.may(perm)) {
-                    return Err("permission denied");
-                }
+                p.watch_permission(name)?;
+                let enabled = a["enabled"] == true;
+                let wave = a["wave"] == true && p.may("waveform");
                 let state = p.state();
                 state.watches.retain(|s| s != name);
-                if a["enabled"] == true {
-                    state.watches.push(name.into());
-                }
+                if enabled { state.watches.push(name.into()); }
                 if name == "spectrum.detail" {
-                    let s = p.state();
-                    if a["enabled"] == true {
-                        let bands = a["bands"].as_f64().filter(|v| v.is_finite()).unwrap_or(64.0).clamp(crate::beat::MIN_BANDS as f64, crate::beat::MAX_BANDS as f64) as u16;
-                        let fps = a["fps"].as_f64().filter(|v| v.is_finite()).unwrap_or(60.0).clamp(crate::beat::MIN_FPS as f64, crate::beat::MAX_FPS as f64) as u8;
-                        let wave = a["wave"] == true;
-                        s.spectrum = Some(crate::beat::SpecReq { bands, fps, wave });
-                    } else {
-                        s.spectrum = None;
-                    }
-                    s.spectrum_at = None;
+                    state.spectrum = enabled.then(|| crate::beat::SpecReq {
+                        bands: a["bands"].as_f64().unwrap_or(64.0) as u16,
+                        fps: a["fps"].as_f64().unwrap_or(60.0) as u8,
+                        wave,
+                    }.clamped());
+                    state.spectrum_active = false;
+                    state.spectrum_due = None;
                 }
+                if name == "media.progress" && enabled { self.plugins.media_progress(Some(id), true); }
+                if name == "layer.visibility" { self.refresh_visibility(id); }
                 if name == "clipboard.changed" {
                     self.sync_clip_watch();
                 }
@@ -272,6 +325,7 @@ impl App {
                     self.anim();
                 }
                 if name == "spectrum.detail" {
+                    self.layer_tick();
                     self.anim();
                 }
                 if matches!(name, "system.lock" | "system.unlock") {
@@ -471,10 +525,51 @@ mod tests {
         let mut p = super::super::test_plugin("vis", "api=12\njs=main.js\npermissions=spectrum,layer");
         p.state().watches.push("spectrum.detail".into());
         p.state().spectrum = Some(crate::beat::SpecReq { bands: 64, fps: 60, wave: true });
-        assert!(p.watches("spectrum.detail") && p.ext.platform_has_spectrum());
+        assert!(!p.spectrum_request().unwrap().wave);
+        p.perms.push("waveform".into());
+        assert!(p.spectrum_request().unwrap().wave);
+        assert!(p.watch_permission("layer.visibility").is_ok());
+        assert!(p.watch_permission("media.progress").is_err());
+        p.perms.push("media".into());
+        assert!(p.watch_permission("media.progress").is_ok());
+        p.api = 11;
+        for key in ["spectrum.detail", "layer.visibility", "media.progress"] {
+            assert!(p.watch_permission(key).is_err());
+        }
+        assert!(p.watch_permission("spectrum").is_ok());
+        p.api = 12;
         p.perms.retain(|x| x != "spectrum");
         assert!(!p.watches("spectrum.detail"));
         p.ext.clear_live();
-        assert!(!p.ext.platform_has_spectrum());
+        assert!(p.spectrum_request().is_none());
+    }
+
+    #[test]
+    fn silent_snapshot_is_per_subscriber_and_keeps_requested_shape() {
+        let mut state = Instance::default();
+        let req = crate::beat::SpecReq { bands: 256, fps: 24, wave: true };
+        let snapshot = state.activate_spectrum(true, req, Some(23)).unwrap();
+        let frame: V = serde_json::from_str(&snapshot).unwrap();
+        assert!(frame["silent"] == true && frame["seq"] == 23);
+        assert_eq!(frame["bands"], json!(vec![0;256]));
+        assert_eq!(frame["wave"], json!(vec![0;128]));
+        assert!(state.activate_spectrum(true, req, Some(23)).is_none());
+        assert!(state.activate_spectrum(false, req, Some(23)).is_none());
+        assert!(state.activate_spectrum(true, req, Some(23)).is_some());
+        let now = std::time::Instant::now();
+        let sent = (0..600).filter(|i| state.frame_due(now + std::time::Duration::from_secs_f64(*i as f64 / 60.), 24, false)).count();
+        assert_eq!(sent, 240);
+    }
+
+    #[test]
+    fn cover_is_cleared_when_session_ends() {
+        let mut host = Host::default();
+        assert!(host.set_cover(Some(2), Some((1, vec![1;4]))));
+        let first = host.cover_msg.clone();
+        assert!(host.set_cover(None, None));
+        assert_eq!(host.cover_msg, r#"{"rev":0,"size":0,"b64":""}"#);
+        assert!(!host.set_cover(None, None));
+        assert!(host.set_cover(Some(2), Some((1, vec![2;4]))));
+        assert_ne!(host.cover_msg, first);
     }
 }

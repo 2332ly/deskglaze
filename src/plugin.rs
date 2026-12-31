@@ -38,7 +38,7 @@ pub use extensions::*;
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
-pub const PERMISSIONS: &[&str]=&["net","run","window","media","layer","layout","ipc","bus","audio","clipboard","apps","files","wallpaper","island","notifications","manage","devices","sound","calendar","spectrum"];
+pub const PERMISSIONS: &[&str]=&["net","run","window","media","layer","layout","ipc","bus","audio","clipboard","apps","files","wallpaper","island","notifications","manage","devices","sound","calendar","spectrum","waveform"];
 pub fn perms(s: &str) -> Vec<String> { let mut v: Vec<String> = vec![]; for p in s.split(',').map(str::trim) { if PERMISSIONS.contains(&p) && !v.iter().any(|x| x == p) { v.push(p.into()); } } v }
 /// 单个权限的白话说法
 pub fn perm_label(p: &str) -> &'static str {
@@ -62,6 +62,7 @@ pub fn perm_label(p: &str) -> &'static str {
         "sound" => t!("perm.sound"),
         "calendar" => t!("perm.calendar"),
         "spectrum" => t!("perm.spectrum"),
+        "waveform" => t!("perm.waveform"),
         _ => t!("perm.window"),
     }
 }
@@ -87,6 +88,7 @@ pub fn perm_short(p: &str) -> &'static str {
         "sound" => t!("perm.short.sound"),
         "calendar" => t!("perm.short.calendar"),
         "spectrum" => t!("perm.short.spectrum"),
+        "waveform" => t!("perm.short.waveform"),
         _ => t!("perm.short.window"),
     }
 }
@@ -1305,7 +1307,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, cover_rev: u64, cover_msg: String, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 插件窗口变化 */ pub windows: Vec<(String, crate::layer::Notice)>, pub canvas_ready: bool, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, cover_rev: Option<u64>, cover_msg: String, silent_seq: Option<u64>, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 插件窗口变化 */ pub windows: Vec<(String, crate::layer::Notice)>, pub canvas_ready: bool, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 选择不可用时按稳定的插件 ID 回退。
@@ -1499,45 +1501,45 @@ impl Host {
         let tone_hex = if tone != 0 { format!("#{:06X}", tone & 0xFFFFFF) } else { String::new() };
         let dur_v = if dur.is_finite() && dur > 0.0 { dur } else { 0.0 };
         self.tell("media", Some("media"), &format!("{{\"title\":{},\"artist\":{},\"playing\":{},\"hasCover\":{has_cover},\"tone\":{},\"dur\":{dur_v:.1}}}", crate::live::quote(&t), crate::live::quote(&a), crate::media::playing(), crate::live::quote(&tone_hex)));
-        self.push_cover(false);
+        self.push_cover(None);
+        self.media_progress(None, true);
     }
     fn refresh_cover_cache(&mut self) -> bool {
-        let cur_rev = self.cover_rev;
-        let has_cache = !self.cover_msg.is_empty();
+        let cached = self.cover_rev;
         let next = crate::media::get(|n| {
-            if n.rev == cur_rev && has_cache {
-                return None;
-            }
-            Some((n.rev, n.cover.as_ref().map(|(sz, px)| (*sz, px.clone()))))
+            (Some(n.rev) != cached).then(|| (n.rev, n.cover.clone()))
         });
-        let Some(Some((rev, cover))) = next else { return false };
+        match next {
+            Some(None) => false,
+            Some(Some((rev, pixels))) => self.set_cover(Some(rev), pixels),
+            None => self.set_cover(None, None),
+        }
+    }
+    fn set_cover(&mut self, rev: Option<u64>, cover: Option<crate::tasks::Pixels>) -> bool {
+        if rev == self.cover_rev { return false; }
         self.cover_rev = rev;
-        self.cover_msg = match cover {
-            Some((sz, px)) if sz > 0 && sz <= 256 && px.len() == (sz as usize) * (sz as usize) * 4 => {
-                format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":{}}}", crate::live::quote(&crate::jshost::b64_encode(&px)))
+        self.cover_msg = match (rev, cover) {
+            (Some(rev), Some((sz, px))) if sz > 0 && sz <= 256 && px.len() == (sz as usize) * (sz as usize) * 4 => {
+                format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":\"{}\"}}", crate::jshost::b64_encode(&px))
             }
-            _ => "{\"rev\":0,\"size\":0,\"b64\":\"\"}".into(),
+            _ => r#"{"rev":0,"size":0,"b64":""}"#.into(),
         };
         true
     }
-    pub fn push_cover(&mut self, force: bool) {
-        if !self.list.iter().any(|p| p.on && !p.js.is_empty() && p.may("media") && p.may("layer") && self.live.has(&p.id)) {
+    /// 新进程也要收到当前封面。若它先于 NOTE_MEDIA 读到了新封面，已有进程一起更新。
+    pub fn push_cover(&mut self, new_id: Option<&str>) {
+        let eligible = |p: &Plugin| p.api >= 12 && p.on && !p.js.is_empty() && p.may("media") && p.may("layer");
+        if !self.list.iter().any(|p| eligible(p) && self.live.has(&p.id)) {
+            self.cover_rev = None;
+            self.cover_msg.clear();
             return;
         }
         let changed = self.refresh_cover_cache();
-        if !changed && !force { return; }
-        let msg = self.cover_msg.clone();
+        if self.cover_msg.is_empty() || !changed && new_id.is_none() { return; }
         for p in &self.list {
-            if p.on && !p.js.is_empty() && p.may("media") && p.may("layer") && self.live.has(&p.id) {
-                self.live.event(&p.id, "@cover", &msg);
+            if (changed || new_id == Some(&p.id)) && eligible(p) && self.live.has(&p.id) {
+                self.live.event(&p.id, "@cover", &self.cover_msg);
             }
-        }
-    }
-    pub fn push_cover_for(&mut self, id: &str) {
-        if !self.list.iter().any(|p| p.id == id && p.on && !p.js.is_empty() && p.may("media") && p.may("layer")) { return; }
-        self.refresh_cover_cache();
-        if !self.cover_msg.is_empty() && self.live.has(id) {
-            self.live.event(id, "@cover", &self.cover_msg);
         }
     }
     /// 把一件事告诉所有 JS 插件；要权限的只告诉有权限的

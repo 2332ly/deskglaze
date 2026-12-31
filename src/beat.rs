@@ -1,4 +1,4 @@
-//! 音乐律动：旁听系统正在播放的声音（回环采集），只算强弱与频谱，不保存也不传出任何声音。
+//! 音乐律动：回环采集系统播放的声音。仅在获得 waveform 权限且请求波形时提供降采样的波形点。
 //! 三级动态按需档位：
 //! - 档位 0：没有任何订阅方时不启动线程，退出即释放 WASAPI 会话；
 //! - 档位 1：仅灵动岛 / 顶栏 5 柱或旧版 5 段 `onSpectrum(fn)` 订阅时，只运行轻量 5 段 biquad 滤波器；
@@ -143,10 +143,11 @@ fn take_spec_buf(nb: usize, wave_len: usize) -> Spectrum {
 
 fn post_spectrum(s: Spectrum) {
     let old = SPEC.lock().unwrap_or_else(|e| e.into_inner()).replace(s);
-    if let Some(prev) = old { recycle_spectrum(prev); }
+    // 还没被消费的帧已有唤醒消息，慢帧期间只替换数据。
+    if let Some(prev) = old { recycle_spectrum(prev); return; }
     let ui = UI.load(Relaxed);
-    if ui != 0 {
-        unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_AUDIO), LPARAM(0)); }
+    if ui == 0 || unsafe { PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_AUDIO), LPARAM(0)).is_err() } {
+        if let Some(s) = take_spectrum() { recycle_spectrum(s); }
     }
 }
 
@@ -551,6 +552,10 @@ impl FftMeter {
     }
 
     fn step_emit(&mut self, req: SpecReq, quiet_flag: bool) -> Option<Spectrum> {
+        // 回环暂停可能没有静音包来覆盖上一帧。归零后再恢复播放也不能混入旧采样。
+        if quiet_flag && !self.emitted_silent {
+            self.ring.fill(0.0);
+        }
         let rms = if quiet_flag { 0.0 } else { self.recent_rms() };
         if rms >= WAKE_RMS || (!self.emitted_silent && rms >= SILENCE_RMS) {
             self.last_active = Instant::now();
@@ -564,7 +569,9 @@ impl FftMeter {
             return Some(self.compute(req, true, seq));
         }
         let seq = SEQ.fetch_add(1, Relaxed) + 1;
-        Some(self.compute(req, false, seq))
+        let mut frame = self.compute(req, quiet_flag, seq);
+        frame.silent = false; // 仅在达到 SILENCE_HOLD 时发一次终止帧
+        Some(frame)
     }
 }
 
@@ -707,6 +714,17 @@ mod tests {
         let s = fm.compute(SpecReq { bands: 64, fps: 60, wave: false }, false, 2);
         assert!(s.wave.is_empty());
         assert!(s.bands[5..20].iter().filter(|&&v| v > 0.4).count() >= 5, "{:?}", &s.bands[0..24]);
+    }
+    #[test]
+    fn stopped_loopback_does_not_repeat_the_last_packet() {
+        let mut fm = FftMeter::new(48000.0);
+        let req = SpecReq { bands: 64, fps: 60, wave: true };
+        for i in 0..FFT_N { fm.push(0.4 * (i as f32 * 440.0 * TAU / 48000.0).sin()); }
+        assert!(fm.step_emit(req, false).unwrap().peak > 0.5);
+        let frame = fm.step_emit(req, true).unwrap();
+        assert!(!frame.silent && frame.peak == 0.0);
+        assert!(frame.wave.iter().all(|&x| x == 0.0));
+        assert_eq!(fm.recent_rms(), 0.0);
     }
     #[test]
     fn fft_scales_band_counts_and_silence_handoff() {

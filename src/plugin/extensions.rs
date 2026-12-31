@@ -187,9 +187,6 @@ impl Extensions {
     pub fn clear_frame(&mut self) {
         if let Some(island) = &mut self.island { island.frame = None; }
     }
-    pub fn platform_has_spectrum(&self) -> bool {
-        self.platform.as_ref().is_some_and(|p| p.spectrum.is_some())
-    }
     pub fn frame(&self) -> Option<&Arc<Frame>> { self.island.as_ref()?.frame.as_ref() }
     pub fn clear_live(&mut self) {
         self.platform=None;

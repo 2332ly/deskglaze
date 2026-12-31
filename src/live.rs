@@ -41,7 +41,7 @@ fn sort(l: &str) -> (&str, Option<String>) {
         let (name, data) = quoted(rest.strip_prefix(",\"name\":")?)?;
         // 名字里的引号都转义过，不会和后面的字段混起来
         let which = match name.trim_matches('"') {
-            "volume" | "power" | "notifications" | "desktop" | "network" | "outputs" | "islandState" | "space" | "theme" | "media" | "window" | "set" | "search" | "spectrum.detail" | "@cover" => "",
+            "volume" | "power" | "notifications" | "desktop" | "network" | "outputs" | "islandState" | "space" | "theme" | "media" | "window" | "set" | "search" | "spectrum.detail" | "media.progress" | "@cover" => "",
             "@layers" | "@layout" | "@redraw" => "",
             "input" => data.split_once(",\"text\":")?.0,
             "layer" => {
