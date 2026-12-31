@@ -204,7 +204,9 @@ pub fn install(e: &Entry, src: usize, own: &str) -> Result<(), String> {
     if !g.doc.offers(e, p) { return Err(t!("store.err.stale").into()); }
     let files = fetch(e, p, src, own)?;
     if !honest(e, p, &files) { return Err(t!("store.err.sha").into()); }
-    place(&crate::config::dir(), Receipt::new(e, p, None), &files)
+    place(&crate::config::dir(), Receipt::new(e, p, None), &files)?;
+    olds::tidy();
+    Ok(())
 }
 type Files = Vec<(String, Vec<u8>)>;
 fn fetch(e: &Entry, p: &Pick, src: usize, own: &str) -> Result<Files, String> {
