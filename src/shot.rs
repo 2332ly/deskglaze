@@ -179,6 +179,32 @@ pub fn run() {
                 with(|a| a.check_settings_layouts());
                 say(format!("设置入口验证通过，共 {} 套布局", layout::LAYOUTS.len()));
             }
+            // 只补画一块的顶栏，和整条重画的一样。电池边缘的抗锯齿取整，每个颜色最多差 1
+            "barpart" => {
+                pump(600);
+                let mut clock = String::new();
+                with(|a| clock = a.cfg.clock.clone());
+                for (n, (part, text)) in [(bar::Part::Clock, "HH:mm"), (bar::Part::Clock, "mm:HH"), (bar::Part::Clock, "yyyy-MM-dd HH:mm"), (bar::Part::Plugins, "↓120K/s  ↑35K/s"), (bar::Part::Plugins, "↓9K/s  ↑1K/s"), (bar::Part::Clock, "HH:mm")].into_iter().enumerate() {
+                    with(|a| {
+                        let file = |a: &app::App, k: &str| { let f = out.join(format!("barpart{n}-{k}.bmp")); a.bar.surf.save(&f); std::fs::read(f).unwrap_or_default() };
+                        a.st.battery = Some((60, true));
+                        a.bar.dirty = false;
+                        a.draw_bar();
+                        if part == bar::Part::Clock { a.cfg.clock = text.into(); } else { for p in &mut a.plugins.list { p.bar.text = text.into(); } }
+                        let t = Instant::now();
+                        a.draw_bar_in(Some(part));
+                        let (short, bit) = (t.elapsed(), a.bar.patched.map(|r| (r.x.round(), r.w.round())));
+                        let one = file(a, "part");
+                        let t = Instant::now();
+                        a.draw_bar();
+                        let long = t.elapsed();
+                        let all = file(a, "full");
+                        let off = one.iter().zip(&all).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+                        say(format!("barpart {n} {part:?} 范围={bit:?} 最多差={off} 相同={} 补画={:.2}ms 整条={:.2}ms", one.len() == all.len() && off <= 1, short.as_secs_f64() * 1e3, long.as_secs_f64() * 1e3));
+                    });
+                }
+                with(|a| a.cfg.clock = clock);
+            }
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);

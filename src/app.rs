@@ -1514,7 +1514,7 @@ impl App {
         let page = if visible { self.isle_plug().and_then(|id| self.plugins.view(&id)) } else { None };
         if i || c[2] || page.is_some() { self.island_update(); }
         if b || c[0] {
-            self.draw_bars();
+            self.draw_bars_in(crate::bar::Part::Plugins);
             // 顶栏的插件正放在 Dock 上：有了内容才占位置，没有了就拿走
             if fill {
                 let now = self.dock.items.iter().filter_map(|i| i.key.strip_prefix(crate::dock::FILL));
@@ -2525,13 +2525,14 @@ impl App {
         });
     }
 
-    pub fn animating(&self) -> bool { !display_power::off() && (self.beating || self.lively()) }
-    /// 只有音柱在跳，而且还没到画下一次的时候：主循环接着等，不用每个显示帧都走一遍
-    pub fn beat_rests(&self) -> bool { !self.beat_due() && !self.lively() }
+    pub fn animating(&self) -> bool { !display_power::off() && (self.beating || self.swaying() || self.lively()) }
+    /// 只有音柱在跳、Dock 图标在晃，而且还没到画下一次的时候：主循环接着等，不用每个显示帧都走一遍
+    pub fn beat_rests(&self) -> bool { (self.beating || self.swaying()) && !(self.beating && self.beat_due()) && !self.lively() }
+    fn swaying(&self) -> bool { self.dock.swaying() || self.rest.iter().any(|v| v.dock.swaying()) }
     fn beat_due(&self) -> bool {
         self.beat_at.elapsed() >= if self.game.game_first { std::time::Duration::from_millis(50) } else { BEAT }
     }
-    /// 音柱以外，有没有东西在动
+    /// 音柱和还没到时候的 Dock 图标晃动以外，有没有东西在动
     fn lively(&self) -> bool {
         if self.prefs_motion.is_some() { return true; }
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
@@ -2540,7 +2541,7 @@ impl App {
                 let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
-        self.fanning || self.relay || self.relay_dock || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
+        self.fanning || self.relay || self.relay_dock || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.due(&self.cfg) || self.rest.iter().any(|v| v.dock.due(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
     }
 
     /// 开着的各个面板
@@ -2556,8 +2557,8 @@ impl App {
         crate::fade::set(if self.cfg.panel_fx && motion { self.cfg.rate() } else { 0.0 });
     }
     pub fn tick(&mut self) {
-        // 音柱跟着音乐一直在跳，不算
-        if self.fades().any(|p| p.restless() || p.fading()) || self.prefs_moving() || self.relay || self.relay_dock || self.dock.moving(&self.cfg) || self.bar.moving(&self.cfg.o, false) {
+        // 音柱、插件拨动的图标跟着音乐一直在跳，不算；否则放歌时缓存总等不到清理
+        if self.fades().any(|p| p.restless() || p.fading()) || self.prefs_moving() || self.relay || self.relay_dock || self.dock.gliding(&self.cfg) || self.bar.moving(&self.cfg.o, false) {
             sys::MOVED.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, std::sync::atomic::Ordering::Relaxed);
         }
         if self.g.lost.get() { self.repaint(); }
@@ -2614,7 +2615,7 @@ impl App {
                 });
             }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
-            if !d.dirty && !d.moving(&self.cfg) { continue; }
+            if !d.due(&self.cfg) { continue; }
             self.layer_changed(false);
             self.at_view(i, |a| {
                 let was = a.dock.hidden();
@@ -2813,7 +2814,8 @@ impl App {
             Ev::Note(NOTE_PRIVACY) => self.privacy_ready(),
             Ev::Timer(T_CLOCK) => {
                 self.arm_clock();
-                if self.bar.minute_changed() {
+                let minute = self.bar.minute_changed();
+                if minute {
                     // 「夜间自动」按钟点切换
                     if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark { self.g.dark = self.cfg.dark(); self.redraw_all(); }
                     self.st.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); self.each(|a| a.check_reserve());
@@ -2824,7 +2826,8 @@ impl App {
                     if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
-                self.draw_bars();
+                // 每秒只有时间在变，整分钟时电量等可能也变了
+                if minute { self.draw_bars(); } else { self.draw_bars_in(crate::bar::Part::Clock); }
                 if self.prefs.as_ref().is_some_and(|p| (p.tab, p.sec) == (2, 3) && !p.min && !p.finding) {
                     self.prefs_soon();
                 }
@@ -3426,7 +3429,7 @@ impl App {
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
-                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
+                self.sync_tray_dock(); self.draw_bar_in(Some(crate::bar::Part::Tray)); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {

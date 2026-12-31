@@ -116,6 +116,10 @@ pub struct Bar {
     /// 上次画的任务按钮有哪些；增减后正在让位
     tasks: Vec<String>, flow: bool,
     departures: std::cell::RefCell<crate::gfx::Departures>,
+    laid: Option<Laid>,
+    /// 离屏自检：上次只补画了哪一块
+    #[cfg(feature = "shot")]
+    pub patched: Option<R>,
     /// 鼠标正停在哪个托盘图标上
     on_tray: Option<tray_tip::Hover>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
@@ -144,7 +148,7 @@ impl Bar {
         Ok(Bar {
             edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -219,6 +223,29 @@ struct Sheer<'a>(Option<&'a Gfx>);
 impl<'a> Sheer<'a> { fn on(g: &'a Gfx, r: R, k: f32) -> Sheer<'a> { if k < 1.0 { g.sheer(r, k); Sheer(Some(g)) } else { Sheer(None) } } }
 impl Drop for Sheer<'_> { fn drop(&mut self) { if let Some(g) = self.0 { g.unlayer(); } } }
 fn name(h: &Hit) -> String { format!("{h:?}") }
+
+/// 定时变化的内容：只有它变了时，不必重画整条顶栏
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part { Clock, Plugins, Tray }
+impl Part {
+    fn has(self, h: &Hit) -> bool {
+        match self { Part::Clock => *h == Hit::Clock, Part::Plugins => matches!(h, Hit::Plug(_) | Hit::PluginOverflow), Part::Tray => matches!(h, Hit::Tray(..) | Hit::More) }
+    }
+}
+/// 上次画完时顶栏的样子。除了各块的内容，别的都一样才能只补一部分
+#[derive(PartialEq)]
+struct Laid { at: (i32, i32, i32, i32), scale: f32, look: (u8, f32), full: f32, tone: u32, ink: u8, lit: bool, /** 每块：点击目标、位置、宽度、内容的指纹 */ row: Vec<(Hit, f32, f32, u64)> }
+impl Laid {
+    /// 要重画的水平范围：指定的那几块，加上位置、宽度、内容变了的。None 要整条画
+    fn touched(&self, now: &Laid, part: Part) -> Option<(f32, f32)> {
+        if (self.at, self.scale, self.look, self.full, self.tone, self.ink, self.lit) != (now.at, now.scale, now.look, now.full, now.tone, now.ink, now.lit) || self.row.len() != now.row.len() { return None; }
+        let mut span: Option<(f32, f32)> = None;
+        for (a, b) in self.row.iter().zip(&now.row).filter(|(a, b)| a != b || part.has(&b.0)) {
+            for (_, x, w, _) in [a, b] { span = Some(span.map_or((*x, x + w), |s| (s.0.min(*x), s.1.max(x + w)))); }
+        }
+        span
+    }
+}
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
@@ -514,7 +541,9 @@ impl App {
         }
     }
 
-    pub fn draw_bar(&mut self) {
+    pub fn draw_bar(&mut self) { self.draw_bar_in(None) }
+    /// 只有 part 那几块的内容变了；别处也有变化、正在动时自动整条重画
+    pub fn draw_bar_in(&mut self, part: Option<Part>) {
         if crate::display_power::off() { return; }
         if self.full || !self.cfg.bar_on() || !self.bar.hidden() { self.bar.edge = None; }
         // 不显示时没有东西可滑，留着会一直以为还在动
@@ -663,7 +692,37 @@ impl App {
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
         let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0 && (full == 0.0 || full == 1.0) && (firm == 0.0 || firm == 1.0), vec![]);
-        b.surf.draw(g, |g| {
+        // 电量、音量、窗口标题这些变了不一定单独通知，每次都比一下，变了就一起补画
+        let mark_of = |p: &Piece| {
+            use std::hash::{Hash, Hasher};
+            let mut m = std::hash::DefaultHasher::new();
+            let win = |h: &isize| (*h, *h == self.fg, self.flash.contains(h), tk.get(h).map(|t| (t.progress, t.state)));
+            match &p.d {
+                D::Clock(a, z) => (a, z).hash(&mut m),
+                D::Text(t, bold, _) => (t, bold).hash(&mut m),
+                D::Status => (st.battery, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
+                D::Desks => st.desks.hash(&mut m),
+                D::Bell(n) => (*n > 0, c.dnd).hash(&mut m),
+                D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
+                D::Glyph(k) => k.hash(&mut m),
+                D::Tray(i) => (tray[*i].rev, self.tray_blink.opacity(&tray[*i]).to_bits()).hash(&mut m),
+                D::Task(i) => self.dock.items[*i].wins.iter().map(win).collect::<Vec<_>>().hash(&mut m),
+                D::Win(_, h) => (win(h), self.wins.iter().find(|w| w.hwnd == *h).map(|w| &w.title)).hash(&mut m),
+                D::Plug(i) => { let l = &plugins[*i].bar; (&l.text, &l.compact, l.icon, l.color, l.box_w.to_bits(), plugins[*i].anim).hash(&mut m) }
+                D::Logo | D::User | D::Start | D::Line | D::TraySpace | D::Gap | D::Slot => {}
+            }
+            m.finish()
+        };
+        let laid = Laid {
+            at: (b.surf.x, b.surf.y, b.surf.w, b.surf.h), scale: s, look, full, tone, ink: b.ink, lit: g.lit(),
+            row: pos.iter().enumerate().flat_map(|(z, &(x, from, to))| zones[z][from..to].iter().scan(x, |x, p| { let at = *x; *x += p.w; Some((p.hit.clone(), at, p.w, mark_of(p))) })).collect(),
+        };
+        let rest = !appearing && !b.dirty && !b.flow && b.carry.is_none() && b.hide == 0.0 && !b.go.moving() && b.departures.borrow().is_empty()
+            && drag.is_none() && !c.float_islands && !b.surf.lifted();
+        let span = part.filter(|_| rest).and_then(|p| b.laid.as_ref()?.touched(&laid, p));
+        // 正好切在两块之间：多留一点会切到旁边胶囊的圆角，边上的抗锯齿就和整条画的不一样
+        let part = span.map(|(l, r)| R::new(l, 0.0, r - l, b.surf.h as f32 / s));
+        let drawn = b.surf.try_draw_in(g, 255, part, |g| {
             if c.float_islands {
                 for &(r, radius) in &cards {
                     if full < 1.0 { g.plate(r, radius, look); }
@@ -737,6 +796,7 @@ impl App {
             for last in [false, true] {
                 for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
                     let r = R::new(x, y, p.w, bh);
+                    if matches!(p.d, D::Status) && g.out(r, 4.0) { continue; }
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
                     let hot = b.go.lit(&format!("h{}", name(&p.hit)), b.hover.as_ref() == Some(&p.hit));
                     if hot > 0.0 {
@@ -929,6 +989,8 @@ impl App {
             }
         });
         g.ink.set(0);
+        self.bar.laid = drawn.then_some(laid);
+        #[cfg(feature = "shot")] { self.bar.patched = part; }
         if !away {
             tray::set_rects(&tray);
             // 收起来的图标，应用问位置时答这个按钮
@@ -1625,14 +1687,12 @@ fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool, fg: C) {
     let fill = R::new(x + 2.0, cy - 4.25, w, 8.5);
     let radius = 1.95f32.min(w * 0.5);
     // 边框和电量一起裁剪。即使电量为零，闪电两端也有相同的开口。
-    let bolt = if ac { g.charge_bolt(frame.x + frame.w * 0.5, cy) } else { None };
     let bounds = frame.inset(-2.0);
-    let mask = bolt.as_ref().and_then(|b| g.mask_around(bounds, b, 1.0).ok());
-    if let Some(mask) = &mask { g.layer(bounds, mask, 1.0); }
+    let charging = if ac { g.charge(frame.x + frame.w * 0.5, cy, R::new(-bounds.w * 0.5, -bounds.h * 0.5, bounds.w, bounds.h)) } else { None };
+    if let Some((_, mask)) = &charging { g.layer(bounds, mask, 1.0); }
     g.stroke(frame, 3.4, case, 1.15);
     if p > 0 { g.fill(fill, radius, charge); }
-    if mask.is_some() { g.unlayer(); }
-    if let Some(bolt) = &bolt { g.path(bolt, fg); }
+    if let Some((bolt, _)) = &charging { g.unlayer(); g.path(bolt, fg); }
 }
 
 fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
@@ -1678,6 +1738,27 @@ mod tests {
         let keyboard = pieces("ENG", "", None);
         assert_eq!(keyboard.len(), 1);
         assert_eq!(keyboard[0].hit, Hit::ImeSystem);
+    }
+    #[test]
+    fn repaints_only_what_changed() {
+        use super::{Hit, Laid, Part};
+        let laid = |row: &[(Hit, f32, f32, u64)], ink| Laid { at: (0, 0, 100, 30), scale: 1.0, look: (0, 0.5), full: 0.0, tone: 0, ink, lit: true, row: row.to_vec() };
+        let old = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Tray(1, 1), 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&old, Part::Clock), Some((70.0, 100.0)));
+        assert_eq!(old.touched(&old, Part::Tray), Some((50.0, 70.0)));
+        // 没有这一块、底色变了、多了少了都整条画
+        assert_eq!(old.touched(&old, Part::Plugins), None);
+        assert_eq!(old.touched(&laid(&old.row, 2), Part::Clock), None);
+        assert_eq!(old.touched(&laid(&old.row[..2], 1), Part::Clock), None);
+        // 时间变宽，把旁边的挤过去：新旧位置都要重画
+        let wide = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Tray(1, 1), 45.0, 20.0, 0), (Hit::Clock, 65.0, 35.0, 0)], 1);
+        assert_eq!(old.touched(&wide, Part::Clock), Some((45.0, 100.0)));
+        // 别的块内容悄悄变了，也要一起画
+        let other = laid(&[(Hit::Logo, 0.0, 30.0, 7), (Hit::Tray(1, 1), 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&other, Part::Tray), Some((0.0, 70.0)));
+        // 闪烁的托盘图标只留空位
+        let gone = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Gap, 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&gone, Part::Tray), Some((50.0, 70.0)));
     }
     #[test]
     fn one_dot_per_window() {

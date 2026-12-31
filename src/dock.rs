@@ -301,10 +301,23 @@ pub struct Drag {
 /// 拨一下晃多久（秒）；一个图标最多同时叠几下
 const SWAY: f32 = 0.9;
 const POKES: usize = 4;
+/// 晃到剩多少像素就算停了，再小看不出来
+const SWAY_END: f32 = 0.4;
+/// 只有图标在晃时隔多久画一次：约 60 帧，高刷新率屏幕不必每帧重画整个 Dock
+const SWAY_GAP: std::time::Duration = std::time::Duration::from_millis(11);
+const SWAY_FADE: f32 = 5.5;
+const SWAY_TURN: f32 = 15.0;
+/// 从 t 秒往后最多还能晃到最远处的几成
+fn sway_left(t: f32) -> f32 {
+    let top = (SWAY_TURN / SWAY_FADE).atan() / SWAY_TURN;
+    (-SWAY_FADE * (t - top)).exp() / (SWAY_TURN * top).sin()
+}
+/// 拨出去 by（内部坐标），过了 t 秒还看得出在晃
+fn swaying(by: (f32, f32), t: f32, scale: f32) -> bool { t < SWAY && by.0.abs().max(by.1.abs()) * scale * sway_left(t) >= SWAY_END }
 /// 拨出去以后来回晃着停下，最远正好到 1
 fn sway(t: f32) -> f32 {
-    const A: f32 = 5.5;
-    const W: f32 = 15.0;
+    const A: f32 = SWAY_FADE;
+    const W: f32 = SWAY_TURN;
     if !(0.0..SWAY).contains(&t) { return 0.0; }
     let top = (W / A).atan() / W;
     (-A * (t - top)).exp() * (W * t).sin() / (W * top).sin() * ((SWAY - t) / 0.15).min(1.0)
@@ -502,8 +515,15 @@ impl Dock {
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
     /// 完全露在外面，没有收起也不在半路
     pub fn risen(&self) -> bool { self.hide < 0.02 }
-    pub fn moving(&self, c: &Opts) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || !self.pokes.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
+    #[cfg(feature = "shot")]
+    pub fn moving(&self, c: &Opts) -> bool { self.gliding(c) || self.swaying() }
+    /// 有图标被插件拨得还在晃
+    pub fn swaying(&self) -> bool { !self.pokes.is_empty() }
+    /// 这一帧要不要画。只有图标在晃时不跟满刷新率
+    pub fn due(&self, c: &Opts) -> bool { self.dirty || self.gliding(c) || self.swaying() && self.last.elapsed() >= SWAY_GAP }
+    /// 图标晃动以外的动画
+    pub fn gliding(&self, c: &Opts) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
     fn partial(c: &Opts) -> bool { c.dock_float && !c.autohide && c.dock_visible < 100.0 }
@@ -534,7 +554,8 @@ impl Dock {
         self.amp = if still { amp } else { amplify(self.amp, amp, dt, c.rate()) };
         self.hide = if !c.slide_fx || still { hide } else { crate::glide::auto_hide(self.hide, hide, dt, c.rate()) };
         self.bounce.retain(|_, b| b.active(c, self.last));
-        self.pokes.retain(|p| p.2.elapsed().as_secs_f32() < SWAY);
+        let scale = self.surf.scale;
+        self.pokes.retain(|p| swaying(p.1, p.2.elapsed().as_secs_f32(), scale));
         self.dirty = true;
     }
     pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Bounce::Launch(Instant::now())); self.dirty = true; }
@@ -556,7 +577,6 @@ impl Dock {
         if self.pokes.iter().filter(|p| p.0 == k).count() >= POKES { return false; }
         let by = by.map_or((0.0, -self.icon * 0.3), |v| turn_in(self.pos, v));
         self.pokes.push((k, by, Instant::now()));
-        self.dirty = true;
         true
     }
 
@@ -2379,6 +2399,13 @@ mod tests {
         let v: Vec<f32> = (0..=100).map(|i| sway(SWAY * i as f32 / 100.0)).collect();
         assert!((v.iter().copied().fold(0.0, f32::max) - 1.0).abs() < 0.02 && v.iter().all(|x| *x > -0.6));
         assert!(v[0] == 0.0 && v[100] == 0.0 && v[99].abs() < 0.01 && sway(9.0) == 0.0);
+        // 提前停下时剩的幅度确实看不出来；拨得越轻停得越早
+        for (by, scale) in [(3.0, 1.0), (14.0, 1.5), (40.0, 2.0)] {
+            let end = (0..=900).map(|i| i as f32 / 1000.0).find(|t| !swaying((0.0, -by), *t, scale)).unwrap();
+            assert!((0..=900).map(|i| i as f32 / 1000.0).filter(|t| *t >= end).all(|t| sway(t).abs() * by * scale <= SWAY_END + 0.01), "{by} {end}");
+            assert!(end > 0.3);
+        }
+        assert!(swaying((0.0, -3.0), 0.4, 2.0) && !swaying((0.0, -3.0), 0.6, 1.0) && !swaying((0.0, 0.0), 0.0, 1.0));
         // 叠几下、拨得再狠也有个限度
         let far = swayed([((900.0, -900.0), 0.08), ((900.0, -900.0), 0.08)].into_iter(), 50.0);
         assert_eq!((far, swayed([((0.0, 900.0), 0.08)].into_iter(), 50.0).1), ((20.0, -20.0), 5.0));

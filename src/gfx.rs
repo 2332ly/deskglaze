@@ -270,6 +270,8 @@ pub struct Gfx {
     widths: RefCell<HashMap<u64, f32>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
     lines: RefCell<HashMap<u64, IDWriteTextLayout>>,
+    /// 以原点为中心的充电闪电和它周围的镂空。抠一次要几毫秒，形状又不变，用时只平移
+    charge: RefCell<Option<(ID2D1Geometry, ID2D1Geometry)>>,
     /// 当前生效的裁剪区，完全落在外面的不画
     clips: RefCell<Vec<R>>,
     comp: Option<Compositor>,
@@ -361,7 +363,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), charge: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, cast: (0.0, 1.0), finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), round_stroke: Default::default(), lin_grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), flat: Default::default() })
         }
     }
 
@@ -862,7 +864,7 @@ impl Gfx {
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
     /// 充电闪电。上下两半绕中心旋转对称，外折角与尖端略微收圆。
-    pub fn charge_bolt(&self, cx: f32, cy: f32) -> Option<ID2D1Geometry> {
+    fn charge_bolt(&self, cx: f32, cy: f32) -> Option<ID2D1Geometry> {
         if self.dry.get() { return None; }
         unsafe {
             let path = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
@@ -886,8 +888,22 @@ impl Gfx {
             path.cast().ok()
         }
     }
+    /// 充电闪电和给它让出留白的遮罩，中心在 (cx, cy)。bounds 是遮罩相对中心的范围，每次都要一样
+    pub fn charge(&self, cx: f32, cy: f32, bounds: R) -> Option<(ID2D1Geometry, ID2D1Geometry)> {
+        if self.dry.get() { return None; }
+        let mut kept = self.charge.borrow_mut();
+        if kept.is_none() {
+            let bolt = self.charge_bolt(0.0, 0.0)?;
+            let mask = self.mask_around(bounds, &bolt, 1.0).ok()?;
+            *kept = Some((bolt, mask));
+        }
+        let (bolt, mask) = kept.as_ref()?;
+        let at = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx, M32: cy };
+        let put = |p: &ID2D1Geometry| unsafe { self.rt.GetFactory().ok()?.CreateTransformedGeometry(p, &at).ok()?.cast().ok() };
+        Some((put(bolt)?, put(mask)?))
+    }
     /// 用同一块遮罩裁剪前景轮廓周围的留白，保留背景的透明度。
-    pub fn mask_around(&self, bounds: R, front: &ID2D1Geometry, gap: f32) -> Result<ID2D1Geometry> {
+    fn mask_around(&self, bounds: R, front: &ID2D1Geometry, gap: f32) -> Result<ID2D1Geometry> {
         unsafe {
             let factory = self.rt.GetFactory()?;
             let base = factory.CreateRectangleGeometry(&bounds.d2())?;
@@ -1642,6 +1658,7 @@ impl Surface {
 pub struct Departures(Vec<(String, R, ID2D1Bitmap)>);
 
 impl Departures {
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
     pub fn take(&mut self, surf: &Surface, g: &Gfx, go: &crate::glide::Glide, id: String, r: R) {
         if go.still.get() || !surf.shown.get() || self.0.len() >= 24 { return; }
         if let Some((r, image)) = surf.snapshot_rect(g, r) {
@@ -3023,6 +3040,37 @@ mod tests {
         lay(&mut px, (4, 3), (3, 2, 9), 2, &src);
         lay(&mut px, (4, 3), (9, 9, 4), 2, &src);
         lay(&mut px, (4, 3), (0, 0, 0), 2, &src);
+    }
+
+    /// 缓存后平移的充电图标，和每次在原位现抠的画得一样
+    #[test]
+    fn cached_charge_matches_fresh() {
+        let g = Gfx::new(RENDER_CPU).unwrap();
+        for (scale, cx, cy) in [(1.0, 20.0, 15.0), (1.5, 33.37, 15.0), (1.25, 41.9, 14.6), (2.0, 20.25, 15.5)] {
+            let mut s = Surface::bare(w!("STATIC"), false, scale).unwrap();
+            s.place(0, 0, 160, 64);
+            let at = R::new(cx - 13.75, cy - 7.75, 27.5, 15.5);
+            let shot = |cached: bool| {
+                assert!(s.draw_hidden(&g, 255, |g| {
+                    let (bolt, mask) = if cached { g.charge(cx, cy, R::new(-13.75, -7.75, 27.5, 15.5)).unwrap() } else {
+                        let bolt = g.charge_bolt(cx, cy).unwrap();
+                        let mask = g.mask_around(at, &bolt, 1.0).unwrap();
+                        (bolt, mask)
+                    };
+                    g.layer(at, &mask, 1.0);
+                    g.fill(at, 3.0, rgba(0x31C95B, 1.0));
+                    g.unlayer();
+                    g.path(&bolt, rgba(0xFFFFFF, 1.0));
+                }));
+                let mut v = vec![];
+                assert!(s.bits(|px, _| v = px.to_vec()));
+                v
+            };
+            let (a, b) = (shot(false), shot(true));
+            assert!(a.iter().any(|x| *x != 0));
+            let far = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(far <= 4, "{scale} {cx}: {far}");
+        }
     }
 
     /// 换大小时新位图没建成，手里还是旧的：照新的大小读写就越界了
