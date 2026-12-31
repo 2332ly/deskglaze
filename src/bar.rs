@@ -1,5 +1,6 @@
 //! 顶栏
 mod adaptive;
+pub(crate) mod edge;
 mod floating;
 mod tray_tip;
 use crate::app::App;
@@ -90,6 +91,7 @@ pub struct Bar {
     pub slot: crate::slots::Slot,
     pub surf: Surface,
     pub sensor: Surface,
+    pub(crate) edge: Option<edge::Edge>,
     pub hits: Vec<(R, Hit)>,
     overflow: Vec<usize>,
     pub hover: Option<Hit>,
@@ -140,6 +142,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
+            edge: None,
             slot: Default::default(),
             surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
@@ -492,20 +495,28 @@ impl App {
         }
     }
 
-    /// 仅在顶栏完全收起且启用自动隐藏时显示边缘感应条（按缩放适配厚度）
+    /// 有延迟时不放置挡住点击的窗口。0 ms 保留原来的即时感应条和拖放行为。
     pub fn sync_bar_sensor(&mut self) {
         if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
             let q = bar_sensor_at(a, self.screen, self.cfg.low(), self.scale);
+            if self.cfg.bar_reveal_ms.round() > 0.0 {
+                if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
+                edge::track(&mut self.bar.edge, self.bar.sensor.hwnd, q);
+                return;
+            }
+            self.bar.edge = None;
             if self.bar.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.bar.sensor); }
-        } else if self.bar.sensor.shown.get() {
-            self.bar.sensor.show(false);
+        } else {
+            self.bar.edge = None;
+            if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         }
     }
 
     pub fn draw_bar(&mut self) {
         if crate::display_power::off() { return; }
+        if self.full || !self.cfg.bar_on() || !self.bar.hidden() { self.bar.edge = None; }
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.bar_on() || self.bar.hidden() {
             self.tray_hover(TrayFrom::Bar, None);

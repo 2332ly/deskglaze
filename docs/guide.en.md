@@ -69,6 +69,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | System → General → macOS names for Chinese | Use macOS names for File Explorer, Recycle Bin and App panel in Simplified Chinese. Local translations take precedence |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Clock | Choose a preset or preview a custom format such as `yyyy/MM/dd ddd HH:mm:ss`. Press Enter to save or Esc to cancel. Separate the date and time with two spaces to show them on two lines when the bar height is at least 40 |
+| Top bar → General → Reveal delay | With auto-hide on, hover at the screen edge for 200 ms to reveal the bar. A click goes to the underlying window and cancels the timer until you leave the edge and return. Set the delay to 0 ms for instant reveal. |
 | Top bar → General → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
 | Plugin center → Installed | Click the switch on the right to enable or disable a plugin. Clicking its name or description leaves the setting unchanged |
 | Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
@@ -85,7 +86,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 **Using the Dock alone**? Turn off **Show top bar** under **Top bar**, then enable **Tray and plugins when there is no top bar** under **Dock → What to show**. You can also limit the Dock to windows on the current virtual desktop there.
 
-**Control center** lets you manage Wi-Fi, Bluetooth, brightness, volume and audio output. Open Resource monitor to sort apps by CPU or memory usage and end a task after confirmation.
+**Control center** lets you manage Wi-Fi, Bluetooth, brightness, volume and audio output. Press `Esc` or click another window to close it. Open Resource monitor to sort apps by CPU or memory usage and end a task after confirmation.
 
 **Notification center** groups alerts by app. Reading Windows notifications requires permission in Windows privacy settings. When DeskGlaze shows its own banners, it temporarily disables the corresponding Windows banners and restores them when you turn the option off or quit.
 

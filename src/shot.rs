@@ -750,11 +750,29 @@ pub fn run() {
                 });
                 pump(50);
             }
-            // 顶栏收起后把鼠标移到边缘的感应条上：先 tuck:1
+            // 顶栏收起后模拟指针移到边缘。只对自检窗口注入事件，不移动系统鼠标。
             "peek" => {
-                let mut h = 0;
-                with(|a| { let (q, s) = (&a.bar.sensor, a.screen); h = q.hwnd.0 as isize; say(format!("感应条 显示={} 位置 {:?}，离屏幕右边 {}", q.shown.get(), (q.x, q.y, q.w, q.h), s.right - q.x - q.w)); });
-                emit(Ev::Move(h, 50, 1));
+                with(|a| {
+                    if a.bar.edge.is_none() {
+                        assert!(a.bar.sensor.shown.get());
+                        a.wake_bar_from_sensor();
+                        return;
+                    }
+                    assert!(!a.bar.sensor.shown.get());
+                    let pt = POINT { x: a.bar.span.0 + 50, y: if a.cfg.low() { a.screen.bottom - 1 } else { a.screen.top } };
+                    let delay = Duration::from_millis(a.cfg.bar_reveal_ms.round() as u64);
+                    let t = Instant::now();
+                    a.bar_edge_at(pt, false, t);
+                    assert!(!a.bar.mouse);
+                    a.bar_edge_at(pt, true, t);
+                    a.bar_edge_at(pt, false, t + delay);
+                    assert!(!a.bar.mouse);
+                    a.bar_edge_at(POINT { y: (a.screen.top + a.screen.bottom) / 2, ..pt }, false, t + delay);
+                    a.bar_edge_at(pt, false, t + delay);
+                    a.bar_edge_at(pt, false, t + delay * 2);
+                    assert!(a.bar.mouse);
+                    say(format!("顶栏等待 {} ms，点击穿透且离开再进入后正常唤出", delay.as_millis()));
+                });
                 pump(350);
                 with(|a| say(format!("移上去后 收起={:.2} 顶栏显示={} 感应条显示={}", a.bar.hide, a.bar.surf.shown.get(), a.bar.sensor.shown.get())));
                 pump(1200);
@@ -2126,6 +2144,20 @@ pub fn run() {
                 say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
             }),
             "close" => with(|a| a.close_pop()),
+            "controlesc" => {
+                with(|a| { a.close_pop(); a.open_control(popup::At::BelowRight(360.0)); });
+                pump(200);
+                let mut h = 0;
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(matches!(p.kind, popup::Kind::Control));
+                    h = p.surf.hwnd.0 as isize;
+                });
+                emit(Ev::Key(h, VK_ESCAPE.0));
+                pump(200);
+                with(|a| assert!(a.pop.is_none()));
+                say("控制中心 Esc 关闭通过".into());
+            }
             "bluetooth" => {
                 use bluetooth::{Do, Panel};
                 use popup::{Act, At, Kind};
