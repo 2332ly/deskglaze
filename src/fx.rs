@@ -876,8 +876,16 @@ const EYE_PRESS: u32 = WM_APP + 9;
 /// 上次把鼠标位置告诉眼线程的时间
 static MOVED: AtomicU32 = AtomicU32::new(0);
 /// 兜底监听标题栏右上角左键按下：部分自绘标题栏框架（如 GPUI）会吞掉 WM_NCLBUTTONDOWN 而不调 SetCapture，
-/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调内不做锁、SendMessage 或耗时操作，只把坐标发给眼线程。
+/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调不等待锁或其他线程，不做同步窗口查询。
 unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lp.0 != 0 && BAR_EDGES.load(Ordering::Relaxed) {
+        match wp.0 as u32 {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                crate::bar::edge::pointer((*(lp.0 as *const MSLLHOOKSTRUCT)).pt, wp.0 != WM_MOUSEMOVE as usize);
+            }
+            _ => {}
+        }
+    }
     if code == HC_ACTION as i32 && lp.0 != 0 && DESKTOP_CLICKS.load(Ordering::Relaxed)
         && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         crate::desk::mouse(wp.0 as u32, &*(lp.0 as *const MSLLHOOKSTRUCT));
@@ -902,6 +910,14 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// 低级鼠标钩子单独用一个线程：全系统的鼠标移动都要等它返回，不能和会等别的窗口回话的眼线程放在一起
 static MOUSE_TID: AtomicU32 = AtomicU32::new(0);
 static DESKTOP_CLICKS: AtomicBool = AtomicBool::new(false);
+static BAR_EDGES: AtomicBool = AtomicBool::new(false);
+
+/// 仅在有收起的顶栏等待悬停时复用现有鼠标监听。
+pub(crate) fn bar_edges(on: bool) {
+    if BAR_EDGES.swap(on, Ordering::SeqCst) == on { return; }
+    if on { mouse_watch(); }
+    mouse_look();
+}
 
 /// 桌面和窗口动画共用一个鼠标钩子，任一功能单独开启时也能工作。
 pub fn desktop_clicks(on: bool) {
@@ -947,7 +963,7 @@ fn start_mouse_watch() {
         HOVER.store(!crate::sys::win10(), Ordering::Relaxed);
         let mut hook: Option<HHOOK> = None;
         loop {
-            let on = ARMED.load(Ordering::SeqCst) || DESKTOP_CLICKS.load(Ordering::SeqCst);
+            let on = ARMED.load(Ordering::SeqCst) || DESKTOP_CLICKS.load(Ordering::SeqCst) || BAR_EDGES.load(Ordering::SeqCst);
             if on && hook.is_none() {
                 hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), None, 0).ok();
             } else if !on {

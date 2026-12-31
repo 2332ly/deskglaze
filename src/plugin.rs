@@ -849,6 +849,8 @@ impl Plugin {
     /// 要叠成两行的上下两段；只有一段时是 None，照常一行
     pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn dock_visible(&self, playing: bool) -> bool { self.on && (!self.cover || !self.cover_hide || playing) }
+    /// 关闭顶栏后 Dock 可以接管顶栏插件。已有独立 Dock 入口的插件只显示一次。
+    pub fn fill_dock(&self) -> bool { self.visible() && !self.has_dock() }
     pub fn visible(&self) -> bool { self.on && !self.ext.hide_bar && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
     fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }

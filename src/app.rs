@@ -56,6 +56,7 @@ pub const T_PANEL: usize = 22;
 const T_PLUGIN_METER: usize = 23;
 pub const T_DESK: usize = 24;
 const T_DESK_VISIBILITY: usize = 101;
+pub(crate) const T_BAR_EDGE: usize = 102;
 pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
@@ -2381,6 +2382,7 @@ impl App {
                 a.bar.hover = None;
                 a.tray_hover(crate::bar::TrayFrom::Bar, None);
                 a.bar.surf.show(false);
+                a.bar.edge = None;
                 a.bar.sensor.show(false);
                 a.place_slot(None);
                 a.dock.mouse = None;
@@ -2893,6 +2895,11 @@ impl App {
                 }
             }
             Ev::Timer(T_CORNER) => { let i = self.mouse_view(); self.at_view(i, |a| a.corner()) }
+            Ev::Note(NOTE_BAR_EDGE) => self.arm_bar_edge(),
+            Ev::Timer(T_BAR_EDGE) => {
+                self.untimer(T_BAR_EDGE);
+                self.check_bar_edge();
+            }
             Ev::Timer(T_TIP) => { self.untimer(T_TIP); self.each(|a| a.tray_stay()); }
             Ev::Timer(T_HOVER) => { self.untimer(T_HOVER); self.each(|a| a.dock.armed = false); let i = self.mouse_view(); self.at_view(i, |a| a.hover_preview()); }
             Ev::Timer(T_LEAVE) => {
@@ -3372,7 +3379,12 @@ impl App {
     }
 
     pub fn wake_bar_from_sensor(&mut self) {
-        if self.full || !self.cfg.bar_on() || !self.cfg.bar_autohide || !self.bar.sensor.shown.get() || self.bar.mouse { return; }
+        if !self.bar.sensor.shown.get() { return; }
+        self.reveal_bar();
+    }
+
+    pub(crate) fn reveal_bar(&mut self) {
+        if self.full || !self.cfg.bar_on() || !self.cfg.bar_autohide || !self.bar.hidden() || self.bar.mouse { return; }
         self.bar.mouse = true;
         self.bar.dirty = true;
         self.timer(T_LEAVE, 450);
@@ -3380,7 +3392,9 @@ impl App {
 
     /// 拖拽松手或远程绝对定位后可能没有移动消息。先命中可见感应条，再检查实际接收输入的窗口。
     fn edge_poll(&mut self, ago: u32) {
-        if ago > 600 || !crate::dock::live_cursor() || self.sensors().next().is_none() { return; }
+        if ago > 600 || !crate::dock::live_cursor() { return; }
+        if self.bar.edge.is_some() || self.rest.iter().any(|v| v.bar.edge.is_some()) { self.check_bar_edge(); }
+        if self.sensors().next().is_none() { return; }
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() { return; }
         let Some(id) = self.sensors().find(|(_, s)| in_rect(pt, s.bounds())).map(|(_, s)| s.hwnd.0 as isize) else { return };

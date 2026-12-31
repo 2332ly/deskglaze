@@ -1883,6 +1883,7 @@ impl App {
             r.flip(t!("set.bar.hide"), "bar_autohide");
             if self.cfg.bar_autohide {
                 r.pick(t!("set.dock.hide.when"), "bar_hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
+                r.slide(t!("set.bar.reveal"), "bar_reveal_ms", |v| format!("{v:.0} ms"));
                 r.note(t!("set.bar.hide.note"));
                 r.switch(t!("set.bar.sliver"), t!("set.bar.sliver.sub"), self.cfg.bar_sliver, Act::Toggle("bar_sliver"));
             }

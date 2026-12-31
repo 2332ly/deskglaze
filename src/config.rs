@@ -159,6 +159,7 @@ opts! {
         dock_dot_opacity = 1.0, 0.0, 1.0;
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         divider_width = 13.0, 4.0, 64.0; dock_visible = 100.0, 30.0, 100.0;
+        bar_reveal_ms = 200.0, 0.0, 1000.0;
         hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
@@ -1412,6 +1413,18 @@ mod tests {
                 assert_eq!(c.top_reserve(blocked), 0.0);
             }
         }
+    }
+
+    #[test]
+    fn bar_reveal_delay_is_independent_of_dock_hide_wait() {
+        let mut c = Config::parse("bar_autohide=1\nhide_wait=0.8");
+        assert_eq!((c.bar_reveal_ms, c.hide_wait), (200.0, 0.8));
+        for delay in [0.0, 350.0, 1000.0] {
+            c.bar_reveal_ms = delay;
+            assert_eq!(Config::parse(&c.text()).bar_reveal_ms, delay);
+        }
+        assert_eq!(Config::parse("bar_reveal_ms=-1").bar_reveal_ms, 0.0);
+        assert_eq!(Config::parse("bar_reveal_ms=8000").bar_reveal_ms, 1000.0);
     }
 
     #[test]
