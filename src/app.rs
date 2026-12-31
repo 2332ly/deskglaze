@@ -55,6 +55,7 @@ pub const T_LOAD: usize = 77;
 pub const T_PANEL: usize = 22;
 const T_PLUGIN_METER: usize = 23;
 pub const T_DESK: usize = 24;
+const T_DESK_VISIBILITY: usize = 101;
 pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
@@ -671,6 +672,7 @@ pub struct App {
     pub listers: Vec<isize>,
     /// 各屏各边上次占用的像素
     room: Vec<[i32; 4]>,
+    icon_retries: u8,
     /// 从别处拖着东西，正停在哪个应用上
     pub offer: crate::capture_offer::Offer,
     pub haul: Option<crate::haul::Drag>,
@@ -1206,6 +1208,7 @@ impl App {
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         a.calendar_timer();
         fx::desktop_clicks(a.cfg.desk_dbl);
+        a.resume_desktop_icons();
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
         a.hotkeys();
@@ -1227,6 +1230,7 @@ impl App {
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
             capture_paused: None,
+            icon_retries: 0,
             icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
@@ -1276,6 +1280,21 @@ impl App {
 
     pub fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.ctl), id, ms, None); } }
     pub fn untimer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.ctl), id); } }
+
+    fn resume_desktop_icons(&mut self) {
+        if !self.cfg.remember_icons() { return; }
+        if crate::desk::resume_visibility() {
+            self.icon_retries = 0;
+        } else if self.icon_retries < 8 {
+            self.icon_retries += 1;
+            self.timer(T_DESK_VISIBILITY, 500);
+        }
+    }
+
+    pub fn capture_desktop_icons(&self) {
+        // 登录时若未能应用上次的选择，不用当前的临时状态覆盖它。
+        if self.cfg.remember_icons() && self.icon_retries == 0 { crate::desk::capture_visibility(); }
+    }
 
     /// 保存失败后独立重试，不用等插件再写一次。
     pub fn save_cfg(&mut self) -> bool {
@@ -1677,6 +1696,11 @@ impl App {
         self.sync_capture(true);
         if n.tray_blink != old.tray_blink || n.tray_host != old.tray_host { self.update_tray_blink(false); }
         fx::desktop_clicks(n.desk_dbl);
+        if old.remember_icons() != n.remember_icons() {
+            self.untimer(T_DESK_VISIBILITY);
+            self.icon_retries = 0;
+            if n.remember_icons() { self.capture_desktop_icons(); } else { crate::desk::remember_visibility(None); }
+        }
         if old.desk_dbl && !n.desk_dbl { crate::desk::restore_visibility(None); }
         self.save_cfg();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
@@ -2839,6 +2863,10 @@ impl App {
                 self.untimer(T_DESK);
                 if crate::desk::settle() { self.timer(T_DESK, 500); }
             }
+            Ev::Timer(T_DESK_VISIBILITY) => {
+                self.untimer(T_DESK_VISIBILITY);
+                if self.icon_retries != 0 { self.resume_desktop_icons(); }
+            }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
@@ -3380,6 +3408,8 @@ impl App {
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
                 crate::desk::restore_visibility(None);
+                self.icon_retries = 0;
+                self.resume_desktop_icons();
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
                 if self.cfg.hide_taskbar { taskbar::hide(); }
                 self.each(|a| { a.top.release(); a.bot.release(); });
@@ -3487,7 +3517,13 @@ impl App {
             NOTE_ATTACH=>{self.refresh_headsets(); self.plugins.signal("device.connected","{}");}
             NOTE_DETACH=>{self.refresh_headsets(); self.plugins.signal("device.disconnected","{}");}
             NOTE_SHELF => self.isle_gone(),
-            NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
+            NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl, |hidden| {
+                if self.cfg.remember_icons() {
+                    self.untimer(T_DESK_VISIBILITY);
+                    self.icon_retries = 0;
+                    crate::desk::remember_visibility(Some(hidden));
+                }
+            }),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
             NOTE_BLUETOOTH => self.on_pop(|a| {

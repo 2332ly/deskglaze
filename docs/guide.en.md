@@ -72,7 +72,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | Top bar → General → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
 | Plugin center → Installed | Click the switch on the right to enable or disable a plugin. Clicking its name or description leaves the setting unchanged |
 | Plugin center → Installed → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
-| System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
+| System → General | Enable **Double-click empty desktop space to show or hide icons**, then turn on **Remember desktop icon visibility** (off by default) to resume where you left off when DeskGlaze next starts. Turning off double-clicking or quitting still restores the original Windows setting. The watchdog restores it after a crash. |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | App panel → File search in Spotlight | Off by default. Type two or more characters to look up local files and folders by name. Auto tries a running Everything instance first, then Windows Search. Select a result with the arrow keys and press Enter to open it |
 | Windows & hotkeys → Hotkeys → Win + number for Dock apps | Off by default. Win + 1 through Win + 0 select the first ten apps or groups on the pointer’s screen. Press again to cycle an app’s windows. The launcher, separators and plugins don’t count |

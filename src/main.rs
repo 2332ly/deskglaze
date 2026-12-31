@@ -432,12 +432,13 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 fn shutdown_clean(keep_shots: bool) {
     fx::desktop_clicks(false);
+    let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    if let Some(a) = &a { a.capture_desktop_icons(); }
     desk::restore_visibility(None);
     if !cfg!(feature = "shot") {
         if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
-    let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);

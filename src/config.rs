@@ -153,7 +153,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
+        desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;
@@ -319,6 +319,7 @@ pub struct Config {
     pub first_run: bool,
 }
 impl Opts {
+    pub fn remember_icons(&self) -> bool { self.desk_dbl && self.desk_remember }
     pub fn genie_enabled(&self) -> bool { self.genie && (self.genie_min || self.genie_open || self.genie_close || self.genie_tray) }
     /// 录屏选区消失后也要保持暂停，直到用户手动关闭。全屏与窗口动画沿用同一套多屏判断。
     pub fn pause_capture(&self, game: bool, any_full: bool) -> bool { self.recording_mode || game || any_full }
@@ -948,6 +949,16 @@ mod tests {
         }
         assert_eq!(saved.motion_style, 2);
         assert_eq!(saved.bar_keep, ["a", "b"]);
+    }
+
+    #[test]
+    fn remember_icons_requires_desktop_double_click() {
+        assert!(!Config::parse("desk_dbl=1").desk_remember);
+        assert!(!Config::parse("desk_remember=1").remember_icons());
+        let mut c = Config::parse("desk_dbl=1\ndesk_remember=1");
+        assert!(Config::parse(&c.text()).remember_icons());
+        *c.flag("desk_remember").unwrap() = false;
+        assert!(c.desk_dbl && !Config::parse(&c.text()).remember_icons());
     }
 
     #[test]
