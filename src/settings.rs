@@ -2275,6 +2275,9 @@ impl App {
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
         r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
+        if self.cfg.desk_dbl {
+            r.switch(t!("set.desk.remember"), t!("set.desk.remember.sub"), self.cfg.desk_remember, Act::Toggle("desk_remember"));
+        }
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
         if self.cfg.admin && crate::admin::stale() {

@@ -83,7 +83,7 @@ fn desktop_view(root: HWND) -> Option<HWND> {
     }
 }
 
-pub fn double_click(enabled: bool) {
+pub fn double_click(enabled: bool, changed: impl FnOnce(bool)) {
     let Some((first, last)) = PENDING.lock().unwrap().take() else { return };
     if !enabled { return; }
     let hit = HWND(last.target as _);
@@ -106,7 +106,9 @@ pub fn double_click(enabled: bool) {
             }
         }
         if WindowFromPoint(last.pt) != hit { return Ok(()); }
-        change_visibility(&visibility_file(), hidden, crate::taskbar::guard_alive(), |to| d.set_hidden(to))
+        change_visibility(&visibility_file(), hidden, crate::taskbar::guard_alive(), |to| d.set_hidden(to))?;
+        changed(!hidden);
+        Ok(())
     })());
 }
 
@@ -157,6 +159,61 @@ pub fn restore_visibility(owner: Option<u32>) -> bool {
     let result = recover_visibility(&visibility_file(), owner, |hidden| Desk::open()?.set_hidden(hidden));
     let ok = result.is_ok();
     note("还原桌面图标显隐", result);
+    ok
+}
+
+// .state 给守护进程还原 Windows 原状，.last 只在 DeskGlaze 或 Explorer 重启后使用。
+// 记住的是绝对状态。两次双击回到原状时，仍要更新 .last。
+fn save_last(path: &Path, hidden: Option<bool>) -> std::io::Result<()> {
+    let last = path.with_extension("last");
+    if let Some(hidden) = hidden {
+        return crate::dist::write(&last, if hidden { b"hidden" } else { b"visible" });
+    }
+    match std::fs::remove_file(last) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+pub fn remember_visibility(hidden: Option<bool>) {
+    if cfg!(feature = "shot") { return; }
+    note("保存桌面图标显隐", save_last(&visibility_file(), hidden).map_err(Into::into));
+}
+
+/// 启用时也可能已经双击隐藏。退出前再取一次，兼顾从 Explorer 菜单做的修改。
+pub fn capture_visibility() {
+    if cfg!(feature = "shot") { return; }
+    note("记录桌面图标显隐", (|| {
+        let hidden = Desk::open()?.hidden()?;
+        save_last(&visibility_file(), Some(hidden))?;
+        Ok(())
+    })());
+}
+
+fn apply_last(path: &Path, guarded: bool, current: impl FnOnce() -> windows::core::Result<bool>,
+    mut set: impl FnMut(bool) -> windows::core::Result<()>) -> windows::core::Result<()> {
+    // 启动时可能还没能还原上次的记录，不能把临时状态当成这次的原状。
+    recover_visibility(path, None, &mut set)?;
+    let target = match std::fs::read(path.with_extension("last")) {
+        Ok(v) if v == b"hidden" => true,
+        Ok(v) if v == b"visible" => false,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let hidden = current()?;
+    if hidden != target { change_visibility(path, hidden, guarded, set)?; }
+    Ok(())
+}
+
+/// 登录时桌面视图可能晚于任务栏就绪。失败时由界面定时器重试，不阻塞启动。
+pub fn resume_visibility() -> bool {
+    if cfg!(feature = "shot") { return true; }
+    let result = Desk::open().and_then(|d| {
+        apply_last(&visibility_file(), crate::taskbar::guard_alive(), || d.hidden(), |hidden| d.set_hidden(hidden))
+    });
+    let ok = result.is_ok();
+    note("应用上次桌面图标显隐", result);
     ok
 }
 
@@ -605,6 +662,64 @@ mod tests {
         // Explorer 在调用中途出错，无法断定是否生效，下次启动仍有原状态。
         assert!(change_visibility(&path, false, true, fail).is_err());
         recover_visibility(&path, None, |to| { assert!(!to); Ok(()) }).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn remembered_visibility_survives_exit_and_guard_recovery() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("deskglaze-remember-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-icons.state");
+        let pid = std::process::id();
+        for before in [false, true] {
+            let desktop = Cell::new(before);
+            let set = |hidden| { desktop.set(hidden); Ok(()) };
+            let current = || Ok(desktop.get());
+            // 先双击，随后才打开记忆选项。正常退出必须只消耗还原记录。
+            change_visibility(&path, before, true, set).unwrap();
+            save_last(&path, Some(desktop.get())).unwrap();
+            recover_visibility(&path, None, set).unwrap();
+            assert_eq!(desktop.get(), before);
+            assert!(!path.exists());
+
+            // 缺失守护进程或 Explorer 尚未就绪时，保留选择，等待重试。
+            assert!(apply_last(&path, false, current, set).is_err());
+            assert!(apply_last(&path, true, || Err(E_FAIL.into()), set).is_err());
+            assert_eq!(desktop.get(), before);
+            assert!(!path.exists());
+            apply_last(&path, true, current, set).unwrap();
+            assert_eq!(desktop.get(), !before);
+            assert_eq!(original(&path).unwrap(), Some((pid, before)));
+
+            // 上一次的还原还没成功（如 Explorer 重启），也要保留真正的原状。
+            apply_last(&path, true, current, set).unwrap();
+            assert_eq!(desktop.get(), !before);
+            recover_visibility(&path, Some(pid), set).unwrap();
+            assert_eq!(desktop.get(), before);
+            apply_last(&path, true, current, set).unwrap();
+            assert_eq!(desktop.get(), !before);
+
+            // 再次双击回到原状。即使没有还原记录，也要记住新的选择。
+            change_visibility(&path, desktop.get(), true, set).unwrap();
+            save_last(&path, Some(desktop.get())).unwrap();
+            assert!(!path.exists());
+            apply_last(&path, true, current, |_| panic!("已经是目标状态")).unwrap();
+            desktop.set(!before);
+            apply_last(&path, true, current, set).unwrap();
+            assert_eq!(desktop.get(), before);
+            // 关闭记忆不会动桌面，也不能清掉本次退出所需的还原记录。
+            save_last(&path, None).unwrap();
+            assert_eq!(original(&path).unwrap(), Some((pid, !before)));
+            recover_visibility(&path, None, set).unwrap();
+            assert_eq!(desktop.get(), !before);
+        }
+        let untouched = || panic!("没有有效选择时不应读取桌面");
+        let unexpected = |_| panic!("没有有效选择时不应修改桌面");
+        apply_last(&path, true, untouched, unexpected).unwrap();
+        std::fs::write(path.with_extension("last"), b"broken").unwrap();
+        apply_last(&path, true, untouched, unexpected).unwrap();
+        save_last(&path, None).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
