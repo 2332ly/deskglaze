@@ -23,7 +23,8 @@ pub const MENU: usize = 30;
 /// 9 起图层能单独设置材质、底色浓度和模糊度，画布支持 #RRGGBBAA。
 /// 10 起提供公共灵动岛、命令、独立进程、跨插件服务和原生能力。
 /// 11 起提供音效、桌面自动化、拖放、服务发现与流式连接。
-pub const API: &str = "11";
+/// 12 起 desk.media.onSpectrum(opts, fn) 支持按需 4096 点 RFFT（最高 256 段）频谱与可选波形，画布支持主题色@alpha、渐变、柔光、rrect、curve、cover 原生专辑封面及紧凑批量原语（bars/rbars/mgrid/curveu），图层发送 cover 遮挡事件。
+pub const API: &str = "12";
 pub const MAC_NAMES: &str = "macos-zh";
 const MAC_MANIFEST: &str = include_str!("../examples/plugins/macos-zh/plugin.ini");
 /// 中文命名沿用原来的启用记录，只在外观主题中管理。
@@ -1282,7 +1283,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 插件窗口变化 */ pub windows: Vec<(String, crate::layer::Notice)>, pub canvas_ready: bool, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub(crate) quiet:bool, pub(crate) meter:Option<[u16;5]>, cover_rev: u64, cover_msg: String, pub(crate) watches_removed:bool, pub(crate) idle:Option<bool>, pub(crate) full:Option<bool>, stats: Option<(Instant,serde_json::Value)>, active_provider: Option<String>, pub requests: Vec<(String,serde_json::Value)>, island_snapshot: String, island_view: (String, String, bool, u32, u32), island_pending: Option<u64>, pub island_rev: u64, pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 插件窗口变化 */ pub windows: Vec<(String, crate::layer::Notice)>, pub canvas_ready: bool, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 选择不可用时按稳定的插件 ID 回退。
@@ -1472,8 +1473,50 @@ impl Host {
             else if p.is_provider() {p.bar.text=crate::media::get(|n|n.name()).unwrap_or_default();}
         }
         if !self.list.iter().any(|p| self.live.has(&p.id)) { return; }
-        let (t, a) = crate::media::get(|n| (n.title.clone(), n.artist.clone())).unwrap_or_default();
-        self.tell("media", Some("media"), &format!("{{\"title\":{},\"artist\":{},\"playing\":{}}}", crate::live::quote(&t), crate::live::quote(&a), crate::media::playing()));
+        let (t, a, has_cover, tone, dur) = crate::media::get(|n| (n.title.clone(), n.artist.clone(), n.cover.is_some(), n.tone, n.dur)).unwrap_or_default();
+        let tone_hex = if tone != 0 { format!("#{:06X}", tone & 0xFFFFFF) } else { String::new() };
+        let dur_v = if dur.is_finite() && dur > 0.0 { dur } else { 0.0 };
+        self.tell("media", Some("media"), &format!("{{\"title\":{},\"artist\":{},\"playing\":{},\"hasCover\":{has_cover},\"tone\":{},\"dur\":{dur_v:.1}}}", crate::live::quote(&t), crate::live::quote(&a), crate::media::playing(), crate::live::quote(&tone_hex)));
+        self.push_cover(false);
+    }
+    fn refresh_cover_cache(&mut self) -> bool {
+        let cur_rev = self.cover_rev;
+        let has_cache = !self.cover_msg.is_empty();
+        let next = crate::media::get(|n| {
+            if n.rev == cur_rev && has_cache {
+                return None;
+            }
+            Some((n.rev, n.cover.as_ref().map(|(sz, px)| (*sz, px.clone()))))
+        });
+        let Some(Some((rev, cover))) = next else { return false };
+        self.cover_rev = rev;
+        self.cover_msg = match cover {
+            Some((sz, px)) if sz > 0 && sz <= 256 && px.len() == (sz as usize) * (sz as usize) * 4 => {
+                format!("{{\"rev\":{rev},\"size\":{sz},\"b64\":{}}}", crate::live::quote(&crate::jshost::b64_encode(&px)))
+            }
+            _ => "{\"rev\":0,\"size\":0,\"b64\":\"\"}".into(),
+        };
+        true
+    }
+    pub fn push_cover(&mut self, force: bool) {
+        if !self.list.iter().any(|p| p.on && !p.js.is_empty() && p.may("media") && p.may("layer") && self.live.has(&p.id)) {
+            return;
+        }
+        let changed = self.refresh_cover_cache();
+        if !changed && !force { return; }
+        let msg = self.cover_msg.clone();
+        for p in &self.list {
+            if p.on && !p.js.is_empty() && p.may("media") && p.may("layer") && self.live.has(&p.id) {
+                self.live.event(&p.id, "@cover", &msg);
+            }
+        }
+    }
+    pub fn push_cover_for(&mut self, id: &str) {
+        if !self.list.iter().any(|p| p.id == id && p.on && !p.js.is_empty() && p.may("media") && p.may("layer")) { return; }
+        self.refresh_cover_cache();
+        if !self.cover_msg.is_empty() && self.live.has(id) {
+            self.live.event(id, "@cover", &self.cover_msg);
+        }
     }
     /// 把一件事告诉所有 JS 插件；要权限的只告诉有权限的
     pub fn tell(&mut self, name: &str, perm: Option<&str>, data: &str) {

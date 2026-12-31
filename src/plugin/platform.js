@@ -45,15 +45,83 @@ desk.on('@notifySound',({file})=>desk.sound.play(file).catch(console.warn));
 const watch=new Set(['system.lock','system.unlock','system.resume','system.suspend','app.started','app.closed',
   'fullscreen.changed','idle.changed','clipboard.changed','device.connected','device.disconnected','dock.itemClicked',
   'dock.itemHovered','calendar.changed','spectrum','drop','plugins.changed']);
+const specSubs=new Set();
+let specOff=null;
+const specNum=(v,lo,hi,def)=>{
+  if(v==null)return def;
+  const x=Number(v);
+  return Number.isFinite(x)?Math.max(lo,Math.min(hi,Math.round(x))):def;
+};
+const downBands=(src,n)=>{
+  if(src.length===n)return src;
+  if(src.length<n)return src.slice();
+  const out=new Array(n);
+  for(let i=0;i<n;i++){
+    const a=Math.floor(i*src.length/n);
+    const b=Math.max(a+1,Math.min(src.length,Math.floor((i+1)*src.length/n)));
+    let m=0;
+    for(let k=a;k<b;k++)if(src[k]>m)m=src[k];
+    out[i]=m;
+  }
+  return out;
+};
+const onSpecEvent=d=>{
+  if(!d||!Array.isArray(d.bands))return;
+  const now=Date.now();
+  const bl=d.bands.length,bands=new Array(bl);
+  for(let i=0;i<bl;i++)bands[i]=d.bands[i]*0.001;
+  let wave=[];
+  if(Array.isArray(d.wave)&&d.wave.length){
+    const wl=d.wave.length;
+    wave=new Array(wl);
+    for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
+  }
+  for(const s of specSubs){
+    if(!d.silent&&now-s.lastAt<1000/s.fps-2)continue;
+    s.lastAt=now;
+    s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave:[]});
+  }
+};
+const syncSpec=()=>{
+  if(!specSubs.size){
+    if(specOff){specOff();specOff=null;}
+    rpc('watch',{name:'spectrum.detail',enabled:false}).catch(console.warn);
+    return;
+  }
+  if(!specOff)specOff=listen('spectrum.detail',onSpecEvent);
+  let bands=8,fps=1,wave=false;
+  for(const s of specSubs){if(s.bands>bands)bands=s.bands;if(s.fps>fps)fps=s.fps;if(s.wave)wave=true;}
+  return rpc('watch',{name:'spectrum.detail',enabled:true,bands,fps,wave});
+};
 const listen=desk.on;
-desk.on=(name,fn)=>{
+const watchSpectrum=(opts,fn)=>{
+  const sub={
+    bands:specNum(opts?.bands,8,256,64),
+    fps:specNum(opts?.fps,1,60,60),
+    wave:!!opts?.wave,
+    lastAt:0,
+    fn,
+  };
+  specSubs.add(sub);
+  let active=true;
+  const stop=()=>{if(!active)return;active=false;specSubs.delete(sub);syncSpec();};
+  syncSpec()?.catch?.(e=>{console.warn(e);stop();});
+  return stop;
+};
+desk.on=(name,a,b)=>{
+  if(name==='spectrum'&&a&&typeof a==='object'&&typeof b==='function')return watchSpectrum(a,b);
+  const fn=typeof a==='function'?a:b;
   const first=!on.get(name)?.length, off=listen(name,fn);
   const set=enabled=>rpc('watch',{name,enabled}).catch(console.warn);
   if(first&&watch.has(name))set(true);
   let active=true;
   return ()=>{if(!active)return;active=false;off();if(watch.has(name)&&!on.get(name)?.length)set(false);};
 };
-desk.media.onSpectrum=fn=>desk.on('spectrum',fn);
+desk.media.onSpectrum=(a,b)=>{
+  if(typeof a==='function')return desk.on('spectrum',a);
+  if(typeof b!=='function')throw TypeError('function expected');
+  return watchSpectrum(a,b);
+};
 const expose=desk.plugins.expose;
 desk.plugins.expose=(name,allow,handler,version=1)=>{
   key(name);

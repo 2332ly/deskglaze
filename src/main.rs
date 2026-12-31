@@ -168,6 +168,8 @@ pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
 pub const NOTE_DESKTOP_CLICK: usize = 67;
+/// 后台 FFT 频谱线程产出了新的一帧（见 beat.rs）
+pub const NOTE_AUDIO: usize = 79;
 pub const NOTE_CHAT_PREVIEW: usize = 68;
 pub const NOTE_USAGE: usize = 69;
 pub const NOTE_MIXER: usize = 70;
@@ -418,6 +420,7 @@ fn shutdown_clean(keep_shots: bool) {
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
+    beat::stop_all();
     winkey::stop();
     fx::stop();
     tray::stop();

@@ -5,6 +5,8 @@ use serde_json::{json, Value as V};
 #[derive(Default, Debug, Clone)]
 pub(super) struct Instance {
     watches: Vec<String>,
+    pub(super) spectrum: Option<crate::beat::SpecReq>,
+    pub(super) spectrum_at: Option<std::time::Instant>,
     services: Vec<Service>,
     pub(super) pending: Option<Notice>,
     shown: Option<Notice>,
@@ -31,7 +33,7 @@ fn permission(event: &str) -> Result<Option<&'static str>, &'static str> {
         "clipboard.changed" => Some("clipboard"),
         "calendar.changed" => Some("calendar"),
         "drop" => Some("files"),
-        "spectrum" => Some("spectrum"),
+        "spectrum" | "spectrum.detail" => Some("spectrum"),
         "plugins.changed" => Some("bus"),
         _ => return Err("unknown event"),
     })
@@ -65,6 +67,74 @@ impl Plugin {
 impl Host {
     pub fn watching(&self, name: &str) -> bool {
         self.list.iter().any(|p| p.watches(name))
+    }
+    pub fn audio_req(&self, hz: u32, hidden_ids: &std::collections::HashSet<String>, paused_env: bool) -> Option<crate::beat::SpecReq> {
+        if paused_env { return None; }
+        let hz_cap = hz.clamp(15, crate::beat::MAX_FPS as u32) as u8;
+        let mut req: Option<crate::beat::SpecReq> = None;
+        for p in &self.list {
+            if !p.watches("spectrum.detail") || !self.live.has(&p.id) || hidden_ids.contains(&p.id) { continue; }
+            let Some(r) = p.ext.platform.as_ref().and_then(|s| s.spectrum).map(crate::beat::SpecReq::clamped) else { continue };
+            req = Some(match req {
+                Some(cur) => crate::beat::SpecReq {
+                    bands: cur.bands.max(r.bands),
+                    fps: cur.fps.max(r.fps).min(hz_cap),
+                    wave: cur.wave || r.wave,
+                },
+                None => crate::beat::SpecReq { bands: r.bands, fps: r.fps.min(hz_cap), wave: r.wave },
+            });
+        }
+        req
+    }
+    pub fn spectrum_detail(&mut self, s: &crate::beat::Spectrum, hidden_ids: &std::collections::HashSet<String>, paused_env: bool) {
+        if paused_env { return; }
+        let now = std::time::Instant::now();
+        for p in &mut self.list {
+            if !p.watches("spectrum.detail") || !self.live.has(&p.id) || hidden_ids.contains(&p.id) { continue; }
+            let Some(state) = p.ext.platform.as_mut() else { continue };
+            let Some(r) = state.spectrum.map(crate::beat::SpecReq::clamped) else { continue };
+            if !s.silent {
+                let min_gap = std::time::Duration::from_secs_f32(1.0 / r.fps.max(1) as f32 * 0.9);
+                if state.spectrum_at.is_some_and(|t| now.saturating_duration_since(t) < min_gap) { continue; }
+            }
+            state.spectrum_at = Some(now);
+            let nb = (r.bands as usize).min(s.bands.len());
+            let mut msg = String::with_capacity(96 + nb * 4 + if r.wave { s.wave.len() * 5 } else { 0 });
+            let push_i32 = |out: &mut String, mut v: i32| {
+                if v < 0 { out.push('-'); v = -v; }
+                let mut buf = [0u8; 10];
+                let mut n = 0usize;
+                if v == 0 { out.push('0'); return; }
+                while v > 0 { buf[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+                while n > 0 { n -= 1; out.push(buf[n] as char); }
+            };
+            use std::fmt::Write as _;
+            let _ = write!(msg, "{{\"seq\":{},\"bands\":[", s.seq);
+            for i in 0..nb {
+                if i > 0 { msg.push(','); }
+                let v = if nb == s.bands.len() {
+                    s.bands[i]
+                } else {
+                    let a = i * s.bands.len() / nb;
+                    let b = ((i + 1) * s.bands.len() / nb).max(a + 1).min(s.bands.len());
+                    s.bands[a..b].iter().copied().fold(0.0f32, f32::max)
+                };
+                push_i32(&mut msg, (v.clamp(0.0, 1.0) * 1000.0).round() as i32);
+            }
+            msg.push_str("],\"wave\":[");
+            if r.wave && !s.wave.is_empty() {
+                for (i, &w) in s.wave.iter().enumerate() {
+                    if i > 0 { msg.push(','); }
+                    push_i32(&mut msg, (w.clamp(-1.0, 1.0) * 1000.0).round() as i32);
+                }
+            }
+            let _ = write!(
+                msg,
+                "],\"bass\":{:.3},\"mid\":{:.3},\"high\":{:.3},\"peak\":{:.3},\"silent\":{}}}",
+                s.bass, s.mid, s.high, s.peak, s.silent
+            );
+            self.live.event(&p.id, "spectrum.detail", &msg);
+        }
     }
     pub fn signal(&mut self, name: &str, data: &str) {
         for p in &self.list {
@@ -180,6 +250,18 @@ impl App {
                 if a["enabled"] == true {
                     state.watches.push(name.into());
                 }
+                if name == "spectrum.detail" {
+                    let s = p.state();
+                    if a["enabled"] == true {
+                        let bands = a["bands"].as_f64().filter(|v| v.is_finite()).unwrap_or(64.0).clamp(crate::beat::MIN_BANDS as f64, crate::beat::MAX_BANDS as f64) as u16;
+                        let fps = a["fps"].as_f64().filter(|v| v.is_finite()).unwrap_or(60.0).clamp(crate::beat::MIN_FPS as f64, crate::beat::MAX_FPS as f64) as u8;
+                        let wave = a["wave"] == true;
+                        s.spectrum = Some(crate::beat::SpecReq { bands, fps, wave });
+                    } else {
+                        s.spectrum = None;
+                    }
+                    s.spectrum_at = None;
+                }
                 if name == "clipboard.changed" {
                     self.sync_clip_watch();
                 }
@@ -187,6 +269,9 @@ impl App {
                     if a["enabled"] == true && self.plugins.meter.is_some() {
                         self.plugins.meter = Some([u16::MAX; 5]);
                     }
+                    self.anim();
+                }
+                if name == "spectrum.detail" {
                     self.anim();
                 }
                 if matches!(name, "system.lock" | "system.unlock") {
@@ -379,5 +464,17 @@ mod tests {
         assert!(p.watches("system.resume"));
         p.ext.clear_live();
         assert!(!p.watches("system.resume"));
+    }
+
+    #[test]
+    fn api12_spectrum_detail_requires_spectrum_permission() {
+        let mut p = super::super::test_plugin("vis", "api=12\njs=main.js\npermissions=spectrum,layer");
+        p.state().watches.push("spectrum.detail".into());
+        p.state().spectrum = Some(crate::beat::SpecReq { bands: 64, fps: 60, wave: true });
+        assert!(p.watches("spectrum.detail") && p.ext.platform_has_spectrum());
+        p.perms.retain(|x| x != "spectrum");
+        assert!(!p.watches("spectrum.detail"));
+        p.ext.clear_live();
+        assert!(!p.ext.platform_has_spectrum());
     }
 }
