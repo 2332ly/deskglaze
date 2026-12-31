@@ -2643,6 +2643,10 @@ impl App {
         if r.log.is_none() { self.apps_key(r); }
         self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
         if !self.isle_clips_available() { r.note(t!("set.hotkey.clips.need")); }
+        r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
+        if self.cfg.win_v {
+            r.switch(t!("set.hotkey.winv.paste"), t!("set.hotkey.winv.paste.sub"), self.cfg.win_v_paste, Act::Toggle("win_v_paste"));
+        }
         r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
@@ -3260,7 +3264,13 @@ impl App {
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
-            if active { self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY); }
+            if active {
+                self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
+                r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
+                if self.cfg.win_v {
+                    r.switch(t!("set.hotkey.winv.paste"), t!("set.hotkey.winv.paste.sub"), self.cfg.win_v_paste, Act::Toggle("win_v_paste"));
+                }
+            }
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
@@ -4003,6 +4013,7 @@ impl App {
     fn show_prefs(&mut self, first: bool) {
         // 设置窗口只在主位的屏上
         if self.away() { return self.home(|a| a.show_prefs(first)); }
+        self.close_win_v_clips();
         self.pop_fx();
         let fresh = self.prefs.is_none();
         if fresh {

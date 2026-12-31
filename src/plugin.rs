@@ -523,7 +523,8 @@ impl Plugin {
         }
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
-        let field_limit = if p.is_provider() { 48 } else { 32 };
+        const PROVIDER_FIELD_LIMIT: usize = 64;
+        let field_limit = if p.is_provider() { PROVIDER_FIELD_LIMIT } else { 32 };
         // 旧版不识别 bar_font_set，继续显示原有设置，不会多出无效的字号控件。
         for f in lines().filter(|l| matches!(l.0, "set" | "bar_font_set")).filter_map(|l| field(l.1)) {
             if p.fields.len() == field_limit { break; }
@@ -784,21 +785,21 @@ impl Plugin {
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on || self.is_provider() || self.ext.dock.is_some() || self.ext.commands().next().is_some() || !self.js.is_empty() || !self.ext.diagnostics.is_empty() }
     /// 条件设置折叠：所有 when 约束均满足且父字段自身可见时返回 true；未知父键或自引用退化为显示，共享父节点经栈上备忘录去重，循环依赖按访问栈与深度上限安全拦截
     pub fn field_shown<'a>(&self, f: &Field, mut val: impl FnMut(&str) -> Option<&'a str>) -> bool {
-        let mut memo = [None; 48];
+        let mut memo = [None; 64];
         self.field_shown_memo(f, &mut val, &mut memo, 0, 0)
     }
-    /// 批量计算所有字段可见性，整页共享同一份 48 槽栈上备忘录（无堆分配），避免多层共享依赖重复递归
-    pub fn fields_shown<'a>(&self, mut val: impl FnMut(&str) -> Option<&'a str>) -> [bool; 48] {
-        let mut memo = [None; 48];
-        let mut out = [false; 48];
-        for (i, f) in self.fields.iter().take(48).enumerate() {
+    /// 批量计算所有字段可见性，整页共享同一份 64 槽栈上备忘录（无堆分配），避免多层共享依赖重复递归
+    pub fn fields_shown<'a>(&self, mut val: impl FnMut(&str) -> Option<&'a str>) -> [bool; 64] {
+        let mut memo = [None; 64];
+        let mut out = [false; 64];
+        for (i, f) in self.fields.iter().take(64).enumerate() {
             out[i] = self.field_shown_memo(f, &mut val, &mut memo, 0, 0);
         }
         out
     }
-    fn field_shown_memo<'a>(&self, f: &Field, val: &mut impl FnMut(&str) -> Option<&'a str>, memo: &mut [Option<bool>; 48], visiting: u64, depth: u8) -> bool {
-        if depth > 48 { return false; }
-        let own_idx = self.fields.iter().position(|x| std::ptr::eq(x, f)).filter(|&i| i < 48);
+    fn field_shown_memo<'a>(&self, f: &Field, val: &mut impl FnMut(&str) -> Option<&'a str>, memo: &mut [Option<bool>; 64], visiting: u64, depth: u8) -> bool {
+        if depth > 64 { return false; }
+        let own_idx = self.fields.iter().position(|x| std::ptr::eq(x, f)).filter(|&i| i < 64);
         if let Some(i) = own_idx {
             if let Some(cached) = memo[i] { return cached; }
             if visiting & (1u64 << i) != 0 { return false; }
@@ -806,7 +807,7 @@ impl Plugin {
         let next_visiting = own_idx.map_or(visiting, |i| visiting | (1u64 << i));
         let ok = f.when.iter().all(|(k, allow)| {
             let Some(pidx) = self.fields.iter().position(|p| p.key == *k && p.key != f.key) else { return true };
-            if pidx < 48 && next_visiting & (1u64 << pidx) != 0 { return false; }
+            if pidx < 64 && next_visiting & (1u64 << pidx) != 0 { return false; }
             let parent = &self.fields[pidx];
             if !self.field_shown_memo(parent, val, memo, next_visiting, depth + 1) { return false; }
             let v = match val(k) { Some(v) => v, None => parent.def.as_str() };
@@ -2581,43 +2582,43 @@ when=c3:num=0.3
         assert!(norm.field_shown(nf("c2"), |k| (k == "num").then_some("0.3")));
         assert!(!norm.field_shown(nf("c2"), |k| (k == "num").then_some("0.5")));
 
-        // 灵动岛提供者最多允许 48 个字段，when= 同时引用第 1、33、48 个字段时 u64 位图不得移位溢出或遗漏去重
-        let mut src48 = String::from("name=岛\napi=10\nprovides=island-host\nset=gate | 总开关 | switch 0\n");
-        for i in 1..48 {
-            src48.push_str(&format!("set=f{i} | 项{i} | switch 0\n"));
+        // 灵动岛提供者最多允许 64 个字段，when= 同时引用第 1、33、64 个字段时 u64 位图不得移位溢出或遗漏去重
+        let mut src64 = String::from("name=岛\napi=10\nprovides=island-host\nset=gate | 总开关 | switch 0\n");
+        for i in 1..64 {
+            src64.push_str(&format!("set=f{i} | 项{i} | switch 0\n"));
         }
-        src48.push_str("when=f1,f32,f47,f32:gate=1\n");
-        let p48 = Plugin::parse_in("zh", "isle48", PathBuf::new(), src48, &[]);
-        assert_eq!(p48.fields.len(), 48);
-        for key in ["f1", "f32", "f47"] {
-            let f = p48.fields.iter().find(|f| f.key == key).unwrap();
-            assert!(!p48.field_shown(f, |_| None), "{key} should hide when gate=0");
-            assert!(p48.field_shown(f, |k| (k == "gate").then_some("1")), "{key} should show when gate=1");
+        src64.push_str("when=f1,f32,f63,f32:gate=1\n");
+        let p64 = Plugin::parse_in("zh", "isle64", PathBuf::new(), src64, &[]);
+        assert_eq!(p64.fields.len(), 64);
+        for key in ["f1", "f32", "f63"] {
+            let f = p64.fields.iter().find(|f| f.key == key).unwrap();
+            assert!(!p64.field_shown(f, |_| None), "{key} should hide when gate=0");
+            assert!(p64.field_shown(f, |k| (k == "gate").then_some("1")), "{key} should show when gate=1");
         }
 
-        // 8 层×每层 6 开关共享全连接 DAG（48 字段、42 条 when=）：借助备忘录应在线性边数内完成，绝不指数级重复递归
+        // 8 层×每层 8 开关共享全连接 DAG（64 字段）：借助备忘录应在线性边数内完成，绝不指数级重复递归
         let mut dag_src = String::from("name=网\napi=10\nprovides=island-host\n");
         for layer in 0..8 {
-            for i in 0..6 {
+            for i in 0..8 {
                 dag_src.push_str(&format!("set=l{layer}_{i} | L{layer}_{i} | switch 1\n"));
             }
         }
         for layer in 1..8 {
-            let targets = (0..6).map(|i| format!("l{layer}_{i}")).collect::<Vec<_>>().join(",");
-            for prev in 0..6 {
+            let targets = (0..8).map(|i| format!("l{layer}_{i}")).collect::<Vec<_>>().join(",");
+            for prev in 0..8 {
                 dag_src.push_str(&format!("when={targets}:l{}_{prev}=1\n", layer - 1));
             }
         }
-        let dag = Plugin::parse_in("zh", "dag48", PathBuf::new(), dag_src, &[]);
-        assert_eq!(dag.fields.len(), 48);
+        let dag = Plugin::parse_in("zh", "dag64", PathBuf::new(), dag_src, &[]);
+        assert_eq!(dag.fields.len(), 64);
         let mut calls = 0usize;
         let vis = dag.fields_shown(|_| { calls += 1; None });
         assert!(vis.iter().all(|&v| v));
-        assert!(calls <= 300, "memoized 48-field 8-layer DAG should evaluate in linear edges, got {calls} calls");
+        assert!(calls <= 600, "memoized 64-field 8-layer DAG should evaluate in linear edges, got {calls} calls");
         // 单独查询最末层字段也经栈上备忘录去重
         let mut single_calls = 0usize;
-        assert!(dag.field_shown(&dag.fields[47], |_| { single_calls += 1; None }));
-        assert!(single_calls <= 300, "single leaf lookup got {single_calls} calls");
+        assert!(dag.field_shown(&dag.fields[63], |_| { single_calls += 1; None }));
+        assert!(single_calls <= 600, "single leaf lookup got {single_calls} calls");
         // 逆序声明的 9 层依赖链：fields_shown 与逐项 field_shown 结果一致，无顺序依赖或备忘录污染
         let mut rev_src = String::from("name=逆\n");
         for i in (0..9).rev() { rev_src.push_str(&format!("set=r{i} | R{i} | switch 1\n")); }

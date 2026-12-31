@@ -857,6 +857,11 @@ pub fn arm(on: bool) {
 }
 /// 刚点过托盘右键：随后出现的窗口多半是菜单
 pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
+/// 本进程窗口激活/失焦时刷新原始输入订阅，避免同进程键盘 Raw Input 屏蔽 WH_KEYBOARD_LL
+pub fn sync_focus() {
+    let t = EYE_TID.load(Ordering::Relaxed);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_LOOK, WPARAM(0), LPARAM(0)); } }
+}
 /// 眼线程的编号，以及叫它挂上、摘下系统事件钩子的消息（钩子只能由挂它的线程摘）
 static EYE_TID: AtomicU32 = AtomicU32::new(0);
 const EYE_ON: u32 = WM_APP + 1;
@@ -1325,11 +1330,12 @@ fn listen(on: bool) {
     let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: if on { sink } else { HWND::default() } };
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { EARS.store(on, Ordering::Relaxed); }
 }
-/// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是这类窗口时听
+/// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是外部窗口时听
 fn tune(h: HWND) {
     let armed = ARMED.load(Ordering::Relaxed);
-    keys(armed && enabled(CLOSE));
-    listen(armed && enabled(MINIMIZE | CLOSE) && !h.0.is_null() && framed(h));
+    let foreign = !h.0.is_null() && crate::taskbar::pid_of(h) != std::process::id();
+    keys(armed && enabled(CLOSE) && foreign && main_like(h));
+    listen(armed && enabled(MINIMIZE | CLOSE) && foreign && framed(h));
 }
 /// 刚用 Alt+F4 关的窗口
 static KEYED: AtomicIsize = AtomicIsize::new(0);

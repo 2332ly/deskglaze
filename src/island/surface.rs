@@ -8,6 +8,62 @@ fn short(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
+/// 为 46px 高双行文本卡片准备 1–2 行紧凑展示文案
+fn clip_two_lines(s: &str) -> Vec<String> {
+    let explicit: Vec<String> = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .map(|l| l.chars().take(80).collect())
+        .collect();
+    if explicit.len() >= 2 {
+        return explicit;
+    }
+    let one = explicit.into_iter().next().unwrap_or_default();
+    if one.is_empty() {
+        return vec![];
+    }
+    let weight = |c: char| if c as u32 > 0xFF { 1.8f32 } else { 1.0f32 };
+    let total: f32 = one.chars().map(weight).sum();
+    if total <= 22.0 {
+        return vec![one];
+    }
+    let mut acc = 0.0f32;
+    let mut split = one.len();
+    for (idx, ch) in one.char_indices() {
+        acc += weight(ch);
+        if acc >= 21.0 {
+            split = idx + ch.len_utf8();
+            break;
+        }
+    }
+    let first = one[..split].trim_end().to_string();
+    let second = one[split..].trim_start().chars().take(80).collect::<String>();
+    if second.is_empty() { vec![first] } else { vec![first, second] }
+}
+
+// 同前缀的长文本、同尺寸的图片也必须触发新帧。ID 只在有剪贴板权限的当前页发送。
+fn clip_item(c: &Clip, k: usize, smart: bool) -> Value {
+    if let Some(img) = &c.image {
+        let dim = format!("{} × {}", img.w, img.h);
+        let label = t!("island.image");
+        json!({
+            "index":k,"id":c.id,"image":true,"w":img.w,"h":img.h,
+            "label":label,"dim":dim,
+            "text":format!("{label} · {dim}"),
+            "pinned":c.pin,"transform":false
+        })
+    } else {
+        let color = match c.kind { Kind::Color(rgb) => Some(format!("#{rgb:06X}")), _ => None };
+        json!({
+            "index":k,"id":c.id,"image":false,"text":short(&c.text),
+            "lines":clip_two_lines(&c.text),"color":color,
+            "pinned":c.pin,"transform":smart && c.kind!=Kind::Text
+        })
+    }
+}
+
 impl App {
     pub(super) fn provider_surface(&self, a: A, open: bool) -> Option<Value> {
         let p = self.plugins.isle()?;
@@ -84,10 +140,8 @@ impl App {
             A::Clips if p.may("clipboard")=>{
                 let (range,at,total)=smart::leaf(s.clips.len(),CLIP_PAGE,s.leaf);
                 let smart=self.cfg.val(plugin::ISLE_PREFS,plugin::ISLE_SMART)!=Some("0");
-                let items=range.filter_map(|k|s.clips.get(k).map(|c|json!({
-                    "index":k,"text":short(&c.text),"pinned":c.pin,"transform":smart && c.kind!=Kind::Text
-                }))).collect::<Vec<_>>();
-                json!({"items":items,"at":at,"total":total})
+                let items = range.map(|k| clip_item(&s.clips[k], k, smart)).collect::<Vec<_>>();
+                json!({"items":items,"at":at,"total":total,"winv":s.win_v_mode})
             }
             A::Shelf if p.may("files")=>{
                 let (range,at,total)=smart::leaf(s.shelf.len(),SHELF_PAGE,s.leaf);
@@ -232,6 +286,29 @@ pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R, frac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_preview_different_contents_get_distinct_frames() {
+        let prefix = "x".repeat(160);
+        let a = Clip::new(format!("{prefix}A"));
+        let b = Clip::new(format!("{prefix}B"));
+        let a_item = clip_item(&a, 0, true);
+        let b_item = clip_item(&b, 0, true);
+        assert_eq!(a_item["text"], b_item["text"]);
+        assert_eq!(a_item["lines"], b_item["lines"]);
+        assert_ne!(a_item, b_item);
+        assert_eq!(a_item["id"], a.id);
+
+        let mut frames = std::collections::VecDeque::new();
+        let page = |rev, id| ClipPageSnapshot { rev, ids: [id, 0, 0, 0, 0, 0], count: 1 };
+        push_clip_snapshot(&mut frames, page(10, a.id));
+        push_clip_snapshot(&mut frames, page(10, b.id));
+        push_clip_snapshot(&mut frames, page(11, b.id));
+        let visible = VisibleClipsState::Rendered(snapshot_for_rev(&frames, 10).unwrap());
+        assert_eq!(pending_pick_for_slot(visible, 0), Some(WinVPendingPick::ClipId(a.id)));
+        assert_eq!(snapshot_for_rev(&frames, 11).unwrap().ids[0], b.id);
+    }
+
     #[test]
     fn seek_preview_preserves_the_providers_track_only_inside_the_binding() {
         let ops = canvas::parse("rect 78 111 284 4 2 #FFFFFF32; rect 78 111 230 4 2 #75EAD3");

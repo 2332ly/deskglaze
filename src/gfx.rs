@@ -512,6 +512,17 @@ impl Gfx {
     }
     /// 圆角图片
     pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
+    /// 等比居中铺满圆角框（cover 裁切），并补极细内描边防深色截图融入黑底
+    pub fn image_cover(&self, b: &ID2D1Bitmap, q: R, rad: f32) {
+        if self.dry.get() || q.w <= 0.0 || q.h <= 0.0 { return; }
+        let z = unsafe { b.GetSize() };
+        if z.width <= 0.0 || z.height <= 0.0 { return; }
+        let k = (q.w / z.width).max(q.h / z.height);
+        let (rw, rh) = (z.width * k, z.height * k);
+        let r = R::new(q.x + (q.w - rw) / 2.0, q.y + (q.h - rh) / 2.0, rw, rh);
+        self.image_part(b, r, q, rad, 1.0);
+        self.stroke(q.inset(0.4), (rad - 0.4).max(0.0), rgba(0xFFFFFF, 0.14), 0.8);
+    }
     /// 图片铺在 r，只露出圆角框 q 里的部分
     pub fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
         if self.dry.get() { return; }

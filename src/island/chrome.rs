@@ -153,6 +153,8 @@ impl App {
         self.island_popup(m);
     }
     pub(super) fn island_popup(&mut self, m: Vec<popup::Mi>) {
+        // 灵动岛自身的导航/右键菜单先结束剪贴板接管，但保留展开态以继续切页
+        self.end_clips_session_keep_open();
         let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. - 100.;
         let at = if self.cfg.low() {
             popup::At::Point(x, 44.)
@@ -419,6 +421,7 @@ fn only_available_pages_and_panels() {
 #[derive(Default)]
 pub(super) struct Resources {
     bitmap: Option<(u64, Option<ID2D1Bitmap>)>,
+    clips: Vec<(u64, ID2D1Bitmap)>,
 }
 
 impl Resources {
@@ -427,6 +430,7 @@ impl Resources {
         g: &Gfx,
         owner: Option<&plugin::Plugin>,
         frame: Option<&plugin::Frame>,
+        clip_page: &[Option<&ClipImage>],
     ) {
         let allow = owner.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| {
@@ -453,8 +457,28 @@ impl Resources {
         {
             self.bitmap = None;
         }
+        let allow_clips = owner.is_some_and(|p| p.may("clipboard"))
+            && frame.is_some_and(|f| {
+                f.layers
+                    .iter()
+                    .any(|v| matches!(v.source, plugin::Resource::Clipboard(_)))
+            });
+        if !allow_clips {
+            self.clips.clear();
+        } else {
+            let mut next = Vec::with_capacity(clip_page.len());
+            for img in clip_page.iter().flatten() {
+                if let Some(pos) = self.clips.iter().position(|(id, _)| *id == img.id) {
+                    next.push(self.clips.swap_remove(pos));
+                } else if let Some(b) = g.bitmap_wh(img.thumb_w, img.thumb_h, &img.thumb_px) {
+                    next.push((img.id, b));
+                }
+            }
+            self.clips = next;
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &self,
         g: &Gfx,
@@ -465,6 +489,7 @@ impl Resources {
         radius: f32,
         scale: f32,
         logos: &[Logo],
+        clip_page: &[Option<&ClipImage>],
         beats: impl Fn(&Gfx, R),
         pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
     ) {
@@ -505,6 +530,14 @@ impl Resources {
             Notification(n) if a == A::Notes && owner.may("notifications") => {
                 if let Some(logo) = logos.get(n) {
                     return logo.draw(g, q);
+                }
+            }
+            Clipboard(n) if a == A::Clips && owner.may("clipboard") => {
+                if let Some(img) = clip_page.get(n).copied().flatten() {
+                    if let Some((_, b)) = self.clips.iter().find(|(id, _)| *id == img.id) {
+                        g.image_cover(b, q, radius);
+                        return;
+                    }
                 }
             }
             Canvas => (),

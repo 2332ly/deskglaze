@@ -96,9 +96,9 @@ mod tests {
     }
     #[test]
     fn island_settings_after_the_legacy_limit_are_bounded() {
-        let fields = (1..=49).map(|i| format!("set=k{i} | Slot {i} | switch 1\n")).collect::<String>();
-        let p = plug("custom", &format!("api=10\nprovides=island-host\n{fields}flash_hist={{@k38}}"));
-        assert_eq!(p.fields.len(), 48);
+        let fields = (1..=65).map(|i| format!("set=k{i} | Slot {i} | switch 1\n")).collect::<String>();
+        let p = plug("custom", &format!("api=10\nprovides=island-host\n{fields}flash_hist={{@k49}}"));
+        assert_eq!(p.fields.len(), 64);
         assert!(p.ext.island.unwrap().enabled("hist"));
         assert_eq!(plug("other", &fields).fields.len(), 32);
     }
