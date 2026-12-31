@@ -298,11 +298,43 @@ fn app_of(apps: &mut Apps, id: u32, time: i64, key: &str, load: impl FnOnce() ->
 }
 
 /// 库里的一条通知：编号，内容有没有变的凭据，应用标识
-type Row = (u32, String, String);
+type Row = (u32, u64, String);
+
+/// 带进度的通知可能让整张表的 DataVersion 一起变。只比较本条的时间、过期状态、绑定数据和正文。
+fn row_version(state: &[u8], payload: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (state, payload).hash(&mut hash);
+    hash.finish()
+}
+
 /// 要不要向系统取通知：库里的通知变了，或者有的还没取到（库可能比接口先看到，最多取 3 次）。库读不了就只能每次都取
 fn stale(rows: &Option<Vec<Row>>, was: &Option<Vec<Row>>, sys: &[Note], tries: u8) -> bool {
     let Some(v) = rows else { return true };
     rows != was || tries < 3 && v.iter().any(|r| !sys.iter().any(|n| n.id == r.0))
+}
+
+/// 只按编号取新增、变更或尚未读全的通知。单条读不到时交给调用方重新取整份列表。
+fn incremental(
+    old: &[Row], new: &[Row], previous: &[Note], apps: &mut Apps,
+    mut fetch: impl FnMut(u32, &mut Apps) -> Option<Note>,
+) -> Option<Vec<Note>> {
+    let mut notes = Vec::with_capacity(new.len());
+    let by_id: HashMap<_, _> = previous.iter().map(|n| (n.id, n)).collect();
+    for row in new {
+        // toasts 按编号排序。应用信息还没读到时，保留 app_of 的重试机会。
+        let unchanged = old.binary_search_by_key(&row.0, |r| r.0).is_ok_and(|i| old[i] == *row);
+        let cached = by_id.get(&row.0).copied().filter(|note| {
+            let exhausted = apps.ids.get(&note.id).is_some_and(|(time, _, _, count)| *time == note.time && *count >= APP_TRIES);
+            unchanged && (!note.aumid.is_empty() || exhausted)
+        });
+        if let Some(note) = cached {
+            notes.push(note.clone());
+        } else {
+            notes.push(fetch(row.0, apps)?);
+        }
+    }
+    Some(notes)
 }
 
 /// 任何一项读不到都不丢弃整条通知：至少显示是哪个应用、什么时候
@@ -900,8 +932,8 @@ fn payloads(s: &Sq, ids: &[u32]) -> Option<Vec<(u32, String, String)>> {
 fn toasts(s: &Sq, now: i64) -> Option<Vec<Row>> {
     let mut path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\Windows\\Notifications\\wpndatabase.db").to_string_lossy().into_owned().into_bytes();
     path.push(0);
-    let sql = c"SELECT N.Id, ifnull(N.ArrivalTime,0)||','||ifnull(N.DataVersion,0)||','||ifnull(length(N.Payload),0)||','||(ifnull(N.ExpiryTime,0) BETWEEN 1 AND ?1)||','||\
-        ifnull((SELECT group_concat(D.Key||'='||ifnull(D.Value,'')) FROM NotificationData D WHERE D.NotificationId=N.Id),''), ifnull(H.PrimaryId,'') \
+    let sql = c"SELECT N.Id, ifnull(N.ArrivalTime,0)||','||(ifnull(N.ExpiryTime,0) BETWEEN 1 AND ?1)||','||\
+        ifnull((SELECT group_concat(hex(D.Key)||'='||hex(D.Value)) FROM NotificationData D WHERE D.NotificationId=N.Id),''), ifnull(H.PrimaryId,''), N.Payload \
         FROM Notification N LEFT JOIN NotificationHandler H ON H.RecordId=N.HandlerId WHERE N.Type='toast' ORDER BY N.Id";
     let (mut db, mut st, mut out): (P, P, _) = (std::ptr::null_mut(), std::ptr::null_mut(), vec![]);
     unsafe {
@@ -909,15 +941,18 @@ fn toasts(s: &Sq, now: i64) -> Option<Vec<Row>> {
         let mut ok = (s.open)(path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 && (s.prepare)(db, sql.as_ptr() as _, -1, &mut st, std::ptr::null_mut()) == 0;
         if ok {
             (s.bind)(st, 1, now);
+            // 只在当前行内借用 SQLite 的数据，缓存里只保留正文的摘要。
             let col = |i: i32| {
                 let (p, n) = ((s.blob)(st, i), (s.bytes)(st, i));
-                if p.is_null() || n <= 0 { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize)).into_owned() }
+                if p.is_null() || n <= 0 { &[][..] } else { std::slice::from_raw_parts(p, n as usize) }
             };
             // 100 = 有一行，101 = 读完了，其他是出错
             let end = loop {
                 let r = (s.step)(st);
                 if r != 100 { break r; }
-                if let Ok(id) = col(0).parse() { out.push((id, col(1), col(2))); }
+                if let Some(id) = std::str::from_utf8(col(0)).ok().and_then(|s| s.parse().ok()) {
+                    out.push((id, row_version(col(1), col(3)), String::from_utf8_lossy(col(2)).into_owned()));
+                }
             };
             ok = end == 101;
         }
@@ -995,9 +1030,11 @@ pub fn start(ui: HWND) {
             }
             // 有的电脑上，向系统取一次通知就会让通知服务写几十 MB 硬盘，写了库又变、又来取，没完没了。
             // 所以先自己只读地看一眼库：通知没变就用上次取到的，不去惊动系统
-            let rows = sq.get_or_insert_with(sq_load).as_ref().and_then(|s| toasts(s, now_filetime()));
+            let can_read = || l.GetAccessStatus().ok() == Some(UserNotificationListenerAccessStatus::Allowed);
+            let mut ok = if check { allowed() } else { can_read() };
+            let rows = if ok { sq.get_or_insert_with(sq_load).as_ref().and_then(|s| toasts(s, now_filetime())) } else { None };
             let ask = stale(&rows, &was, &sys, tries);
-            let ok = if check && !ask { allowed() } else { l.GetAccessStatus().ok() == Some(UserNotificationListenerAccessStatus::Allowed) };
+            if check && ask { ok = can_read(); }
             ALLOWED.store(ok, std::sync::atomic::Ordering::Relaxed);
             // 没有读取权限就显示不了自己的横幅，系统的必须留着
             let own = ok && OWN.load(Relaxed);
@@ -1007,7 +1044,14 @@ pub fn start(ui: HWND) {
                 let got = if ask {
                     #[cfg(test)]
                     tests::ASKED.fetch_add(1, Relaxed);
-                    l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()).map(|v| v.into_iter().filter_map(|n| read(&n, &mut apps, rows.as_deref().unwrap_or_default())).collect())
+                    let delta = if let (Some(old), Some(new)) = (&was, &rows) {
+                        incremental(old, new, &sys, &mut apps, |id, apps| {
+                            l.GetNotification(id).ok().and_then(|item| read(&item, apps, new))
+                        })
+                    } else { None };
+                    if let Some(notes) = delta { Ok(notes) } else {
+                        l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()).map(|v| v.into_iter().filter_map(|n| read(&n, &mut apps, rows.as_deref().unwrap_or_default())).collect())
+                    }
                 } else { Ok(sys.clone()) };
                 if let Ok(mut all) = got {
                     if ask {
@@ -1093,6 +1137,37 @@ pub fn start(ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_reads_only_new_or_changed_notifications() {
+        let row = |id, text: &str| (id, row_version(b"1,0,", text.as_bytes()), "app".to_string());
+        let note = |id, title: &str| Note { pid: 0, id, app: "app".into(), aumid: "app".into(), title: title.into(), body: String::new(), time: 0 };
+        let old = vec![row(1, "a"), row(2, "a"), row(3, "a")];
+        let new = vec![row(1, "a"), row(2, "b"), row(4, "a")];
+        let previous = vec![note(1, "cached"), note(2, "old"), note(3, "removed")];
+        let mut fetched = Vec::new();
+        let result = incremental(&old, &new, &previous, &mut Apps::default(), |id, _| {
+            fetched.push(id);
+            Some(note(id, "fresh"))
+        }).unwrap();
+        assert_eq!(fetched, [2, 4]);
+        assert_eq!(result.iter().map(|n| (n.id, n.title.as_str())).collect::<Vec<_>>(), [(1, "cached"), (2, "fresh"), (4, "fresh")]);
+        assert!(incremental(&old, &new, &previous, &mut Apps::default(), |_, _| None).is_none());
+    }
+    #[test]
+    fn incremental_retries_missing_app_info_and_drops_removed_notes() {
+        let rows = [(1, 10, "app".into()), (2, 20, "app".into())];
+        let note = |id, aumid: &str| Note { pid: 0, id, app: String::new(), aumid: aumid.into(), title: String::new(), body: String::new(), time: 0 };
+        let previous = [note(1, ""), note(2, "app")];
+        let mut apps = Apps::default();
+        apps.ids.insert(1, (0, String::new(), String::new(), 1));
+        let found = incremental(&rows, &rows[..1], &previous, &mut apps, |id, _| Some(note(id, "app"))).unwrap();
+        assert_eq!(found, [note(1, "app")]);
+        let kept = incremental(&rows, &rows[1..], &previous, &mut apps, |_, _| panic!("unchanged")).unwrap();
+        assert_eq!(kept, [note(2, "app")]);
+        apps.ids.get_mut(&1).unwrap().3 = APP_TRIES;
+        let capped = incremental(&rows, &rows[..1], &previous, &mut apps, |_, _| panic!("retry limit")).unwrap();
+        assert_eq!(capped, previous[..1]);
+    }
     #[test]
     fn dock_arrivals_skip_history_and_merge_repeated_syncs() {
         let note = |id| Note { pid: 0, id, app: "A".into(), aumid: "a".into(), title: "".into(), body: "".into(), time: 0 };
@@ -1245,7 +1320,7 @@ mod tests {
     }
     #[test]
     fn system_is_asked_only_when_changed() {
-        let row = |id: u32, v: &str| (id, v.to_string(), "a".to_string());
+        let row = |id: u32, v: &str| (id, row_version(v.as_bytes(), b"toast"), "a".to_string());
         let note = |id| Note { pid: 0, id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
         let one = Some(vec![row(1, "x")]);
         // 头一次、库读不了、被清掉、多了一条、内容更新：要取
