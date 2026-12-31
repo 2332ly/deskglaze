@@ -51,6 +51,10 @@ Thank you to everyone who contributed code, improved the documentation or report
 
 [![DeskGlaze contributors](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
 
+## Stars and forks over time
+
+[![Daily GitHub stars and forks for DeskGlaze](https://raw.githubusercontent.com/perfree/deskglaze/readme-stats/trends.svg)](https://github.com/perfree/deskglaze/blob/readme-stats/history.csv)
+
 ## Credits and license
 
 The design draws on public ideas from MacDock, glassbar, WiMac, AetherShell, ManagedShell and RetroBar. No code was copied from those projects. The previews use the [WhiteSur](https://github.com/vinceliuice/WhiteSur-icon-theme) icon pack.

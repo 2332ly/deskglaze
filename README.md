@@ -51,6 +51,10 @@
 
 [![DeskGlaze 贡献者头像](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
 
+## Star 与 Fork 趋势
+
+[![DeskGlaze 每日 Star 和 Fork 总数](https://raw.githubusercontent.com/perfree/deskglaze/readme-stats/trends.svg)](https://github.com/perfree/deskglaze/blob/readme-stats/history.csv)
+
 ## 致谢与许可
 
 设计参考了 MacDock、glassbar、WiMac、AetherShell、ManagedShell 和 RetroBar 的公开思路，未复制其代码。演示使用 [WhiteSur](https://github.com/vinceliuice/WhiteSur-icon-theme) 图标包。
