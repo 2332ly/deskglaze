@@ -287,6 +287,19 @@ mod tests {
     }
 
     #[test]
+    fn dock_fill_skips_plugins_with_their_own_dock_item() {
+        let mut p = plug("desktop", "api=10\ncontribute=bar:desktop\ncontribute=dock:desktop");
+        p.on = true;
+        p.bar.icon = 0xE7F4;
+        assert!(p.visible() && p.has_dock());
+        assert!(!p.fill_dock());
+        p.ext.hide_dock = true;
+        assert!(p.fill_dock());
+        p.ext.hide_bar = true;
+        assert!(!p.fill_dock());
+    }
+
+    #[test]
     fn two_surfaces_have_independent_order_and_visibility() {
         let mut h = Host::default();
         let m = "api=10\ncontribute=dock:d\ncontribute=bar:b";

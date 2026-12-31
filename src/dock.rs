@@ -940,7 +940,7 @@ impl App {
         let c = &self.cfg;
         self.plugins.lineup(&c.plugins, plugin::Place::Bar).into_iter().filter(|i| {
             let p = &self.plugins.list[*i];
-            p.visible() && (c.in_zones("plugins") || c.alone(&p.id) || p.replaces.iter().any(|m| c.in_zones(m)))
+            p.fill_dock() && (c.in_zones("plugins") || c.alone(&p.id) || p.replaces.iter().any(|m| c.in_zones(m)))
         }).collect()
     }
 
